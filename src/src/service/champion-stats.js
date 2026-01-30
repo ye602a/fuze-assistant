@@ -11,8 +11,11 @@ const cache = new Map();
 function getDataPath(filename) {
   // In Electron main/preload context
   if (typeof process !== 'undefined' && process.resourcesPath) {
-    // Production: use app resources path
-    return path.join(process.resourcesPath, 'data', filename);
+    const resourcePath = path.join(process.resourcesPath, 'data', filename);
+    // 检查该路径是否存在
+    if (fs.existsSync(resourcePath)) {
+      return resourcePath;
+    }
   }
 
   // Development: use relative path from src/src/service to electron/data
