@@ -3,6 +3,24 @@ use crate::{Error, Result};
 use fuze_runtime::session::Phase;
 use serde_json::Value;
 
+const DEFAULT_QUEUE_ID: u64 = 2400;
+
+/// Accept the default queue and check the first eight entries in `FUZE_EXTRA_QUEUE_IDS`.
+pub fn is_supported_queue(id: u64) -> bool {
+    id == DEFAULT_QUEUE_ID
+        || is_supported_queue_with_extra(id, std::env::var("FUZE_EXTRA_QUEUE_IDS").ok().as_deref())
+}
+
+fn is_supported_queue_with_extra(id: u64, extra: Option<&str>) -> bool {
+    id == DEFAULT_QUEUE_ID
+        || (id > 0
+            && extra.is_some_and(|ids| {
+                ids.split(',')
+                    .take(8)
+                    .any(|token| token.trim().parse::<u64>() == Ok(id))
+            }))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Context {
     pub phase: Phase,
@@ -139,7 +157,7 @@ pub fn parse(phase: Phase, gameflow: &[u8], player: &[u8]) -> Result<Context> {
         return Err(Error::InvalidPhase); // A phase transition raced the read.
     }
     let game = &flow["gameData"];
-    let supported = game["queue"]["id"].as_u64() == Some(2400);
+    let supported = game["queue"]["id"].as_u64().is_some_and(is_supported_queue);
     if !supported {
         return Ok(Context::idle(phase));
     }
@@ -244,6 +262,24 @@ mod tests {
 
     use super::*;
     #[test]
+    fn queue_support_keeps_the_default_and_rejects_unconfigured_ids() {
+        assert!(is_supported_queue(2400));
+        assert!(is_supported_queue_with_extra(2400, None));
+        assert!(is_supported_queue_with_extra(2400, Some("invalid")));
+        assert!(!is_supported_queue_with_extra(450, None));
+    }
+
+    #[test]
+    fn extra_queues_accept_only_positive_ids_in_the_first_eight_entries() {
+        let extra = Some(" , -1, bad, 0, 450 ,18446744073709551616,18446744073709551615,900,901");
+        assert!(is_supported_queue_with_extra(450, extra));
+        assert!(is_supported_queue_with_extra(u64::MAX, extra));
+        assert!(is_supported_queue_with_extra(900, extra));
+        assert!(!is_supported_queue_with_extra(0, extra));
+        assert!(!is_supported_queue_with_extra(901, extra));
+    }
+
+    #[test]
     fn bench_refresh_is_independent_of_local_pick_and_clears_disabled_pool() {
         let flow = br#"{"phase":"ChampSelect","gameData":{"queue":{"id":2400}}}"#;
         let body = serde_json::json!({"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8},{"cellId":1,"championId":9}],
@@ -304,9 +340,10 @@ mod tests {
             Some(8)
         );
         assert!(parse(Phase::InProgress, flow, br#"{"summonerId":6}"#).is_err());
+        // Queue zero cannot be enabled by the process environment.
         let other = String::from_utf8(flow.to_vec())
             .unwrap()
-            .replace("2400", "450");
+            .replace("2400", "0");
         assert!(
             !parse(Phase::InProgress, other.as_bytes(), b"{}")
                 .unwrap()
