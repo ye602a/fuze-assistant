@@ -157,16 +157,16 @@ pub fn attach(ui: &ChampionWindow) -> Binding {
                 ui.set_action_notice("已请求默认浏览器打开公开攻略。".into());return Ok(());
             }
             if ui.get_side_mode() || current.id as i32!=ui.get_local_id() || current.detail.item_sets.is_empty() {return Err("changed");}
-            if action=="prepare-items" || action=="auto-items" {
+            if action=="prepare-items" || action=="auto-items" || action=="quick-items" {
                 current.route=ui.get_build_route().max(0) as usize;
                 if !current.detail.item_routes.contains(&current.route) {return Err("route-unavailable");}
                 current.automatic=action=="auto-items";
                 if current.automatic && !ui.get_auto_items() {return Err("changed");}
                 ui.set_item_summary(format!("为 {} 导入路线 {}。\n仅替换助手管理的装备方案，保留你自己的方案。写入后核对客户端保存结果；商店显示需在游戏内确认。",current.detail.title,current.route+1).into());
                 shared.borrow_mut().pending=Some(current.clone());
-                if !current.automatic {ui.set_item_confirm(true);return Ok(());}
+                if action=="prepare-items" {ui.set_item_confirm(true);return Ok(());}
             }
-            if action!="confirm-items" && action!="auto-items" {return Err("action");}
+            if action!="confirm-items" && action!="auto-items" && action!="quick-items" {return Err("action");}
             ui.set_item_confirm(false);
             let pending=shared.borrow_mut().pending.take().ok_or("changed")?;
             if pending.epoch!=current.epoch || pending.id!=current.id || pending.version!=current.version || pending.route!=ui.get_build_route().max(0) as usize {return Err("changed");}

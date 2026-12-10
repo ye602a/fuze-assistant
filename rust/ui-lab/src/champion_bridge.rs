@@ -238,6 +238,8 @@ impl Binding {
             ui.set_inspected_games(Default::default());
             ui.set_inspected_id(0);
             ui.set_inspected_name("等待选择英雄".into());
+            ui.set_inspected_title("".into());
+            ui.set_team_summary("".into());
             ui.set_inspected_icon(Default::default());
             ui.set_inspected_win("—".into());
             ui.set_inspected_pick("—".into());
@@ -256,6 +258,11 @@ impl Binding {
                             win: rate(h.win),
                             pick: rate(h.pick),
                             games: h.games.map(|n| n.to_string()).unwrap_or_default().into(),
+                            win_tone: match h.win {
+                                Some(w) if w >= 0.53 => 1,
+                                Some(w) if w < 0.48 => -1,
+                                _ => 0,
+                            },
                             icon: self
                                 .state
                                 .borrow()
@@ -305,6 +312,13 @@ impl Binding {
             .chain(view.choices.iter().flatten())
             .any(|h| h.id as i32 == ui.get_inspected_id());
         ui.set_team(model(&view.team));
+        let team_wins: Vec<f64> = view.team.iter().filter_map(|h| h.win).collect();
+        ui.set_team_summary(if team_wins.is_empty() {
+            "".into()
+        } else {
+            let avg = team_wins.iter().sum::<f64>() / team_wins.len() as f64;
+            format!("我方均胜率 {:.1}%", avg * 100.).into()
+        });
         ui.set_bench(model(&view.bench));
         ui.set_choices(model(view.choices.as_deref().unwrap_or(&[])));
         ui.set_subset_active(view.choices.is_some());
@@ -318,6 +332,7 @@ impl Binding {
             .find(|h| h.id as i32 == ui.get_inspected_id())
         {
             ui.set_inspected_name(hero.name.clone().into());
+            ui.set_inspected_title(hero.title.clone().into());
             ui.set_inspected_win(rate(hero.win));
             ui.set_inspected_pick(rate(hero.pick));
             ui.set_inspected_games(hero.games.map(|n| n.to_string()).unwrap_or_default().into());
@@ -346,6 +361,7 @@ impl Binding {
                 ui.set_detail_failed(false);
                 ui.set_inspected_games(Default::default());
                 ui.set_inspected_name("等待选择英雄".into());
+                ui.set_inspected_title("".into());
                 ui.set_inspected_icon(Default::default());
                 ui.set_inspected_win("—".into());
                 ui.set_inspected_pick("—".into());
@@ -654,6 +670,7 @@ pub fn attach_shared(
                 ui.set_detail_champion(0);
                 ui.set_expanded_augment(-1);
                 ui.set_inspected_name(hero.name);
+                ui.set_inspected_title(hero.title);
                 ui.set_inspected_win(hero.win);
                 ui.set_inspected_pick(hero.pick);
                 ui.set_inspected_games(hero.games);
