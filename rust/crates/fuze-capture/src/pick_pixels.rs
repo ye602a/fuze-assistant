@@ -1,4 +1,7 @@
-use fuze_contract::{selection_pixels::Evidence, titles::Region};
+use fuze_contract::{
+    selection_pixels::Evidence,
+    titles::{ui_viewport, Region},
+};
 
 #[derive(Clone, Copy, Default)]
 pub enum PickProbe {
@@ -19,11 +22,16 @@ impl PickProbe {
         {
             return None;
         }
+        // The inventory is anchored to the physical bottom edge. Card art is
+        // part of the centered selection panel and has a separate viewport.
         let center = width / 2;
         let hud_left = center.saturating_sub(height * 55 / 100);
         let hud_right = center.saturating_sub(height * 12 / 100);
         let hud_top = height * 884 / 1000;
-        let cards_left = (width * 212 / 1000).saturating_sub(height * 61 / 1000);
+        let (origin_x, ui_w, ui_h) = ui_viewport(width, height);
+        let origin_y = (height as f64 - ui_h) / 2.;
+        let left_in_panel = (ui_w * 212. / 1000.).floor() - (ui_h * 61. / 1000.).floor();
+        let cards_left = (origin_x + left_in_panel.max(0.)) as u32;
         let cards_right = width - cards_left;
         if hud_right <= hud_left {
             return None;
@@ -37,9 +45,9 @@ impl PickProbe {
             },
             Region {
                 x: cards_left,
-                y: height * 227 / 1000,
+                y: (origin_y + ui_h * 227. / 1000.) as u32,
                 width: cards_right - cards_left,
-                height: height * 118 / 1000,
+                height: (ui_h * 118. / 1000.) as u32,
             },
         ])
     }
@@ -115,7 +123,15 @@ mod tests {
 
     #[test]
     fn supplementation_fits_the_roi_budget_and_stays_off_between_offers() {
-        for screen in [(852, 480), (1920, 1080), (2560, 1440), (4096, 2160)] {
+        for screen in [
+            (852, 480),
+            (1920, 1080),
+            (2560, 1440),
+            (4096, 2160),
+            (3440, 1440),
+            (5120, 1440),
+            (2560, 1600),
+        ] {
             assert!(PickProbe::Off
                 .regions(Some(Evidence::Visible), screen)
                 .is_none());
@@ -132,6 +148,27 @@ mod tests {
             assert!(areas.iter().all(|r| {
                 r.height <= 256 && r.x + r.width <= screen.0 && r.y + r.height <= screen.1
             }));
+        }
+    }
+
+    #[test]
+    fn card_strip_follows_the_viewport_and_hud_stays_at_the_bottom() {
+        let [_, base_cards] = PickProbe::Click.regions(None, (2560, 1440)).unwrap();
+        for ((w, h), (x, y)) in [
+            ((3440, 1440), (440, 0)),
+            ((5120, 1440), (1280, 0)),
+            ((2560, 1600), (0, 80)),
+        ] {
+            let [hud, cards] = PickProbe::Click.regions(None, (w, h)).unwrap();
+            assert_eq!(hud.y + hud.height, h);
+            assert_eq!(
+                cards,
+                Region {
+                    x: base_cards.x + x,
+                    y: base_cards.y + y,
+                    ..base_cards
+                }
+            );
         }
     }
 }

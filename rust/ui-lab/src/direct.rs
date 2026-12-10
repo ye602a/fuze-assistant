@@ -486,7 +486,8 @@ impl Scene {
         self.detail = None;
         self.scroll = 0.;
         self.max_scroll = 0.;
-        let Some(index) = index.filter(|i| *i < 3 && self.cards[*i].id.is_some()) else {
+        let Some(index) = index.filter(|i| *i < self.cards.len() && self.cards[*i].id.is_some())
+        else {
             return Ok(());
         };
         let text = if self.cards[index].description.trim().is_empty() {
@@ -548,7 +549,7 @@ impl Surface {
             let mut bgra = icon.as_raw().clone();
             for p in bgra.chunks_exact_mut(4) {
                 p.swap(0, 2);
-                for c in 0..scene.cards.len() {
+                for c in 0..3 {
                     p[c] = ((p[c] as u16 * p[3] as u16 + 127) / 255) as u8;
                 }
             }
@@ -914,7 +915,10 @@ impl Surface {
                 self.text(
                     scene,
                     target,
-                    &format!("对{}卡", ["左", "中", "右"][stage.other_slot]),
+                    &format!(
+                        "对{}卡",
+                        crate::stage_cards::slot_label(scene.cards.len(), stage.other_slot)
+                    ),
                     6,
                     rect(x + 22., y + 16., 62., 16.),
                     MUTED,
@@ -1392,10 +1396,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             return LRESULT(if (0. ..state.scene.close_start()).contains(&x)
                 && (0. ..30.).contains(&y)
             {
-                HTCAPTION
+                HTCAPTION as isize
+            } else if !state.scene.interactive
+                && !(x >= state.scene.close_start()
+                    && x <= state.scene.width() as f32
+                    && y < 30.)
+            {
+                HTTRANSPARENT as isize
             } else {
-                HTCLIENT
-            } as isize);
+                HTCLIENT as isize
+            });
         }
         WM_EXITSIZEMOVE => {
             state.position_dirty = true;
@@ -3111,12 +3121,15 @@ fn review_visible_reference_layout(
         }
         if let Some(stage) = &scene.reference.stage_contrast[i] {
             let y = layout.stage.ok_or("stage-layout-missing")?;
-            if stage.other_slot >= 3 || stage.other_slot == i || y + 34. > layout.bottom {
+            if stage.other_slot >= scene.cards.len() || stage.other_slot == i || y + 34. > layout.bottom {
                 return Err(format!("stage-layout-invalid:{i}").into());
             }
             if !fits("分次对比", 7, 62., 15., false)?
                 || !fits(
-                    &format!("对{}卡", ["左", "中", "右"][stage.other_slot]),
+                    &format!(
+                        "对{}卡",
+                        crate::stage_cards::slot_label(scene.cards.len(), stage.other_slot)
+                    ),
                     6,
                     62.,
                     16.,
