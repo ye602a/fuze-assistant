@@ -6,7 +6,16 @@ use fuze_worker_host::{
     preferences::Preferences,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
-use std::{cell::RefCell, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    path::Path,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 pub struct Binding {
     pub session: Rc<Session>,
@@ -68,7 +77,7 @@ fn notice(ui: &Workbench, result: Result<(), &'static str>) {
         );
     }
 }
-/// A queued operation is not a successful operation. Completion comes from the host poll.
+/// A queued operation is not a successful operation. Completion comes from the host snapshot.
 pub(crate) fn submitted(ui: &Workbench, result: Result<(), &'static str>, action: &str) {
     if result.is_ok() {
         let state = ui.global::<HostState>();
@@ -303,13 +312,29 @@ pub fn attach_recovered(
     )));
     let unbound = crate::unbound_bridge::attach(ui, roots);
     let weak = ui.as_weak();
-    let session = Rc::new(Session::start_with_bench_events(
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    let wake_ui = Arc::new(move || {
+        if wake_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = wake_pending.clone();
+        if weak
+            .upgrade_in_event_loop(move |ui| {
+                // Let a publication during reconciliation schedule another wakeup.
+                pending.store(false, Ordering::Release);
+                ui.invoke_refresh_bench();
+            })
+            .is_err()
+        {
+            wake_pending.store(false, Ordering::Release);
+        }
+    });
+    let session = Rc::new(Session::start_with_events(
         config,
         offline,
         start_paused,
-        Some(std::sync::Arc::new(move || {
-            let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_refresh_bench());
-        })),
+        Some(wake_ui.clone()),
+        Some(wake_ui),
     )?);
     let diagnostics = crate::diagnostic_bridge::attach(ui, session.clone());
     let feedback =
@@ -482,43 +507,23 @@ pub fn attach_recovered(
             history(&ui, &service.snapshot().history, 0);
         }
     });
-    let previous = RefCell::new(None::<Status>);
-    if !offline {
-        let bench = RefCell::new(None);
-        let weak = ui.as_weak();
+    let mut previous = None::<Status>;
+    let mut bench = None;
+    let reconcile = Rc::new(RefCell::new({
         let service = session.clone();
-        ui.on_refresh_bench(move || {
-            if let Some(ui) = weak.upgrade() {
-                notice(
-                    &ui,
-                    crate::bench_strip::sync(&mut bench.borrow_mut(), &service),
-                );
-            }
-        });
-    }
-    let weak = ui.as_weak();
-    let service = session.clone();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(250),
-        move || {
-            let Some(ui) = weak.upgrade() else {
-                service.stop();
-                return;
-            };
+        move |ui: &Workbench| {
             // Read completion first: a completed request has published its result before this snapshot.
             let engine_busy = service.busy();
             let history_busy = service.history_busy();
             let mut next = service.snapshot();
-            // Last completed UI delivery, sampled by the existing diagnostic poll.
+            // Last completed UI delivery, sampled by diagnostics.
             next.combo_diagnostics = if next.mode == 1 && matches!(next.connection, Some(fuze_lcu::reconnect::State::Connected(fuze_runtime::session::Phase::InProgress))) {
                 popup.borrow().combo_diagnostics
             } else { None };
-            unbound.borrow_mut().update(&ui, &next, offline);
-            diagnostics.borrow_mut().poll(&ui);
-            feedback.borrow_mut().poll(&ui, &next, offline);
-            if let Err(error) = popup.borrow_mut().placement() { notice(&ui, Err(error)); }
+            unbound.borrow_mut().update(ui, &next, offline);
+            diagnostics.borrow_mut().poll(ui);
+            feedback.borrow_mut().poll(ui, &next, offline);
+            if let Err(error) = popup.borrow_mut().placement() { notice(ui, Err(error)); }
             let state = ui.global::<HostState>();
             let history_completed = state.get_history_busy() && !history_busy;
             state.set_history_busy(history_busy);
@@ -531,12 +536,12 @@ pub fn attach_recovered(
             let completed = state.get_busy() && !engine_busy;
             state.set_busy(engine_busy || (!action.is_empty() && !operation_completed));
             // Also reconcile preference changes and freshness expiry when LCU is silent.
-            if !offline { ui.invoke_refresh_bench(); }
-            if previous.borrow().as_ref() == Some(&next) && !completed && !history_completed {
+            if !offline { notice(ui, crate::bench_strip::sync(&mut bench, &service)); }
+            if previous.as_ref() == Some(&next) && !completed && !history_completed {
                 return;
             }
-            let old = previous.borrow();
-            if let Err(error)=popup.borrow_mut().update(&next){notice(&ui,Err(error));}
+            let old = &previous;
+            if let Err(error)=popup.borrow_mut().update(&next){notice(ui,Err(error));}
             if old
                 .as_ref()
                 .is_none_or(|s| s.preferences != next.preferences || s.mode != next.mode || s.update_error != next.update_error || completed)
@@ -564,7 +569,7 @@ pub fn attach_recovered(
                 }
             }
             if old.as_ref().is_none_or(|s| s.history != next.history) || history_completed || (operation_completed && action == "history") {
-                history(&ui, &next.history, 0);
+                history(ui, &next.history, 0);
             }
             if history_completed && action.is_empty() { state.set_notice(state.get_history_note()); }
             if operation_completed {
@@ -643,8 +648,29 @@ pub fn attach_recovered(
             state.set_status_title(view.title.into());
             state.set_status_hint(view.hint.into());
             ui.global::<crate::ShellState>().invoke_sync(next.preferences.pause_hotkey,next.mode==1);
-            drop(old);
-            *previous.borrow_mut() = Some(next);
+            previous = Some(next);
+        }
+    }));
+    // Reuse the existing Slint callback to reach the UI-owned reconciliation closure.
+    let on_event = Rc::downgrade(&reconcile);
+    let weak = ui.as_weak();
+    ui.on_refresh_bench(move || {
+        if let (Some(ui), Some(reconcile)) = (weak.upgrade(), on_event.upgrade()) {
+            reconcile.borrow_mut()(&ui);
+        }
+    });
+    let weak = ui.as_weak();
+    let service = session.clone();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(500),
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                reconcile.borrow_mut()(&ui);
+            } else {
+                service.stop();
+            }
         },
     );
     Ok(Binding {

@@ -122,6 +122,37 @@ fn choice_badge(choice: fuze_data::contextual_advice::Choice) -> Option<(&'stati
     }
 }
 
+fn tier_style(tier: fuze_data::contextual_advice::Tier) -> (&'static str, u32, u32) {
+    use fuze_data::contextual_advice::Tier;
+    match tier {
+        Tier::S => ("S", 0xf2c96b, 0x3b2f17),
+        Tier::A => ("A", 0x7ee2c8, 0x163233),
+        Tier::B => ("B", MUTED, 0x1c2c38),
+        Tier::C => ("C", 0xd98d6e, 0x31201f),
+    }
+}
+
+/// Compress 35%..70% win rates across the full bar so practical differences stand out immediately.
+fn win_bar_ratio(rate: f64) -> f32 {
+    (((rate - 0.35) / 0.35) as f32).clamp(0.04, 1.0)
+}
+
+fn win_rate_colors(delta_points: Option<f64>, best: bool) -> (u32, u32, u32) {
+    match delta_points {
+        Some(d) if d >= 1.5 => (
+            if best { 0xf2c96b } else { 0x8be5d2 },
+            0x7ee2c8,
+            if best { GOLD } else { CYAN },
+        ),
+        Some(d) if d <= -2.5 => (
+            if best { TEXT } else { 0xe3b9a6 },
+            0xd98d6e,
+            if best { GOLD } else { 0x9c6e5c },
+        ),
+        _ => (TEXT, MUTED, if best { GOLD } else { 0x7797a4 }),
+    }
+}
+
 fn concise_reason(
     reference: &crate::stage_cards::Comparison,
     index: usize,
@@ -543,57 +574,71 @@ struct Surface {
     route_icons: std::collections::HashMap<String, ID2D1Bitmap>,
 }
 impl Surface {
+    unsafe fn upload_bitmap(
+        target: &ID2D1RenderTarget,
+        icon: &image::RgbaImage,
+    ) -> Result<ID2D1Bitmap> {
+        let mut bgra = icon.as_raw().clone();
+        for p in bgra.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            for c in 0..3 {
+                p[c] = ((p[c] as u16 * p[3] as u16 + 127) / 255) as u8;
+            }
+        }
+        target.CreateBitmap(
+            D2D_SIZE_U {
+                width: icon.width(),
+                height: icon.height(),
+            },
+            Some(bgra.as_ptr().cast()),
+            icon.width() * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+            },
+        )
+    }
     unsafe fn new(scene: &Scene, target: &ID2D1RenderTarget) -> Result<Self> {
         let brush = target.CreateSolidColorBrush(&color(TEXT), None)?;
-        let bitmap = |icon: &image::RgbaImage| -> Result<ID2D1Bitmap> {
-            let mut bgra = icon.as_raw().clone();
-            for p in bgra.chunks_exact_mut(4) {
-                p.swap(0, 2);
-                for c in 0..3 {
-                    p[c] = ((p[c] as u16 * p[3] as u16 + 127) / 255) as u8;
-                }
-            }
-            let logo = target.CreateBitmap(
-                D2D_SIZE_U {
-                    width: icon.width(),
-                    height: icon.height(),
-                },
-                Some(bgra.as_ptr().cast()),
-                icon.width() * 4,
-                &D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.,
-                    dpiY: 96.,
-                },
-            )?;
-            Ok(logo)
+        let mut surface = Self {
+            brush,
+            icons: Vec::new(),
+            route_icons: std::collections::HashMap::new(),
         };
-        let icons = scene
+        surface.sync(scene, target)?;
+        Ok(surface)
+    }
+    /// Incrementally refresh card/route bitmaps while retaining cached route textures and brush.
+    unsafe fn sync(&mut self, scene: &Scene, target: &ID2D1RenderTarget) -> Result<()> {
+        self.icons = scene
             .icons
             .iter()
-            .map(&bitmap)
+            .map(|icon| Self::upload_bitmap(target, icon))
             .collect::<Result<Vec<_>>>()?;
-        let mut route_icons = std::collections::HashMap::new();
+        if self.route_icons.len() >= 128 {
+            self.route_icons.clear();
+        }
         for route in scene.reference.future_targets.iter().flatten() {
-            if route.icon.is_empty() || route_icons.contains_key(&route.icon) {
+            if route.icon.is_empty() || self.route_icons.contains_key(&route.icon) {
                 continue;
             }
             if let Some(image) = scene.image_cache.get(&route.icon) {
-                route_icons.insert(route.icon.clone(), bitmap(image)?);
+                self.route_icons
+                    .insert(route.icon.clone(), Self::upload_bitmap(target, image)?);
             } else if let Some(image) = crate::public_art::bytes(&route.icon)
                 .and_then(|bytes| image::load_from_memory(bytes).ok())
             {
-                route_icons.insert(route.icon.clone(), bitmap(&image.into_rgba8())?);
+                self.route_icons.insert(
+                    route.icon.clone(),
+                    Self::upload_bitmap(target, &image.into_rgba8())?,
+                );
             }
         }
-        Ok(Self {
-            brush,
-            icons,
-            route_icons,
-        })
+        Ok(())
     }
     unsafe fn fill(&self, target: &ID2D1RenderTarget, area: D2D_RECT_F, rgb: u32) {
         self.brush.SetColor(&color(rgb));
@@ -678,9 +723,27 @@ impl Surface {
             target,
             &scene.caption,
             0,
-            rect(190., 5., right - 240., 22.),
+            rect(190., 5., right - 340., 22.),
             MUTED,
         );
+        if scene.reference.suggest_reroll {
+            let pill_x = right - 128.;
+            self.rounded(
+                target,
+                rect(pill_x, 5., 86., 20.),
+                4.,
+                0x35241b,
+                Some(0xb87654),
+            );
+            self.text(
+                scene,
+                target,
+                "↻ 建议刷新",
+                10,
+                rect(pill_x + 8., 6., 74., 18.),
+                0xf2b58a,
+            );
+        }
         // Close affordance is geometry, independent of font coverage.
         self.brush.SetColor(&color(MUTED));
         target.DrawLine(
@@ -771,9 +834,14 @@ impl Surface {
                 target,
                 &card.title,
                 5,
-                rect(x + 74., 50., TITLE_WIDTH, TITLE_HEIGHT),
+                rect(x + 74., 50., TITLE_WIDTH - 20., TITLE_HEIGHT),
                 if best { GOLD } else { TEXT },
             );
+            if let Some(tier) = scene.reference.tiers.get(i).copied().flatten() {
+                let (label, fg, bg) = tier_style(tier);
+                self.rounded(target, rect(x + 210., 42., 22., 18.), 4., bg, None);
+                self.text(scene, target, label, 8, rect(x + 216., 43., 14., 16.), fg);
+            }
             if let Some(choice) = card.id.and_then(fuze_contract::skill_choice::get) {
                 self.text(
                     scene,
@@ -827,27 +895,36 @@ impl Surface {
             }
             let history = &scene.reference.history[i];
             if let Some(y) = layout.history {
+                let (win_fg, delta_fg, bar_fg) = win_rate_colors(history.delta_points, best);
                 self.text(
                     scene,
                     target,
                     "历史胜率",
                     6,
-                    rect(x + 14., y, 80., 17.),
+                    rect(x + 14., y, 64., 17.),
                     MUTED,
                 );
-                if let Some(n) = history.rate.and_then(|rate| rate.games) {
-                    let samples = if n < 200 {
-                        format!("{} · 少样本", sample_count(n))
-                    } else {
-                        sample_count(n)
-                    };
+                let has_pick = !card.pick.is_empty() && card.pick != "—";
+                let meta = match (history.rate.and_then(|rate| rate.games), has_pick) {
+                    (Some(n), true) if n < 200 => format!("{}* · 选{}", sample_count(n), card.pick),
+                    (Some(n), true) => format!("{} · 选{}", sample_count(n), card.pick),
+                    (Some(n), false) if n < 200 => format!("{} · 少样本", sample_count(n)),
+                    (Some(n), false) => sample_count(n),
+                    (None, true) => format!("选{}", card.pick),
+                    (None, false) => String::new(),
+                };
+                let low_sample = history
+                    .rate
+                    .and_then(|rate| rate.games)
+                    .is_some_and(|n| n < 200);
+                if !meta.is_empty() {
                     self.text(
                         scene,
                         target,
-                        &samples,
+                        &meta,
                         11,
-                        rect(x + 96., y + 1., 132., 17.),
-                        if n < 200 { 0xbba68c } else { QUIET },
+                        rect(x + 80., y + 1., 148., 17.),
+                        if low_sample { 0xbba68c } else { QUIET },
                     );
                 }
                 let win = history
@@ -860,7 +937,7 @@ impl Surface {
                     &win,
                     3,
                     rect(x + 14., y + 16., 112., 40.),
-                    TEXT,
+                    win_fg,
                 );
                 if let (Some(hero), Some(delta)) = (history.hero_rate, history.delta_points) {
                     self.text(
@@ -871,14 +948,13 @@ impl Surface {
                         rect(x + 128., y + 19., 100., 16.),
                         MUTED,
                     );
-                    // A descriptive historical difference stays neutral, including negatives.
                     self.text(
                         scene,
                         target,
                         &format!("{delta:+.1} 个百分点"),
                         6,
                         rect(x + 128., y + 37., 100., 18.),
-                        MUTED,
+                        delta_fg,
                     );
                 }
                 if let Some(rate) = history.rate {
@@ -886,16 +962,16 @@ impl Surface {
                     if rate.value > 0. {
                         self.rounded(
                             target,
-                            rect(x + 14., y + 65., 214. * rate.value as f32, 4.),
+                            rect(x + 14., y + 65., 214. * win_bar_ratio(rate.value), 4.),
                             2.,
-                            if best { GOLD } else { 0x7797a4 },
+                            bar_fg,
                             None,
                         );
                     }
                     if let Some(hero) = history.hero_rate {
                         self.fill(
                             target,
-                            rect(x + 14. + 214. * hero as f32 - 1., y + 62., 2., 10.),
+                            rect(x + 14. + 214. * win_bar_ratio(hero) - 1., y + 62., 2., 10.),
                             0xc4ced0,
                         );
                     }
@@ -1331,10 +1407,17 @@ unsafe fn size_to_content(hwnd: HWND, scene: &Scene, expanded: bool) {
         .min((area.bottom - area.top).max(1) as f32 / height as f32);
     let w = (width as f32 * scale).floor().max(1.) as i32;
     let h = (height as f32 * scale).floor().max(1.) as i32;
+    // Preserve horizontal center when switching between 3-card and 4-card layouts.
+    let prev_w = (r.right - r.left).max(1);
+    let left = if (prev_w - w).abs() > 16 {
+        r.left + (prev_w - w) / 2
+    } else {
+        r.left
+    };
     let _ = SetWindowPos(
         hwnd,
         None,
-        r.left.clamp(area.left, area.right - w),
+        left.clamp(area.left, area.right - w),
         r.top.clamp(area.top, area.bottom - h),
         w,
         h,
@@ -1572,13 +1655,43 @@ impl OwnWindow {
             }
             window.state.corners = Some(crate::window_style::Corners::new(hwnd.0, true));
             let scale = GetDpiForWindow(hwnd) as f32 / 96.;
+            let win_w = (WIDTH as f32 * scale) as i32;
+            let win_h = (window.state.scene.base_height() as f32 * scale) as i32;
+            // Default placement: horizontally centered directly above the in-game augment cards
+            // using the centered 16:9 viewport (supports 16:9, 21:9, 16:10). User drag overrides via memory.restore().
+            let (default_x, default_y) = {
+                let mut monitor = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(
+                    MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+                    &mut monitor,
+                )
+                .as_bool()
+                {
+                    let mon_w = (monitor.rcMonitor.right - monitor.rcMonitor.left).max(1) as u32;
+                    let mon_h = (monitor.rcMonitor.bottom - monitor.rcMonitor.top).max(1) as u32;
+                    let (origin_x, ui_w, ui_h) = fuze_contract::titles::ui_viewport(mon_w, mon_h);
+                    let origin_y = (f64::from(mon_h) - ui_h) / 2.;
+                    let cx = monitor.rcMonitor.left as f64 + origin_x + ui_w / 2.;
+                    let x = (cx - win_w as f64 / 2.).round() as i32;
+                    let y = (monitor.rcMonitor.top as f64 + origin_y + ui_h * 0.015).round() as i32;
+                    (
+                        x.clamp(monitor.rcWork.left, (monitor.rcWork.right - win_w).max(monitor.rcWork.left)),
+                        y.clamp(monitor.rcWork.top, (monitor.rcWork.bottom - win_h).max(monitor.rcWork.top)),
+                    )
+                } else {
+                    (40, 40)
+                }
+            };
             SetWindowPos(
                 hwnd,
                 None,
-                40,
-                40,
-                (WIDTH as f32 * scale) as i32,
-                (window.state.scene.base_height() as f32 * scale) as i32,
+                default_x,
+                default_y,
+                win_w,
+                win_h,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )?;
             window.memory.restore(hwnd.0);
@@ -1659,10 +1772,15 @@ impl HostOverlay {
             }
         }
         scene.select(scene.selected)?;
-        self.window.state.surface = None;
         if let Some(target) = &self.window.state.target {
-            self.window.state.surface =
-                Some(unsafe { Surface::new(&self.window.state.scene, target)? });
+            unsafe {
+                if let Some(surface) = self.window.state.surface.as_mut() {
+                    surface.sync(&self.window.state.scene, target)?;
+                } else {
+                    self.window.state.surface =
+                        Some(Surface::new(&self.window.state.scene, target)?);
+                }
+            }
         }
         self.revisions += 1;
         unsafe {
@@ -1870,12 +1988,15 @@ impl HostOverlay {
                 scene.cards = cards;
                 scene.caption = caption;
                 scene.select(scene.selected)?;
-                self.window.state.surface = None;
-                // Existing target survives data changes. Only target-bound bitmaps/brush are refreshed.
+                // Existing target & cached route textures survive data changes; sync incrementally.
                 if let Some(target) = &self.window.state.target {
                     unsafe {
-                        self.window.state.surface =
-                            Some(Surface::new(&self.window.state.scene, target)?);
+                        if let Some(surface) = self.window.state.surface.as_mut() {
+                            surface.sync(&self.window.state.scene, target)?;
+                        } else {
+                            self.window.state.surface =
+                                Some(Surface::new(&self.window.state.scene, target)?);
+                        }
                     }
                 }
                 self.revisions += 1;
@@ -2025,10 +2146,15 @@ impl HostOverlay {
             self.art_reply = reply;
         }
         if changed {
-            self.window.state.surface = None;
             if let Some(target) = &self.window.state.target {
-                self.window.state.surface =
-                    Some(unsafe { Surface::new(&self.window.state.scene, target)? });
+                unsafe {
+                    if let Some(surface) = self.window.state.surface.as_mut() {
+                        surface.sync(&self.window.state.scene, target)?;
+                    } else {
+                        self.window.state.surface =
+                            Some(Surface::new(&self.window.state.scene, target)?);
+                    }
+                }
             }
             self.revisions += 1;
             unsafe {

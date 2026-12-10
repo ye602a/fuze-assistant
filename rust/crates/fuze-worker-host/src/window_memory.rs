@@ -2,12 +2,13 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{
-    mem::{size_of, zeroed},
+    collections::HashMap,
+    mem::{size_of, take, zeroed},
     path::PathBuf,
     ptr::null_mut,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
 };
@@ -49,17 +50,42 @@ impl Geometry {
         }
     }
 }
-#[derive(Default)]
-struct Pending {
-    next: Option<Geometry>,
-    stop: bool,
+type Pending = HashMap<PathBuf, (Geometry, Arc<AtomicBool>)>;
+type Writer = (Mutex<Pending>, Condvar);
+
+fn writer() -> Option<Arc<Writer>> {
+    static WRITER: OnceLock<Option<Arc<Writer>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let shared = Arc::new((Mutex::new(Pending::new()), Condvar::new()));
+            let worker = shared.clone();
+            thread::Builder::new()
+                .name("fuze-window-save".into())
+                .spawn(move || {
+                    let (lock, wake) = &*worker;
+                    loop {
+                        let Ok(pending) = lock.lock() else { break };
+                        let Ok(mut pending) = wake.wait_while(pending, |p| p.is_empty()) else {
+                            break;
+                        };
+                        let writes = take(&mut *pending);
+                        drop(pending);
+                        for (path, (geometry, failed)) in writes {
+                            failed.store(save(&path, geometry).is_err(), Ordering::Release);
+                        }
+                    }
+                })
+                .ok()?;
+            Some(shared)
+        })
+        .clone()
 }
+
 pub struct Memory {
     failed: Arc<AtomicBool>,
     initial: Option<Geometry>,
     last: Option<Geometry>,
-    shared: Arc<(Mutex<Pending>, Condvar)>,
-    worker: Option<thread::JoinHandle<()>>,
+    destination: Option<(PathBuf, Arc<Writer>)>,
 }
 impl Memory {
     pub fn new(name: &str, offline: bool) -> Self {
@@ -72,45 +98,23 @@ impl Memory {
                     .join(format!("window-{name}.json"))
             })
         };
+        Self::from_path(path)
+    }
+    fn from_path(path: Option<PathBuf>) -> Self {
         let initial = path
             .as_ref()
             .and_then(|p| crate::update_channel::bounded(p, 1024).ok())
             .and_then(|b| serde_json::from_slice::<Geometry>(&b).ok())
             .filter(|v| v.valid());
-        let shared = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
-        let failed = Arc::new(AtomicBool::new(false));
-        let worker = path.and_then(|path| {
-            let shared = shared.clone();
-            let failed = failed.clone();
-            thread::Builder::new()
-                .name("fuze-window-save".into())
-                .spawn(move || loop {
-                    let (lock, wake) = &*shared;
-                    let Ok(mut state) = lock.lock() else { break };
-                    while state.next.is_none() && !state.stop {
-                        state = match wake.wait(state) {
-                            Ok(s) => s,
-                            Err(_) => return,
-                        };
-                    }
-                    let next = state.next.take();
-                    let stop = state.stop;
-                    drop(state);
-                    if let Some(next) = next {
-                        failed.store(save(&path, next).is_err(), Ordering::Release);
-                    }
-                    if stop {
-                        break;
-                    }
-                })
-                .ok()
-        });
+        let persistence_requested = path.is_some();
+        let destination = path.and_then(|path| writer().map(|writer| (path, writer)));
         Self {
-            failed,
+            failed: Arc::new(AtomicBool::new(
+                persistence_requested && destination.is_none(),
+            )),
             initial,
             last: initial,
-            shared,
-            worker,
+            destination,
         }
     }
     pub fn failed(&self) -> bool {
@@ -149,7 +153,7 @@ impl Memory {
         }
     }
     pub unsafe fn remember(&mut self, hwnd: HWND) {
-        if self.worker.is_none() || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+        if self.destination.is_none() || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
             return;
         }
         let next = read_window(hwnd);
@@ -157,7 +161,7 @@ impl Memory {
     }
     /// A disclosure changes height temporarily; persist the collapsed card dimensions instead.
     pub unsafe fn remember_fixed(&mut self, hwnd: HWND, width: u32, height: u32) {
-        if self.worker.is_none() || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+        if self.destination.is_none() || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
             return;
         }
         let next = read_window(hwnd)
@@ -170,25 +174,21 @@ impl Memory {
         self.queue(next);
     }
     fn queue(&mut self, next: Option<Geometry>) {
-        if next.is_none() || self.last == next && !self.failed() {
+        let (Some(next), Some((path, writer))) = (next, &self.destination) else {
+            return;
+        };
+        if self.last == Some(next) && !self.failed() {
             return;
         }
-        if let Ok(mut p) = self.shared.0.lock() {
-            p.next = next;
-            self.last = next;
-            self.shared.1.notify_one();
-        }
-    }
-}
-impl Drop for Memory {
-    fn drop(&mut self) {
-        if let Ok(mut p) = self.shared.0.lock() {
-            p.stop = true;
-            self.shared.1.notify_one();
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let (lock, wake) = &**writer;
+        let Ok(mut pending) = lock.lock() else {
+            self.failed.store(true, Ordering::Release);
+            return;
+        };
+        // The process-wide queue owns the write even after the window is dropped.
+        pending.insert(path.clone(), (next, self.failed.clone()));
+        self.last = Some(next);
+        wake.notify_one();
     }
 }
 unsafe fn read_window(hwnd: HWND) -> Option<Geometry> {
@@ -222,6 +222,67 @@ fn save(path: &std::path::Path, g: Geometry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs,
+        path::Path,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn windows_share_a_writer_and_keep_independent_save_results() {
+        fn wait_until(mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "window save did not complete");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        fn read(path: &Path) -> Option<Geometry> {
+            serde_json::from_slice(&fs::read(path).ok()?).ok()
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "fuze-window-save-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let blocked = root.join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let first_path = root.join("first.json");
+        let second_path = blocked.join("second.json");
+        let mut first = Memory::from_path(Some(first_path.clone()));
+        let mut second = Memory::from_path(Some(second_path.clone()));
+        assert!(Arc::ptr_eq(
+            &first.destination.as_ref().unwrap().1,
+            &second.destination.as_ref().unwrap().1,
+        ));
+
+        let initial = Geometry {
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+            dpi: 96,
+        };
+        first.queue(Some(initial));
+        second.queue(Some(initial));
+        wait_until(|| second.failed() && read(&first_path) == Some(initial));
+        assert!(!first.failed());
+
+        fs::remove_file(&blocked).unwrap();
+        second.queue(Some(initial));
+        let moved = Geometry { x: 100, ..initial };
+        first.queue(Some(moved));
+        drop(first);
+        wait_until(|| !second.failed() && read(&first_path) == Some(moved));
+        assert_eq!(Memory::from_path(Some(second_path)).initial, Some(initial));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn removed_monitor_negative_origin_and_dpi_changes() {
         let work = RECT {
