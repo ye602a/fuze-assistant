@@ -461,6 +461,7 @@ impl Manager {
                 .details
                 .options(&panel.ui, status.preferences.icon_downloads);
             panel.update(side, true, visible)?;
+            panel.details.set_owned(&panel.ui, &status.pipeline.picked);
         }
         // Prewarm the Direct2D overlay during Loading so the first in-game augment
         // frame paints immediately without cold COM/D2D/DWrite/HWND creation latency.

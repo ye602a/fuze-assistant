@@ -223,7 +223,10 @@ impl ReadOnlyClient {
             let flow = self
                 .history_value(pid, Endpoint::Gameflow)
                 .map_err(|_| Error::InvalidPhase)?;
-            if flow["phase"] != "ChampSelect" || flow["gameData"]["queue"]["id"] != 2400 {
+            let supported_queue = flow["gameData"]["queue"]["id"]
+                .as_u64()
+                .is_some_and(crate::context::is_supported_queue);
+            if flow["phase"] != "ChampSelect" || !supported_queue {
                 return Ok((0, None, None));
             }
             flow["gameData"]["gameId"].as_u64().unwrap_or(0)

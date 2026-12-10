@@ -208,6 +208,14 @@ impl Binding {
     pub fn automatic(&self, ui: &ChampionWindow, enabled: bool) {
         self.actions.automatic(ui, enabled);
     }
+    pub fn set_owned(&self, ui: &ChampionWindow, owned: &[(u32, String)]) {
+        let mut p = self.state.borrow_mut();
+        if p.owned.as_slice() == owned {
+            return;
+        }
+        p.owned = owned.to_vec();
+        update_synergy(ui, &p);
+    }
     /// Every changed selection snapshot replaces both models; never retain an obsolete bench.
     pub fn selection(
         &self,
@@ -234,6 +242,8 @@ impl Binding {
             ui.set_expanded_augment(-1);
             ui.set_augments(Default::default());
             ui.set_build_lines(Default::default());
+            ui.set_build_synergy_hint("".into());
+            ui.set_suggested_route(-1);
             ui.set_local_id(0);
             ui.set_inspected_games(Default::default());
             ui.set_inspected_id(0);
@@ -389,6 +399,23 @@ struct Presentation {
     download: bool,
     loaded: Option<Arc<Loaded>>,
     icons: HashMap<String, slint::Image>,
+    owned: Vec<(u32, String)>,
+}
+fn update_synergy(ui: &ChampionWindow, p: &Presentation) {
+    let hint = p
+        .loaded
+        .as_ref()
+        .and_then(|loaded| fuze_data::build_synergy::analyze(&p.owned, &loaded.detail));
+    match hint {
+        Some(h) => {
+            ui.set_build_synergy_hint(h.summary.into());
+            ui.set_suggested_route(h.matched_route.map(|r| r as i32).unwrap_or(-1));
+        }
+        None => {
+            ui.set_build_synergy_hint("".into());
+            ui.set_suggested_route(-1);
+        }
+    }
 }
 fn request_art(ui: &ChampionWindow, p: &Presentation, art: &crate::champion_art::Binding) {
     ui.set_portraits_missing(p.heroes.iter().any(|(_, u)| !p.icons.contains_key(u)));
@@ -542,6 +569,7 @@ fn builds(ui: &ChampionWindow, p: &Presentation) {
         })
         .collect::<Vec<_>>();
     ui.set_build_lines(Rc::new(VecModel::from(lines)).into());
+    update_synergy(ui, p);
 }
 pub fn attach(ui: &ChampionWindow, data: &Path) -> Result<Binding, &'static str> {
     attach_roots(
@@ -571,6 +599,7 @@ pub fn attach_shared(
         version: String::new(),
         download: false,
         icons: HashMap::new(),
+        owned: Vec::new(),
     }));
     let weak = ui.as_weak();
     let artwork_state = state.clone();
