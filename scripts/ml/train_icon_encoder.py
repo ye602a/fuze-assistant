@@ -11,9 +11,10 @@ Key design points:
        pixel-fingerprint (12x12 luma + 4x4 YCbCr) baseline, export static [1, 3, 64, 64] FP32 &
        FP16 ONNX models, verify ORT numerical parity, and measure real CPU inference latency.
 
-Usage (on remote 4090 machine):
-    python train_icon_encoder.py --icons-dir G:\fuze-ml\augment_icons --out-dir G:\fuze-ml\out
-"""
+    """
+    Usage (on remote 4090 machine):
+        python train_icon_encoder.py --icons-dir G:/fuze-ml/augment_icons --out-dir G:/fuze-ml/out
+    """
 from __future__ import annotations
 
 import argparse
@@ -370,8 +371,16 @@ def export_onnx_pair(encoder: AugmentIconEncoder, out_dir: Path) -> dict:
     m32 = onnx.load(fp32_path)
     onnx.checker.check_model(m32)
 
-    # FPW-style static FP16 graph conversion.
+    # FPW-style static FP16 graph conversion (including Constant Attr.TENSOR & onnxsim folding).
+    from onnx import AttributeProto as Attr
+
     m16 = onnx.load(fp32_path)
+    try:
+        import onnxsim
+
+        m16, _ = onnxsim.simplify(m16, check_n=0, perform_optimization=True)
+    except ImportError:
+        pass
     g = m16.graph
     for item in [*g.input, *g.output, *g.value_info]:
         if item.type.tensor_type.elem_type == T.FLOAT:
@@ -381,6 +390,12 @@ def export_onnx_pair(encoder: AugmentIconEncoder, out_dir: Path) -> dict:
             init.CopyFrom(
                 numpy_helper.from_array(numpy_helper.to_array(init).astype(np.float16), name=init.name)
             )
+    for node in g.node:
+        for attr in node.attribute:
+            if attr.type == Attr.TENSOR and attr.t.data_type == T.FLOAT:
+                attr.t.CopyFrom(
+                    numpy_helper.from_array(numpy_helper.to_array(attr.t).astype(np.float16), name=attr.t.name)
+                )
     del g.value_info[:]
     onnx.checker.check_model(m16)
     onnx.save(m16, fp16_path)
@@ -471,10 +486,10 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     export_info = export_onnx_pair(prod_encoder, args.out_dir)
 
-    # Precompute reference embeddings for all bundled icons.
+    # Precompute reference embeddings for all bundled icons (encoder was moved to CPU by export_onnx_pair).
     prod_encoder.eval()
     with torch.inference_mode():
-        embs = prod_encoder(icons.to(device)).cpu().numpy()
+        embs = prod_encoder(icons.cpu()).numpy()
     bank = {name: [round(float(v), 6) for v in row] for name, row in zip(names, embs)}
     (args.out_dir / "icon_embeddings.json").write_text(json.dumps(bank), encoding="utf-8")
 
