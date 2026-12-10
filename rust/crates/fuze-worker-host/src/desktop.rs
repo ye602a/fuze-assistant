@@ -187,12 +187,133 @@ impl Shared {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
 }
+
+type EventCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct FrontendEvents {
+    bench: Option<EventCallback>,
+    status: EventCallback,
+}
+
+// The existing constructor passes one callback to the worker. For the new
+// constructor, a unique callback carries the registration's identity until startup.
+static STARTING_FRONTENDS: Mutex<Vec<(EventCallback, FrontendEvents)>> = Mutex::new(Vec::new());
+
+fn take_frontend_events(token: &EventCallback) -> Option<FrontendEvents> {
+    let mut starting = STARTING_FRONTENDS.lock().ok()?;
+    let index = starting
+        .iter()
+        .position(|(key, _)| Arc::ptr_eq(key, token))?;
+    Some(starting.swap_remove(index).1)
+}
+
+impl frontend::Session {
+    /// Status events are delivered on the worker after the snapshot lock is released.
+    pub fn start_with_events(
+        config: Config,
+        offline: bool,
+        start_paused: bool,
+        bench_changed: Option<EventCallback>,
+        status_changed: Option<EventCallback>,
+    ) -> Result<Self> {
+        let Some(status) = status_changed else {
+            return Self::start_with_bench_events(config, offline, start_paused, bench_changed);
+        };
+        let token: EventCallback = Arc::new(|| {});
+        STARTING_FRONTENDS.lock().map_err(|_| "frontend-lock")?.push((
+            token.clone(),
+            FrontendEvents {
+                bench: bench_changed,
+                status,
+            },
+        ));
+        let session =
+            Self::start_with_bench_events(config, offline, start_paused, Some(token.clone()));
+        if session.is_err() {
+            drop(take_frontend_events(&token));
+        }
+        session
+    }
+}
+
+#[derive(Default)]
+struct StatusEvents {
+    notify: Option<EventCallback>,
+    connection: Option<Connection>,
+    overlay: Option<Arc<crate::overlay_frame::Frame>>,
+    selection: Option<crate::champ_select::View>,
+}
+
+impl StatusEvents {
+    fn published(&mut self, status: std::sync::MutexGuard<'_, Status>) {
+        let Some(notify) = self.notify.as_ref() else {
+            return;
+        };
+        // Each publication gets a new Arc, including statistics updates to the same frame.
+        let overlay_changed = match (&self.overlay, &status.pipeline.overlay) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
+        let selection_changed = self.selection != status.selection;
+        if !overlay_changed && !selection_changed && self.connection == status.connection {
+            return;
+        }
+        self.connection = status.connection;
+        self.overlay.clone_from(&status.pipeline.overlay);
+        if selection_changed {
+            self.selection.clone_from(&status.selection);
+        }
+        drop(status);
+        notify();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frontend_status_events_follow_the_published_phase() {
+    let fixture = crate::preferences::locale_tests::Fixture::new();
+    fixture.dataset("zh-CN", "1.0", true);
+    let (send, events) = std::sync::mpsc::channel();
+    let bench = send.clone();
+    let session = frontend::Session::start_with_events(
+        fixture.config(),
+        true,
+        true,
+        Some(Arc::new(move || {
+            let _ = bench.send("bench");
+        })),
+        Some(Arc::new(move || {
+            let _ = send.send("status");
+        })),
+    )
+    .unwrap();
+
+    session.set_running(true).unwrap();
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)), Ok("status"));
+    assert_eq!(
+        session.snapshot().connection,
+        Some(Connection::Connected(fuze_runtime::session::Phase::ClientReady))
+    );
+    session.set_running(false).unwrap();
+    assert_eq!(events.recv_timeout(Duration::from_secs(5)), Ok("status"));
+    assert_eq!(session.snapshot().connection, None);
+}
+
 fn engine(
     mut config: Config,
     shared: Arc<Shared>,
     fixture: bool,
     bench_changed: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    let (bench_changed, notify) = match bench_changed.as_ref().and_then(take_frontend_events) {
+        Some(events) => (events.bench, Some(events.status)),
+        None => (bench_changed, None),
+    };
+    let mut status_events = StatusEvents {
+        notify,
+        ..Default::default()
+    };
     let cache = std::env::var_os("LOCALAPPDATA")
         .map(|p| std::path::PathBuf::from(p).join("FuzeRustPreview/client-data"));
     if !fixture {
@@ -447,6 +568,7 @@ fn engine(
                 if let Ok(mut status) = shared.status.lock() {
                     status.pipeline = controller.status();
                     status.selection = None;
+                    status_events.published(status);
                 }
                 background.allow_activation();
             }
@@ -515,6 +637,7 @@ fn engine(
                 status.pipeline = controller.status();
                 status.selection = None;
                 status.playing = None;
+                status_events.published(status);
             }
         } else if desired == EXPORT {
             controller.suspend();
@@ -765,6 +888,7 @@ fn engine(
                 } else {
                     "保存未完成；仍使用原设置。"
                 });
+                status_events.published(s);
             }
             shared.finish_request(desired, resume);
             shared.resume_apply.store(PAUSED, Ordering::Release);
@@ -789,6 +913,7 @@ fn engine(
                     fuze_runtime::session::Phase::ClientReady,
                 ));
                 status.selection = champions.selection();
+                status_events.published(status);
             }
         } else {
             if last_mode != RUNNING {
@@ -856,6 +981,7 @@ fn engine(
                     } else if s.update_error.is_none() {
                         s.notice = None;
                     }
+                    status_events.published(s);
                 }
             }
         }

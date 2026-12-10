@@ -65,6 +65,8 @@ pub struct RouteTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Comparison {
     pub decisions: CardSlots<Decision>,
+    pub tiers: CardSlots<Option<contextual_advice::Tier>>,
+    pub suggest_reroll: bool,
     pub reasons: CardSlots<String>,
     pub stage_summary: CardSlots<String>,
     pub history: CardSlots<HistoryDisplay>,
@@ -97,6 +99,8 @@ impl Comparison {
     pub(crate) fn for_layout(layout: Layout) -> Self {
         Self {
             decisions: layout.empty_slots(),
+            tiers: layout.empty_slots(),
+            suggest_reroll: false,
             reasons: layout.empty_slots(),
             stage_summary: layout.empty_slots(),
             history: layout.empty_slots(),
@@ -980,6 +984,14 @@ impl Reference {
         view.decisions = match &candidates {
             CardSlots::Three(cards) => contextual_advice::decide(cards).into(),
             CardSlots::Four(cards) => contextual_advice::decide(cards).into(),
+        };
+        view.tiers = CardSlots::from_fn(layout, |i| {
+            contextual_advice::Tier::classify(candidates[i].score, view.history[i].delta_points)
+        });
+        let hero_baseline = history.and_then(|h| h.baseline.as_ref()).map(|b| b.rate.value);
+        view.suggest_reroll = match &candidates {
+            CardSlots::Three(cards) => contextual_advice::suggest_reroll(cards, hero_baseline),
+            CardSlots::Four(cards) => contextual_advice::suggest_reroll(cards, hero_baseline),
         };
         view.stage_rates = candidates
             .each_ref()
