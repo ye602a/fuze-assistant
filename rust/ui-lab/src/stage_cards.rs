@@ -79,6 +79,7 @@ pub struct Comparison {
     /// One source line only when every visible numeric/route module shares this scope.
     pub footer: String,
     pub mechanisms: CardSlots<Option<fuze_data::mechanism_reference::Notice>>,
+    pub build_pivots: CardSlots<Option<String>>,
     pub combos: CardSlots<fuze_worker_host::augment_combos::Reference>,
     /// Other champions' observed routes are display-only and never become hero evidence.
     pub cross_hero: CardSlots<Option<fuze_worker_host::cross_hero_routes::Reference>>,
@@ -110,6 +111,7 @@ impl Comparison {
             future_targets: layout.empty_slots(),
             footer: String::new(),
             mechanisms: layout.empty_slots(),
+            build_pivots: layout.empty_slots(),
             combos: layout.empty_slots(),
             cross_hero: layout.empty_slots(),
             combo_secondary: layout.empty_slots(),
@@ -1019,6 +1021,10 @@ impl Reference {
             view.reasons[i] = reason_text(decision, &names);
             view.mechanisms[i] = ids[i].and_then(|id| {
                 fuze_data::mechanism_reference::notice(id, &self.owned, mechanism_patch?)
+            });
+            view.build_pivots[i] = frame.cards[i].as_ref().and_then(|card| {
+                fuze_data::build_synergy::card_direction(&card.name, &card.description)
+                    .map(|dir| format!("出装方向 · {dir}"))
             });
             view.stage_summary[i] = if usable && !eligible[i] {
                 withheld = true;

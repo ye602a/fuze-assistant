@@ -181,6 +181,64 @@ pub fn decode_ctc(values: &[f32], classes: usize, dictionary: &[String]) -> Resu
     }
     Ok((text, if count > 0 { score / count as f32 } else { 0.0 }))
 }
+/// Count physical CPU cores (borrowing FPW's RelationProcessorCore query) so ONNX
+/// CPU inference does not oversubscribe SMT hyperthreads on hybrid or desktop CPUs.
+fn physical_cpu_cores() -> usize {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalProcessorInformationEx(
+                relationship: i32,
+                buffer: *mut u8,
+                returned_length: *mut u32,
+            ) -> i32;
+        }
+        const RELATION_PROCESSOR_CORE: i32 = 0;
+        let mut len: u32 = 0;
+        unsafe {
+            GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len);
+        }
+        if len >= 8 && len <= 1024 * 1024 {
+            let mut buf = vec![0u8; len as usize];
+            let ok = unsafe {
+                GetLogicalProcessorInformationEx(
+                    RELATION_PROCESSOR_CORE,
+                    buf.as_mut_ptr(),
+                    &mut len,
+                )
+            };
+            if ok != 0 {
+                let mut offset = 0usize;
+                let mut cores = 0usize;
+                let limit = (len as usize).min(buf.len());
+                while offset + 8 <= limit {
+                    let size = u32::from_ne_bytes(
+                        buf[offset + 4..offset + 8].try_into().unwrap_or([0; 4]),
+                    ) as usize;
+                    if size < 8 || offset + size > limit {
+                        break;
+                    }
+                    cores += 1;
+                    offset += size;
+                }
+                if cores > 0 {
+                    return cores;
+                }
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).max(1))
+        .unwrap_or(2)
+}
+
+#[cfg(test)]
+#[test]
+fn physical_cpu_cores_returns_positive_count() {
+    assert!(physical_cpu_cores() >= 1);
+}
+
 impl Recognizer {
     pub fn new(
         model: &Path,
@@ -208,9 +266,7 @@ impl Recognizer {
             return Err("invalid-dictionary".into());
         }
         let intra_threads = if backend == Backend::Cpu {
-            std::thread::available_parallelism()
-                .map(|n| (n.get() / 2).clamp(2, 4))
-                .unwrap_or(2)
+            physical_cpu_cores().clamp(2, 4)
         } else {
             1
         };
