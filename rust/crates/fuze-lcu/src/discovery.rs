@@ -156,6 +156,25 @@ pub(crate) fn with_directory_fallback<T>(
         }
     }
 }
+fn process_image_path(process: HANDLE) -> Option<PathBuf> {
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    unsafe {
+        if QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) != 0 {
+            return Some(PathBuf::from(String::from_utf16_lossy(
+                &path[..length as usize],
+            )));
+        }
+        if GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        let mut path = vec![0u16; 32768];
+        length = path.len() as u32;
+        (QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) != 0)
+            .then(|| PathBuf::from(String::from_utf16_lossy(&path[..length as usize])))
+    }
+}
+
 fn discover_command() -> Result<Option<Candidate>> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -188,12 +207,7 @@ fn discover_command() -> Result<Option<Candidate>> {
                     denied = true;
                 } else {
                     let process = Handle(p);
-                    let mut path = vec![0u16; 32768];
-                    let mut length = path.len() as u32;
-                    let readable =
-                        QueryFullProcessImageNameW(p, 0, path.as_mut_ptr(), &mut length) != 0;
-                    let image = readable
-                        .then(|| PathBuf::from(String::from_utf16_lossy(&path[..length as usize])));
+                    let image = process_image_path(p);
                     if image.is_none() {
                         denied = true;
                     }
@@ -283,13 +297,7 @@ fn discover_lockfile() -> Result<Option<Candidate>> {
                     denied = true;
                 } else {
                     let process = Handle(process);
-                    let mut path = vec![0u16; 32768];
-                    let mut length = path.len() as u32;
-                    let readable =
-                        QueryFullProcessImageNameW(process.0, 0, path.as_mut_ptr(), &mut length)
-                            != 0;
-                    let image = readable
-                        .then(|| PathBuf::from(String::from_utf16_lossy(&path[..length as usize])));
+                    let image = process_image_path(process.0);
                     if image.is_none() {
                         denied = true;
                     }
@@ -353,13 +361,13 @@ struct Connected {
     process: Watch,
     pid: u32,
     client: ReadOnlyClient,
+    locale: Option<crate::locale::Locale>,
     root: PathBuf,
 }
 /// Own this on a dedicated control/IO thread. `poll` is synchronous, bounded per WinHTTP
 /// operation, not hard-cancellable. Caller schedules `wake_at`; no UI/OCR thread invocation.
 pub struct AutoClient {
     manual: Option<PathBuf>,
-    locale: Option<crate::locale::Locale>,
     dirty: bool,
     last_read: u64,
     verified_at: Option<Instant>,
@@ -372,7 +380,6 @@ impl Default for AutoClient {
     fn default() -> Self {
         Self {
             manual: None,
-            locale: None,
             dirty: false,
             last_read: 0,
             verified_at: None,
@@ -441,7 +448,7 @@ impl AutoClient {
         self.verified_at
     }
     pub fn locale(&self) -> Option<crate::locale::Locale> {
-        self.locale
+        self.connection.as_ref().and_then(|c| c.locale)
     }
     pub fn event_observed(&self) -> bool {
         self.connection
@@ -462,7 +469,6 @@ impl AutoClient {
         self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
     pub fn pause(&mut self) {
-        self.locale = None;
         self.context = None;
         self.verified_at = None;
         self.connection = None;
@@ -475,7 +481,11 @@ impl AutoClient {
         let now = self.now_ms();
         if let Some(connection) = &mut self.connection {
             if let Some(socket) = &mut connection.socket {
-                match socket.poll() {
+                let events = socket.poll();
+                if socket.take_locale_changed() {
+                    connection.locale = None;
+                }
+                match events {
                     Ok(dirty) => self.dirty |= dirty,
                     Err(_) => {
                         connection.socket = None;
@@ -494,7 +504,6 @@ impl AutoClient {
         }
         self.context = None;
         self.verified_at = None;
-        self.locale = None;
         self.dirty = false;
         let result = (|| {
             if let Some(c) = &self.connection {
@@ -515,6 +524,7 @@ impl AutoClient {
                     process: c.process,
                     pid: c.pid,
                     client: ReadOnlyClient::new(c.credentials)?,
+                    locale: None,
                     root: c.root,
                 });
             }
@@ -537,13 +547,14 @@ impl AutoClient {
                 }
                 lobby.ux_pid = c.ux_pid.unwrap_or(0);
             }
-            let locale = c.client.locale(c.pid).ok();
+            if c.locale.is_none() {
+                c.locale = c.client.locale(c.pid).ok();
+            }
             if !c.process.alive() {
                 return Err(Error::Discovery);
             }
             self.context = Some(context);
             self.verified_at = Some(Instant::now());
-            self.locale = locale;
             if c.socket.is_none() && now >= c.socket_retry {
                 c.socket = c.client.websocket().ok();
                 c.socket_retry = now.saturating_add(30000);

@@ -3,6 +3,7 @@
 use super::{basic, parse_phase, status, wipe, Credentials, Endpoint, Error, Result};
 use fuze_runtime::session::Phase;
 use std::{
+    cell::RefCell,
     ffi::c_void,
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -502,6 +503,15 @@ fn parse_active_dead(active: &[u8], players: &[u8]) -> Option<bool> {
     let dead = matches.next()?.dead;
     matches.next().is_none().then_some(dead)
 }
+struct LiveClient {
+    connection: Handle,
+    _session: Handle,
+}
+
+thread_local! {
+    static LIVE_CLIENT: RefCell<Option<LiveClient>> = const { RefCell::new(None) };
+}
+
 pub(crate) fn live_probe(index: usize) -> Result<Vec<u8>> {
     let (path, limit) = match index {
         0 => ("/swagger/v3/openapi.json", 2 * 1024 * 1024),
@@ -510,89 +520,122 @@ pub(crate) fn live_probe(index: usize) -> Result<Vec<u8>> {
         3 => ("/liveclientdata/playerlist", 256 * 1024),
         _ => return Err(Error::AuthInput),
     };
-    struct Body(Vec<u8>);
-    impl Drop for Body {
-        fn drop(&mut self) {
-            wipe(&mut self.0);
+    LIVE_CLIENT.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(LiveClient::new()?);
+        }
+        let result = cached.as_ref().unwrap().probe(path, limit);
+        if matches!(result, Err(Error::Transport)) {
+            // Drop a failed pool so the next probe can connect to a restarted live client.
+            *cached = None;
+        }
+        result
+    })
+}
+
+impl LiveClient {
+    fn new() -> Result<Self> {
+        unsafe {
+            let session = Handle::new(WinHttpOpen(
+                wide("Fuze-level-local").as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                null(),
+                null(),
+                0,
+            ))?;
+            ok(WinHttpSetTimeouts(session.0, 300, 300, 300, 300))?;
+            let connection = Handle::new(WinHttpConnect(
+                session.0,
+                wide("127.0.0.1").as_ptr(),
+                2999,
+                0,
+            ))?;
+            Ok(Self {
+                connection,
+                _session: session,
+            })
         }
     }
-    unsafe {
-        let session = Handle::new(WinHttpOpen(
-            wide("Fuze-level-local").as_ptr(),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
-            null(),
-            null(),
-            0,
-        ))?;
-        ok(WinHttpSetTimeouts(session.0, 300, 300, 300, 300))?;
-        let connection = Handle::new(WinHttpConnect(
-            session.0,
-            wide("127.0.0.1").as_ptr(),
-            2999,
-            0,
-        ))?;
-        let request = Handle::new(WinHttpOpenRequest(
-            connection.0,
-            wide("GET").as_ptr(),
-            wide(path).as_ptr(),
-            null(),
-            null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        option(
-            &request,
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-        )?;
-        option(
-            &request,
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
-        )?;
-        option(
-            &request,
-            WINHTTP_OPTION_SECURITY_FLAGS,
-            SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
-        )?;
-        ok(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
-        ok(WinHttpReceiveResponse(request.0, null_mut()))?;
-        let mut code = 0u32;
-        let mut size = 4u32;
-        ok(WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut code as *mut u32).cast(),
-            &mut size,
-            null_mut(),
-        ))?;
-        if code != 200 {
-            return Err(Error::HttpStatus);
-        }
-        let started = Instant::now();
-        let mut body = Body(Vec::with_capacity(4096));
-        for _ in 0..(limit / 4096 + 1) {
-            if started.elapsed() > Duration::from_millis(900) {
-                return Err(Error::Transport);
+
+    fn probe(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        const READ_BYTES: usize = 4096;
+        struct Body(Vec<u8>);
+        impl Drop for Body {
+            fn drop(&mut self) {
+                wipe(&mut self.0);
             }
-            let mut buffer = Body(vec![0; 4096]);
-            let mut read = 0;
-            ok(WinHttpReadData(
-                request.0,
-                buffer.0.as_mut_ptr().cast(),
-                4096,
-                &mut read,
+        }
+        struct Scratch([u8; READ_BYTES]);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                wipe(&mut self.0);
+            }
+        }
+        unsafe {
+            let request = Handle::new(WinHttpOpenRequest(
+                self.connection.0,
+                wide("GET").as_ptr(),
+                wide(path).as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
             ))?;
-            if read == 0 {
-                return Ok(std::mem::take(&mut body.0));
+            option(
+                &request,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+            )?;
+            option(
+                &request,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
+            )?;
+            option(
+                &request,
+                WINHTTP_OPTION_SECURITY_FLAGS,
+                SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
+            )?;
+            ok(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
+            ok(WinHttpReceiveResponse(request.0, null_mut()))?;
+            let mut code = 0u32;
+            let mut size = 4u32;
+            ok(WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut code as *mut u32).cast(),
+                &mut size,
+                null_mut(),
+            ))?;
+            if code != 200 {
+                return Err(Error::HttpStatus);
             }
-            if body.0.len() + read as usize > limit {
-                return Err(Error::ResponseLimit);
+            let started = Instant::now();
+            let mut body = Body(Vec::with_capacity(READ_BYTES));
+            let mut buffer = Scratch([0; READ_BYTES]);
+            for _ in 0..(limit / READ_BYTES + 1) {
+                if started.elapsed() > Duration::from_millis(900) {
+                    return Err(Error::Transport);
+                }
+                let mut read = 0;
+                ok(WinHttpReadData(
+                    request.0,
+                    buffer.0.as_mut_ptr().cast(),
+                    READ_BYTES as u32,
+                    &mut read,
+                ))?;
+                if read == 0 {
+                    return Ok(std::mem::take(&mut body.0));
+                }
+                if body.0.len() + read as usize > limit {
+                    return Err(Error::ResponseLimit);
+                }
+                body.0.extend_from_slice(&buffer.0[..read as usize]);
             }
-            body.0.extend_from_slice(&buffer.0[..read as usize]);
+            Err(Error::ResponseLimit)
         }
-        Err(Error::ResponseLimit)
     }
 }
 

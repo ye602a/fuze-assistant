@@ -10,7 +10,7 @@ use fuze_contract::{
 use fuze_data::Prepared;
 use fuze_native_overlay::native::HiddenOverlay;
 use fuze_runtime::{
-    gate::Selection,
+    gate::{Mode, Selection},
     session::{FrameKey, Phase, Session, Ticket},
 };
 use std::time::{Duration, Instant};
@@ -67,6 +67,21 @@ fn finish_session(
         Ok(snapshot)
     }
 }
+
+fn capture_delay(source: &str, recognition_due: bool, mode: Mode, interval: u64) -> Option<u64> {
+    if !recognition_due {
+        Some(500)
+    } else if source.starts_with("screen-") {
+        Some(if matches!(mode, Mode::Pending | Mode::Selection) {
+            interval
+        } else {
+            500
+        })
+    } else {
+        None
+    }
+}
+
 impl Pipeline {
     pub fn scheduling(&self) -> (fuze_runtime::gate::Mode, u64, Option<u8>) {
         let (d, next) = self.session.level_schedule(self.now());
@@ -496,7 +511,7 @@ impl Pipeline {
                 let _ = self.overlay.statistics(extra.statistics);
             }
         }
-        let saving = self.scheduling().0 == fuze_runtime::gate::Mode::Saving;
+        let saving = self.scheduling().0 == Mode::Saving;
         if let Some(capture) = self.capture.as_mut() {
             capture.saving(saving);
         }
@@ -528,6 +543,7 @@ impl Pipeline {
         self.diagnostic_active = diagnostic_due;
         self.diagnostic_ocr = None;
         let mut diagnostic_sample = None;
+        let mut ready_at = None;
         capture.pick_probe(self.picks.probe());
         let captured = crate::augment_picks::Recorder::timestamp();
         let result = (|| match capture
@@ -548,11 +564,9 @@ impl Pipeline {
                     ));
                 }
                 self.last_capture = Some(Instant::now());
+                ready_at = Some(self.now());
                 self.capture_state = "receiving";
                 self.busy_streak = 0;
-                if capture.source().starts_with("screen-") || !recognition_due {
-                    self.next_capture_at = self.now().saturating_add(500);
-                }
                 let key = FrameKey {
                     epoch: capture.key().0,
                     sequence: capture.key().1,
@@ -669,10 +683,20 @@ impl Pipeline {
             }
             FrameStatus::Timeout | FrameStatus::Duplicate => {
                 self.capture_state = "waiting-frame";
-                self.next_capture_at = self.now().saturating_add(500);
+                let (mode, interval, _) = self.scheduling();
+                let delay =
+                    capture_delay(capture.source(), recognition_due, mode, interval).unwrap_or(500);
+                self.next_capture_at = self.now().saturating_add(delay);
                 Ok(None)
             }
         })();
+        if let Some(at) = ready_at {
+            // The first visible frame can move the gate into Selection while being processed.
+            let (mode, interval, _) = self.scheduling();
+            if let Some(delay) = capture_delay(capture.source(), recognition_due, mode, interval) {
+                self.next_capture_at = at.saturating_add(delay);
+            }
+        }
         if diagnostic_due
             && self
                 .diagnostics
@@ -754,6 +778,39 @@ impl Drop for Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_screen_sources_preserve_the_level_gate_burst_cadence() {
+        for source in ["screen-stream", "screen-bitmap"] {
+            let mut session = Session::new("zh-CN@fixture".into()).unwrap();
+            session.update_phase(Phase::InProgress).unwrap();
+
+            let (fallback, _) = session.level_schedule(0);
+            assert_eq!(fallback.mode, Mode::Fallback);
+            assert_eq!(
+                capture_delay(source, true, fallback.mode, fallback.interval_ms),
+                Some(500)
+            );
+
+            session.update_level(3, 0);
+            for (at, mode) in [(0, Mode::Pending), (250, Mode::Selection)] {
+                session.screen_probe(mode == Mode::Selection, false, at);
+                let (decision, _) = session.level_schedule(at);
+                assert_eq!(decision.mode, mode);
+                let next = at + capture_delay(source, true, mode, decision.interval_ms).unwrap();
+                assert_eq!(next.max(session.wake_at(at).unwrap()), at + 250);
+                assert_eq!(
+                    capture_delay(source, false, mode, decision.interval_ms),
+                    Some(500)
+                );
+            }
+        }
+        assert_eq!(
+            capture_delay("window-stream", true, Mode::Fallback, 1500),
+            None
+        );
+    }
+
     #[test]
     fn expired_completed_jobs_report_exhaustion_instead_of_silently_stopping() {
         let mut session = Session::new("zh-CN@fixture".into()).unwrap();

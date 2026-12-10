@@ -57,10 +57,10 @@ pub struct FrameResult {
 // Locate one title line inside the legacy title envelope, without another inference or
 // full-screen text fallback. The larger glyph band wins over the small category label.
 // Only the three title crops are scanned; preserve card order and glyph aspect ratio.
-fn erase_persistent_frame_columns(mut crop: RgbImage) -> RgbImage {
+fn erase_persistent_frame_columns(crop: &mut RgbImage) {
     let (w, h) = crop.dimensions();
     if w < 16 || h < 8 {
-        return crop;
+        return;
     }
     let edge = w * 8 / 100;
     for x in edge..w - edge {
@@ -76,38 +76,45 @@ fn erase_persistent_frame_columns(mut crop: RgbImage) -> RgbImage {
             }
         }
     }
-    crop
 }
 
-fn trim_title_padding(crop: RgbImage) -> RgbImage {
+fn trim_title_padding(mut crop: RgbImage) -> RgbImage {
     // Card borders can stay bright for every row and masquerade as a full-height title band.
-    let crop = trim_title_rows(erase_persistent_frame_columns(crop));
+    erase_persistent_frame_columns(&mut crop);
     let (w, h) = crop.dimensions();
+    let (top, bottom) = trim_title_rows(&crop);
+    let height = bottom - top;
     let edge = w * 8 / 100;
     let mut first = w;
     let mut last = 0;
     for x in edge..w - edge {
-        let bright = (0..h)
+        let bright = (top..bottom)
             .filter(|&y| {
                 let p = crop.get_pixel(x, y);
                 p[0] >= 160 && p[1] >= 160 && p[2] >= 130
             })
             .count() as u32;
-        if bright >= 3 && bright < h * 85 / 100 {
+        if bright >= 3 && bright < height * 85 / 100 {
             first = first.min(x);
             last = last.max(x);
         }
     }
-    if first < last && last - first >= 12 {
-        let left = first.saturating_sub(h / 2);
-        let right = (last + 1 + h / 2).min(w);
-        image::imageops::crop_imm(&crop, left, 0, right - left, h).to_image()
+    let (left, right) = if first < last && last - first >= 12 {
+        (
+            first.saturating_sub(height / 2),
+            (last + 1 + height / 2).min(w),
+        )
     } else {
+        (0, w)
+    };
+    if (left, top, right, bottom) == (0, 0, w, h) {
         crop
+    } else {
+        image::imageops::crop_imm(&crop, left, top, right - left, height).to_image()
     }
 }
 
-fn trim_title_rows(crop: RgbImage) -> RgbImage {
+fn trim_title_rows(crop: &RgbImage) -> (u32, u32) {
     let (w, h) = crop.dimensions();
     let edge = w * 8 / 100;
     let inner = w - edge * 2;
@@ -141,11 +148,9 @@ fn trim_title_rows(crop: RgbImage) -> RgbImage {
         });
     if let Some((top, bottom)) = band {
         let padding = ((bottom - top) / 3).max(2);
-        let top = top.saturating_sub(padding);
-        let bottom = (bottom + padding).min(h);
-        image::imageops::crop_imm(&crop, 0, top, w, bottom - top).to_image()
+        (top.saturating_sub(padding), (bottom + padding).min(h))
     } else {
-        crop
+        (0, h)
     }
 }
 
@@ -201,8 +206,15 @@ impl Recognizer {
         if dictionary.len() < 2 || dictionary.len() > 20000 || catalog.len() > 10000 {
             return Err("invalid-dictionary".into());
         }
+        let intra_threads = if backend == Backend::Cpu {
+            std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(2, 4))
+                .unwrap_or(2)
+        } else {
+            1
+        };
         let mut builder = Session::builder()?
-            .with_intra_threads(1)?
+            .with_intra_threads(intra_threads)?
             .with_inter_threads(1)?
             .with_parallel_execution(false)?
             .with_config_entry("session.intra_op.allow_spinning", "0")?
@@ -314,19 +326,32 @@ impl Recognizer {
         self.warmed = true;
         Ok(())
     }
-    fn prepare_crop(crop: RgbImage) -> PreparedTitle {
-        let width =
-            ((crop.width() as f64 * 48.0 / crop.height() as f64).round() as u32).clamp(16, 1024);
-        let resized = image::imageops::resize(&crop, width, 48, FilterType::Triangle);
-        let plane = (width * 48) as usize;
+    fn prepare_crop(crop: RgbImage, fixed_width: Option<usize>) -> PreparedTitle {
+        let natural_width =
+            ((crop.width() as f64 * 48.0 / crop.height() as f64).round() as usize).max(16);
+        let (width, height) = match fixed_width {
+            Some(max_width) if natural_width > max_width => {
+                let height = (crop.height() as usize * max_width / crop.width() as usize).max(1);
+                (max_width, height)
+            }
+            _ => (natural_width.min(1024), 48),
+        };
+        let resized =
+            image::imageops::resize(&crop, width as u32, height as u32, FilterType::Triangle);
+        let stride = fixed_width.unwrap_or(width);
+        let top = (48 - height) / 2;
+        let plane = stride * 48;
         let mut input = vec![0f32; 3 * plane];
-        for (i, p) in resized.pixels().enumerate() {
-            for c in 0..3 {
-                input[c * plane + i] = p[c] as f32 / 127.5 - 1.0;
+        for (y, row) in resized.rows().enumerate() {
+            let offset = (top + y) * stride;
+            for (x, p) in row.enumerate() {
+                for c in 0..3 {
+                    input[c * plane + offset + x] = p[c] as f32 / 127.5 - 1.0;
+                }
             }
         }
         PreparedTitle {
-            width: width as usize,
+            width: stride,
             data: input,
         }
     }
@@ -361,9 +386,7 @@ impl Recognizer {
         ))
     }
     fn recognize_crop(&mut self, crop: RgbImage) -> Result<(String, f32)> {
-        let input = Self::prepare_crop(crop);
-        let padded = pad_input(&input, self.fixed_width)?;
-        let input = padded.as_ref().unwrap_or(&input);
+        let input = Self::prepare_crop(crop, self.fixed_width);
         let tensor =
             TensorRef::from_array_view(([1usize, 3, 48, input.width], input.data.as_slice()))
                 .map_err(|_| "invalid-prepared-input")?;
@@ -381,9 +404,8 @@ impl Recognizer {
         Ok(fuze_contract::titles::regions(w, h)?
             .into_iter()
             .map(|r| {
-                Self::prepare_crop(trim_title_padding(
-                    image::imageops::crop_imm(image, r.x, r.y, r.width, r.height).to_image(),
-                ))
+                let crop = image::imageops::crop_imm(image, r.x, r.y, r.width, r.height).to_image();
+                Self::prepare_crop(trim_title_padding(crop), None)
             })
             .collect())
     }
@@ -411,7 +433,14 @@ impl Recognizer {
         &mut self,
         atlas: &fuze_contract::titles::Atlas<'_>,
     ) -> Result<FrameResult> {
-        self.recognize_crops(atlas.layout, |i| {
+        self.recognize_atlas_reusing(atlas, None)
+    }
+    pub fn recognize_atlas_reusing(
+        &mut self,
+        atlas: &fuze_contract::titles::Atlas<'_>,
+        cached: Option<&reuse::ReusedSlots>,
+    ) -> Result<FrameResult> {
+        self.recognize_crops(atlas.layout, cached, |i| {
             RgbImage::from_raw(atlas.title_width, atlas.title_height, atlas.rgb_slot(i)?)
                 .ok_or_else(|| "invalid-title-buffer".into())
         })
@@ -423,7 +452,7 @@ impl Recognizer {
         mut crop: impl FnMut(u32, u32, u32, u32) -> Result<RgbImage>,
     ) -> Result<FrameResult> {
         let regions = fuze_contract::titles::regions(w, h)?;
-        self.recognize_crops(fuze_contract::Layout::Three, |i| {
+        self.recognize_crops(fuze_contract::Layout::Three, None, |i| {
             let r = regions[i];
             crop(r.x, r.y, r.width, r.height)
         })
@@ -431,6 +460,7 @@ impl Recognizer {
     fn recognize_crops(
         &mut self,
         layout: fuze_contract::Layout,
+        cached: Option<&reuse::ReusedSlots>,
         mut crop: impl FnMut(usize) -> Result<RgbImage>,
     ) -> Result<FrameResult> {
         let started = Instant::now();
@@ -439,8 +469,15 @@ impl Recognizer {
         let mut shards = CardSlots::from_fn(layout, |_| false);
         let mut title_reads =
             CardSlots::from_fn(layout, |_| fuze_contract::wire::TitleRead::Unknown);
+        let mut inferred = false;
         // One recognition pass per card; locate its title inside the bounded envelope.
         for (i, slot) in slots.iter_mut().enumerate() {
+            if let Some((previous, read)) = cached.and_then(|slots| slots.get(i)?.as_ref()) {
+                *slot = previous.clone();
+                title_reads[i] = *read;
+                continue;
+            }
+            inferred = true;
             let (name, confidence) = self.recognize_crop(trim_title_padding(crop(i)?))?;
             let shard_name = layout == Layout::Three && selection::shard_title(&name, 1.0);
             shards[i] = shard_name && confidence.is_finite() && confidence >= 0.9;
@@ -460,7 +497,11 @@ impl Recognizer {
             title_kind: selection::classify(&slots, &shards),
             title_reads,
             slots,
-            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            elapsed_ms: if inferred {
+                started.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            },
             selection_confirmed: false,
         })
     }
@@ -562,13 +603,19 @@ mod tests {
                 crop.put_pixel(x, y, image::Rgb([255, 255, 255]));
             }
         }
-        let input = Recognizer::prepare_crop(trim_title_padding(crop));
+        let crop = trim_title_padding(crop);
+        let input = Recognizer::prepare_crop(crop.clone(), None);
         assert!(input.width > 512);
         let fitted = pad_input(&input, Some(512)).unwrap().unwrap();
         assert_eq!(fitted.width, 512);
         assert_eq!(fitted.data.len(), 3 * 48 * 512);
         assert!(fitted.data.iter().all(|v| v.is_finite()));
         assert!(pad_input(&input, None).unwrap().is_none());
+        let fitted = Recognizer::prepare_crop(crop, Some(512));
+        assert_eq!(fitted.width, 512);
+        assert_eq!(fitted.data.len(), 3 * 48 * 512);
+        assert!(fitted.data[..512].iter().all(|&v| v == 0.));
+        assert!(fitted.data[24 * 512..25 * 512].iter().any(|&v| v != 0.));
     }
     #[test]
     fn persistent_card_edge_does_not_hide_a_short_title_row() {

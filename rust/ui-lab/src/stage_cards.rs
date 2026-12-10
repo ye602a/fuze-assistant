@@ -289,6 +289,25 @@ pub(crate) fn stage_text(decision: &Decision) -> String {
     }
 }
 
+pub(crate) fn slot_label(count: usize, slot: usize) -> &'static str {
+    if count <= 3 {
+        match slot {
+            0 => "左",
+            1 => "中",
+            2 => "右",
+            _ => "其他",
+        }
+    } else {
+        match slot {
+            0 => "1号",
+            1 => "2号",
+            2 => "3号",
+            3 => "4号",
+            _ => "其他",
+        }
+    }
+}
+
 /// Explain a comparison within each stage, never the same augment across populations.
 /// The candidates already passed the source/batch checks used by the decision engine.
 fn stage_comparison(
@@ -351,11 +370,12 @@ fn stage_comparison(
         }
         parts.join(" · ")
     };
-    let summary = format!("对{}卡：{directions}", ["左", "中", "右"][*other_slot]);
+    let target_label = slot_label(candidates.len(), *other_slot);
+    let summary = format!("对{target_label}卡：{directions}");
     let detail = format!(
         "\n\n阶段对照对象：{}（{}卡）\n{}\n未标记的阶段缺少明确比较证据。优/弱仅比较同阶段的两项历史记录，不代表该强化跨阶段变强或变弱；当前正式轮次仍未确认。",
         names.get(&contrast.other).cloned().unwrap_or_else(|| format!("强化 #{}", contrast.other)),
-        ["左", "中", "右"][*other_slot],
+        target_label,
         contrast.orders.iter().enumerate().map(|(i, order)| format!(
             "第{}次：{}", i + 1, match order {
                 Some(Ordering::Greater) => "本卡历史胜率较高",
@@ -1872,5 +1892,56 @@ mod tests {
             .cross_hero
             .iter()
             .all(Option::is_none));
+    }
+
+    #[test]
+    fn four_card_stage_comparison_formats_fourth_slot_without_panicking() {
+        let rate = |value: f64| Rate {
+            value,
+            games: Some(10_000),
+            wins: None,
+        };
+        let mut candidates = [
+            Candidate {
+                id: Some(101),
+                score: Some(0.5),
+                stages: [Some(rate(0.50)); 4],
+                ..Default::default()
+            },
+            Candidate {
+                id: Some(102),
+                score: Some(0.5),
+                stages: [Some(rate(0.50)); 4],
+                ..Default::default()
+            },
+            Candidate {
+                id: Some(103),
+                score: Some(0.5),
+                stages: [Some(rate(0.50)); 4],
+                ..Default::default()
+            },
+            Candidate {
+                id: Some(104),
+                score: Some(0.9),
+                stages: [Some(rate(0.75)); 4],
+                ..Default::default()
+            },
+        ];
+        candidates[0].stages = [Some(rate(0.48)); 4];
+        let decisions = contextual_advice::decide(&candidates);
+        let names = HashMap::from([
+            (101, "甲".into()),
+            (102, "乙".into()),
+            (103, "丙".into()),
+            (104, "丁".into()),
+        ]);
+        let (summary, detail, display) =
+            stage_comparison(&candidates, 0, &decisions[0], &names).unwrap();
+        assert_eq!(display.other_slot, 3);
+        assert!(summary.contains("对4号卡"));
+        assert!(detail.contains("（4号卡）"));
+        assert_eq!(slot_label(3, 0), "左");
+        assert_eq!(slot_label(3, 2), "右");
+        assert_eq!(slot_label(4, 3), "4号");
     }
 }

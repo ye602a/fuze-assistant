@@ -1,14 +1,18 @@
 //! GPU desktop duplication, without WGC's capture indicator or a permission dialog.
 //! Only selection and pick ROIs are copied to CPU memory.
 use super::*;
-use crate::pick_pixels::{PickPixels, PickProbe};
-use fuze_contract::titles::{regions, Atlas};
+use crate::{
+    pick_pixels::{PickPixels, PickProbe},
+    selection_frame::CaptureRegions,
+};
+use fuze_contract::titles::Atlas;
 
 pub struct DesktopStream {
     duplication: IDXGIOutputDuplication,
     reader: SelectionReader,
     pick_reader: RoiReader,
     pick_regions: Option<[Region; 2]>,
+    regions: CaptureRegions,
     size: (u32, u32),
     ready: bool,
 }
@@ -50,7 +54,7 @@ impl DesktopStream {
                         (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left) as u32,
                         (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32,
                     );
-                    regions(size.0, size.1)?;
+                    let regions = CaptureRegions::new(size)?;
                     let device = Device::on_adapter(&adapter)?;
                     let duplication = output
                         .cast::<IDXGIOutput1>()?
@@ -60,6 +64,7 @@ impl DesktopStream {
                         reader: SelectionReader::new(&device),
                         pick_reader: RoiReader::new(&device),
                         pick_regions: None,
+                        regions,
                         size,
                         ready: false,
                     });
@@ -99,7 +104,10 @@ impl DesktopStream {
         if (desc.Width, desc.Height) != self.size {
             return Err("desktop-size-changed".into());
         }
-        match self.reader.read(&texture, self.size, active_layout) {
+        match self
+            .reader
+            .read_regions(&texture, &self.regions, active_layout)
+        {
             Ok(()) => (),
             Err(e) if e.is::<ReadbackBusy>() => return Ok(FrameStatus::Busy),
             Err(e) => return Err(e),
