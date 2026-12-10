@@ -1,9 +1,8 @@
 {
   "schema": 1,
   "device": "NVIDIA GeForce RTX 4090",
-  "total_icon_files": 184,
-  "unique_artwork_count": 175,
-  "duplicate_artwork_groups": 9,
+  "num_icons": 182,
+  "unseen_eval_count": 37,
   "input_shape": [
     1,
     3,
@@ -11,31 +10,36 @@
     64
   ],
   "embed_dim": 64,
-  "unique_mild_ingame_vfx": {
-    "queries": 1750,
-    "top1_acc": 90.8,
-    "gated_recall": 81.714,
-    "gated_false_accept_rate": 0.0,
-    "mean_true_cosine": 0.9969,
-    "mean_margin": 0.4224
+  "total_seconds": 353.9,
+  "zero_shot_unseen_vfx": {
+    "queries": 925,
+    "top1_acc": 82.054,
+    "gated_recall": 56.0,
+    "gated_false_accept_rate": 1.7297,
+    "mean_true_cosine": 0.9046,
+    "mean_margin": 0.1239
   },
-  "unique_severe_occlusion_vfx": {
-    "queries": 1750,
-    "top1_acc": 91.371,
-    "gated_recall": 81.714,
+  "production_severe_vfx": {
+    "queries": 3640,
+    "top1_acc": 88.654,
+    "gated_recall": 77.473,
     "gated_false_accept_rate": 0.0,
-    "mean_true_cosine": 0.9949,
-    "mean_margin": 0.4197
+    "mean_true_cosine": 0.9926,
+    "mean_margin": 0.4187
+  },
+  "pixel_baseline_severe_vfx": {
+    "queries": 3640,
+    "top1_acc": 66.209,
+    "mean_margin": 0.0165
   },
   "export": {
     "fp32_file": "augment_icon_encoder_fp32.onnx",
-    "fp32_kb": 862.6,
-    "fp32_sha256": "6f3eb19ae1689f647db180c62d0ea33419f9c9152883e0645c1e81eae2c18121",
+    "fp32_bytes": 877800,
+    "fp32_sha256": "b3ffe227d8d603649e6ddf81b7f7c3625b4d54e467810058ad9d4fb6c587a5b1",
     "fp16_file": "augment_icon_encoder_fp16.onnx",
-    "fp16_kb": 436.5,
-    "fp16_sha256": "b0493d2e1e1a19fe24d90417b44311551b7cb9726d81277cc045a81368314b69",
-    "fp16_vs_fp32_cosine": 1.000237,
-    "ort_cpu_2threads_ms_per_icon": 0.544,
-    "ort_dml_fp16_ms_per_icon": 0.237
+    "fp16_bytes": 447146,
+    "fp16_sha256": "2a36db6cf4d557b00668e2a08b95a1c4c1614374bc6b1c57fc2738d0c702ff77",
+    "ort_fp32_max_abs_diff": 3e-07,
+    "ort_cpu_2threads_ms_per_icon": 0.536
   }
 }

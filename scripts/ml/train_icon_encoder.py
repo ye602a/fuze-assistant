@@ -11,10 +11,9 @@ Key design points:
        pixel-fingerprint (12x12 luma + 4x4 YCbCr) baseline, export static [1, 3, 64, 64] FP32 &
        FP16 ONNX models, verify ORT numerical parity, and measure real CPU inference latency.
 
-    """
-    Usage (on remote 4090 machine):
-        python train_icon_encoder.py --icons-dir G:/fuze-ml/augment_icons --out-dir G:/fuze-ml/out
-    """
+Usage (on remote 4090 machine):
+    python train_icon_encoder.py --icons-dir G:/fuze-ml/augment_icons --out-dir G:/fuze-ml/out
+"""
 from __future__ import annotations
 
 import argparse
@@ -91,6 +90,43 @@ class AugmentIconEncoder(nn.Module):
         max_pool = h.amax(dim=(2, 3))
         emb = self.head(torch.cat([avg_pool, max_pool], dim=1))
         return F.normalize(emb, p=2, dim=1)
+
+
+@torch.no_grad()
+def fold_shrinkage_zca(
+    encoder: AugmentIconEncoder, gallery_icons: torch.Tensor, device: torch.device, shrinkage: float = 0.35
+) -> AugmentIconEncoder:
+    """Borrow FPW character_cluster.rs Shrinkage ZCA whitening and fold it directly into `head`.
+
+    Spreads embeddings isotropically on the 64-d hypersphere (boosting zero-shot retrieval
+    and runner-up margin) with ZERO extra ONNX ops or inference latency.
+    """
+    encoder.eval()
+    feats = []
+    # Sample clean + mild VFX views to estimate robust covariance.
+    gal = gallery_icons.to(device)
+    for _ in range(4):
+        x = gal if len(feats) == 0 else gpu_vfx_augment(gal, severe=False)
+        h = encoder.blocks(encoder.stem((x - 0.5) * 2.0))
+        pooled = torch.cat([h.mean(dim=(2, 3)), h.amax(dim=(2, 3))], dim=1)
+        feats.append(encoder.head(pooled).float())
+    z = torch.cat(feats, dim=0)  # [N, D]
+    z = F.normalize(z, p=2, dim=1)
+    mean = z.mean(dim=0, keepdim=True)
+    zc = z - mean
+    cov = (zc.T @ zc) / max(1, zc.size(0) - 1)
+    evals, evecs = torch.linalg.eigh(cov.cpu())
+    evals = evals.clamp(min=1e-6)
+    target = evals.mean()
+    shrunk = (1.0 - shrinkage) * evals + shrinkage * target
+    zca = (evecs @ torch.diag(shrunk.rsqrt()) @ evecs.T).to(encoder.head.weight.dtype).to(device)
+
+    # Fold linear transform W_new = ZCA @ W_old (mean shift folded as optional bias).
+    new_head = nn.Linear(encoder.head.in_features, encoder.head.out_features, bias=True).to(device)
+    new_head.weight.copy_(zca @ encoder.head.weight)
+    new_head.bias.copy_(-(zca @ mean.squeeze(0).to(zca.dtype)))
+    encoder.head = new_head
+    return encoder
 
 
 class ArcMarginHead(nn.Module):
@@ -463,8 +499,11 @@ def main() -> None:
         device=device,
         label="zero-shot-80pct",
     )
+    zs_metrics_raw = eval_retrieval(zs_encoder, icons, unseen_idx, trials_per_icon=25, device=device)
+    fold_shrinkage_zca(zs_encoder, icons[train_idx], device=device, shrinkage=0.35)
     zs_metrics = eval_retrieval(zs_encoder, icons, unseen_idx, trials_per_icon=25, device=device)
-    print("Zero-shot unseen-icon retrieval:", json.dumps(zs_metrics), flush=True)
+    print("Zero-shot unseen (raw):", json.dumps(zs_metrics_raw), flush=True)
+    print("Zero-shot unseen (+FPW ZCA):", json.dumps(zs_metrics), flush=True)
 
     # Stage 2: Full production encoder trained on all icons.
     prod_encoder = train_model(
@@ -476,11 +515,16 @@ def main() -> None:
         device=device,
         label="full-production",
     )
+    prod_metrics_raw = eval_retrieval(
+        prod_encoder, icons, torch.arange(n), trials_per_icon=20, device=device
+    )
+    fold_shrinkage_zca(prod_encoder, icons, device=device, shrinkage=0.35)
     prod_metrics = eval_retrieval(
         prod_encoder, icons, torch.arange(n), trials_per_icon=20, device=device
     )
     baseline_metrics = eval_pixel_baseline(icons, trials_per_icon=20, device=device)
-    print("Production severe-VFX retrieval:", json.dumps(prod_metrics), flush=True)
+    print("Production severe-VFX (raw):", json.dumps(prod_metrics_raw), flush=True)
+    print("Production severe-VFX (+FPW ZCA):", json.dumps(prod_metrics), flush=True)
     print("Pixel baseline severe-VFX retrieval:", json.dumps(baseline_metrics), flush=True)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)

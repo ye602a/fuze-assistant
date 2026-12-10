@@ -11,6 +11,9 @@ pub const MAX_ENTRIES: usize = 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub struct IconFingerprint {
     dhash: u64,
+    /// Bitmask of horizontal gradient pairs whose log-luminance difference exceeds the
+    /// noise floor (borrowing FPW `burst_features.rs`), preventing flat-region shimmer flips.
+    trusted_bits: u64,
     shape: [f32; SHAPE_LEN],
     /// 4x4 row-major area-averaged YCbCr (BT.601 full-range) patches,
     /// mirroring FPW's chroma rejection gate to distinguish recolored glyphs.
@@ -86,23 +89,42 @@ impl IconFingerprint {
             *value *= inverse_norm;
         }
 
-        let mut dhash = 0;
-        for row in area_sums::<9, 8>(region, luminance) {
-            for pair in row.windows(2) {
-                dhash = (dhash << 1) | u64::from(pair[0] > pair[1]);
+        let mut dhash = 0u64;
+        let mut trusted_bits = 0u64;
+        let dhash_denom = (u64::from(region.width) * u64::from(region.height) * MAX_LUMA) as f32;
+        for (row_idx, row) in area_sums::<9, 8>(region, luminance).iter().enumerate() {
+            for (col_idx, pair) in row.windows(2).enumerate() {
+                // Log-luminance turns brightness/exposure scaling into an additive constant
+                // that cancels out in `a - b` (borrowing FPW `burst_features.rs`).
+                let a = (0.02 + pair[0] as f32 / dhash_denom).log2();
+                let b = (0.02 + pair[1] as f32 / dhash_denom).log2();
+                let diff = a - b;
+                let bit = 1u64 << (row_idx * 8 + col_idx);
+                if diff.abs() > 0.025 {
+                    trusted_bits |= bit;
+                }
+                if diff > 0.0 {
+                    dhash |= bit;
+                }
             }
         }
 
         let chroma = chroma_patches::<PIXEL_BYTES>(pixels, stride_bytes, region);
         Some(Self {
             dhash,
+            trusted_bits,
             shape,
             chroma,
         })
     }
 
     pub fn hamming_distance(&self, other: &Self) -> u32 {
-        (self.dhash ^ other.dhash).count_ones()
+        let mask = self.trusted_bits & other.trusted_bits;
+        if mask.count_ones() >= 16 {
+            ((self.dhash ^ other.dhash) & mask).count_ones()
+        } else {
+            (self.dhash ^ other.dhash).count_ones()
+        }
     }
 
     /// Mean normalized Cb/Cr distance across all 16 patches (`0.0..=1.0`).
