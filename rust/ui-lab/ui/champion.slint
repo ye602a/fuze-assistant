@@ -45,6 +45,8 @@ export component ChampionWindow inherits Window {
     in-out property <[BuildRow]> build-lines;
     in-out property <[string]> build-routes;
     in-out property <int> build-route: 0;
+    in-out property <string> build-synergy-hint: "";
+    in-out property <int> suggested-route: -1;
     callback route-changed(int);
     in-out property <string> detail-status: "正在读取英雄资料…";
     in-out property <bool> detail-failed: false;
@@ -196,6 +198,36 @@ export component ChampionWindow inherits Window {
                 }
             }
             Tabs { labels: ["海克斯", "出装", "资料"]; current <=> root.detail-tab; }
+            if root.build-synergy-hint != "" && root.detail-tab != 2: Rectangle {
+                height: max(38px, synergy-label.preferred-height + 16px);
+                background: #1d1a10;
+                border-width: 1px;
+                border-color: Theme.gold;
+                border-radius: 3px;
+                synergy-label := Label {
+                    x: 10px;
+                    y: 8px;
+                    width: parent.width - (root.suggested-route >= 0 && root.detail-tab != 1 ? 84px : 20px);
+                    text: root.build-synergy-hint;
+                    color: #f3d796;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                if root.suggested-route >= 0 && root.detail-tab != 1: Action {
+                    x: parent.width - 74px;
+                    y: (parent.height - 26px) / 2;
+                    width: 66px;
+                    height: 26px;
+                    min-width: 0px;
+                    primary: true;
+                    label: "看路线";
+                    clicked => {
+                        root.detail-tab = 1;
+                        root.build-route = root.suggested-route;
+                        root.route-changed(root.suggested-route);
+                    }
+                }
+            }
             if root.detail-tab == 2 && root.guides.length > 0: VerticalLayout { spacing: 6px;
                 SectionTitle { height: 25px; text: "相关攻略"; font-size: 13px; }
                 for title[index] in root.guides: Action { label: title; description: "在默认浏览器打开攻略：" + title; enabled: !root.offline && !root.action-busy; clicked => { root.player-action("guide", index); } }

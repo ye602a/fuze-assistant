@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 pub mod aramkit;
+pub mod build_synergy;
 pub mod champion_detail;
 pub mod combination_routes;
 pub mod contextual_advice;

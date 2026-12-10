@@ -27,6 +27,7 @@ pub fn failure_category(
     }
 }
 pub mod backend;
+pub mod icon_fingerprint;
 mod metrics;
 pub mod reuse;
 pub mod selection;
