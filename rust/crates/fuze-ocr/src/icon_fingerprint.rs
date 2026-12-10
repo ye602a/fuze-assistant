@@ -12,6 +12,9 @@ pub const MAX_ENTRIES: usize = 1024;
 pub struct IconFingerprint {
     dhash: u64,
     shape: [f32; SHAPE_LEN],
+    /// 4x4 row-major area-averaged YCbCr (BT.601 full-range) patches,
+    /// mirroring FPW's chroma rejection gate to distinguish recolored glyphs.
+    chroma: [[u8; 3]; 16],
 }
 
 impl IconFingerprint {
@@ -89,11 +92,26 @@ impl IconFingerprint {
                 dhash = (dhash << 1) | u64::from(pair[0] > pair[1]);
             }
         }
-        Some(Self { dhash, shape })
+
+        let chroma = chroma_patches::<PIXEL_BYTES>(pixels, stride_bytes, region);
+        Some(Self {
+            dhash,
+            shape,
+            chroma,
+        })
     }
 
     pub fn hamming_distance(&self, other: &Self) -> u32 {
         (self.dhash ^ other.dhash).count_ones()
+    }
+
+    /// Mean normalized Cb/Cr distance across all 16 patches (`0.0..=1.0`).
+    pub fn chroma_distance(&self, other: &Self) -> f32 {
+        let mut diff = 0u32;
+        for (left, right) in self.chroma.iter().zip(&other.chroma) {
+            diff += u32::from(left[1].abs_diff(right[1])) + u32::from(left[2].abs_diff(right[2]));
+        }
+        diff as f32 / (32.0 * 255.0)
     }
 
     pub fn cosine_similarity(&self, other: &Self) -> f32 {
@@ -140,11 +158,47 @@ fn area_sums<const COLS: usize, const ROWS: usize>(
     })
 }
 
+fn chroma_patches<const PIXEL_BYTES: usize>(
+    pixels: &[u8],
+    stride_bytes: usize,
+    region: Region,
+) -> [[u8; 3]; 16] {
+    let channel = |offset: usize| {
+        move |x: usize, y: usize| {
+            let i = y * stride_bytes + x * PIXEL_BYTES;
+            u32::from(pixels[i + offset])
+        }
+    };
+    let (r_off, b_off) = if PIXEL_BYTES == 4 { (2, 0) } else { (0, 2) };
+    let r_sums = area_sums::<4, 4>(region, channel(r_off));
+    let g_sums = area_sums::<4, 4>(region, channel(1));
+    let b_sums = area_sums::<4, 4>(region, channel(b_off));
+    let denom = (u64::from(region.width) * u64::from(region.height)) as f32;
+    let mut patches = [[0u8; 3]; 16];
+    for row in 0..4 {
+        for col in 0..4 {
+            let r = r_sums[row][col] as f32 / denom;
+            let g = g_sums[row][col] as f32 / denom;
+            let b = b_sums[row][col] as f32 / denom;
+            let y = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+            let cb = (128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let cr = (128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            patches[row * 4 + col] = [y, cb, cr];
+        }
+    }
+    patches
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MatchConfig {
     pub max_hamming: u32,
     pub min_cosine: f32,
     pub min_margin: f32,
+    pub max_chroma_diff: f32,
 }
 
 impl Default for MatchConfig {
@@ -153,6 +207,7 @@ impl Default for MatchConfig {
             max_hamming: 10,
             min_cosine: 0.90,
             min_margin: 0.05,
+            max_chroma_diff: 0.14,
         }
     }
 }
@@ -163,6 +218,7 @@ pub struct IconMatch {
     pub cosine: f32,
     pub hamming: u32,
     pub margin: f32,
+    pub chroma_diff: f32,
 }
 
 #[derive(Default)]
@@ -226,15 +282,18 @@ impl IconBank {
             best_cosine - second_cosine
         };
         let hamming = query.hamming_distance(&best.1);
+        let chroma_diff = query.chroma_distance(&best.1);
         (best_cosine != second_cosine
             && best_cosine >= cfg.min_cosine
             && hamming <= cfg.max_hamming
+            && chroma_diff <= cfg.max_chroma_diff
             && margin >= cfg.min_margin)
             .then_some(IconMatch {
                 augment_id: best.0,
                 cosine: best_cosine,
                 hamming,
                 margin,
+                chroma_diff,
             })
     }
 }
@@ -481,5 +540,34 @@ mod tests {
         assert!(IconFingerprint::from_bgra(&bgra, width, height, 7, region).is_none());
         assert!(IconFingerprint::from_bgra(&bgra, width, height, usize::MAX, region).is_none());
         assert!(IconFingerprint::from_rgb(&[], u32::MAX, u32::MAX, region).is_none());
+    }
+
+    #[test]
+    fn recolored_same_silhouette_is_rejected_by_chroma_gate() {
+        let mut gold_rgb = vec![0u8; (SIDE * SIDE * 3) as usize];
+        let mut cyan_rgb = vec![0u8; (SIDE * SIDE * 3) as usize];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let luma = artwork(x, y);
+                let idx = ((y * SIDE + x) * 3) as usize;
+                // Two strongly distinct hues sharing nearly identical luminance gradients.
+                gold_rgb[idx] = luma.saturating_add(40);
+                gold_rgb[idx + 1] = luma;
+                gold_rgb[idx + 2] = luma / 5;
+
+                cyan_rgb[idx] = luma / 5;
+                cyan_rgb[idx + 1] = luma;
+                cyan_rgb[idx + 2] = luma.saturating_add(40);
+            }
+        }
+        let gold = IconFingerprint::from_rgb(&gold_rgb, SIDE, SIDE, FULL_ICON).unwrap();
+        let cyan = IconFingerprint::from_rgb(&cyan_rgb, SIDE, SIDE, FULL_ICON).unwrap();
+        assert!(gold.cosine_similarity(&cyan) > 0.95);
+        assert!(gold.hamming_distance(&cyan) <= 4);
+        assert!(gold.chroma_distance(&cyan) > MatchConfig::default().max_chroma_diff);
+
+        let mut bank = IconBank::new();
+        assert!(bank.insert(101, gold));
+        assert_eq!(bank.match_best(&cyan, MatchConfig::default()), None);
     }
 }

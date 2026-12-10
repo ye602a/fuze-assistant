@@ -100,6 +100,7 @@ struct CardLayout {
     routes: f32,
     future: f32,
     notice: Option<f32>,
+    pivot: Option<f32>,
     bottom: f32,
 }
 
@@ -435,6 +436,7 @@ impl Scene {
                 routes: 136.,
                 future: 136.,
                 notice: None,
+                pivot: None,
                 bottom: 160.,
             };
         }
@@ -445,6 +447,7 @@ impl Scene {
                 routes: 136.,
                 future: 136.,
                 notice: None,
+                pivot: None,
                 bottom: 212.,
             };
         }
@@ -481,12 +484,18 @@ impl Scene {
             cursor = top + 36.;
             top
         });
+        let pivot = self.reference.build_pivots[index].as_ref().map(|_| {
+            let top = cursor + 6.;
+            cursor = top + 24.;
+            top
+        });
         CardLayout {
             history,
             stage,
             routes,
             future,
             notice,
+            pivot,
             bottom: cursor + 14.,
         }
     }
@@ -1197,6 +1206,17 @@ impl Surface {
                     6,
                     rect(x + 23., y + 3., 196., 31.),
                     0xd2b683,
+                );
+            }
+            if let (Some(y), Some(pivot)) = (layout.pivot, &scene.reference.build_pivots[i]) {
+                self.rounded(target, rect(x + 14., y, 214., 24.), 4., 0x1d1a10, Some(0x524528));
+                self.text(
+                    scene,
+                    target,
+                    pivot,
+                    13,
+                    rect(x + 22., y + 4., 198., 17.),
+                    GOLD,
                 );
             }
         }

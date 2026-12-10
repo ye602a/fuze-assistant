@@ -262,6 +262,11 @@ fn best_matching_route(detail: &Detail, keywords: &[&str]) -> Option<usize> {
     best.filter(|_| !tied).map(|(idx, _)| idx)
 }
 
+/// Short factual build-direction cue for a single offered build-defining augment card.
+pub fn card_direction(name: &str, description: &str) -> Option<&'static str> {
+    match_rule(name, description).map(|rule| rule.direction)
+}
+
 /// Produce a concise, factual build-direction hint when confirmed owned augments
 /// include build-defining archetypes. Returns `None` when no pivot applies.
 pub fn analyze(owned: &[(u32, String)], detail: &Detail) -> Option<SynergyHint> {
