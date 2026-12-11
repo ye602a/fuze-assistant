@@ -309,3 +309,23 @@ fn hit_regions_exclude_reroll_buttons_for_both_layouts() {
         }
     }
 }
+
+#[test]
+fn secondary_monitor_and_windowed_origins_translate_screen_clicks() {
+    let slots = cards([1004, 2018, 3060]);
+    for origin in [(-1920, 0), (2560, 120), (380, 180)] {
+        let mut t = Tracker::default();
+        t.show_at(
+            &slots,
+            TitleKind::Candidate,
+            origin,
+            (1920, 1080),
+            100,
+            None,
+        );
+        let offer = t.offer.unwrap();
+        let (local_x, local_y) = point((1920, 1080), Layout::Three, 1);
+        assert_eq!(offer.slot(origin.0 + local_x, origin.1 + local_y), Some(1));
+        assert_ne!(offer.slot(local_x, local_y), Some(1));
+    }
+}

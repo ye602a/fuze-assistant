@@ -92,6 +92,54 @@ impl Supervisor {
             }
         }
     }
+    /// Submit an async OCR request without blocking the control thread.
+    pub fn submit(&mut self, request: Request) -> Result<fuze_contract::wire::Identity> {
+        request.atlas().map_err(|_| "worker-invalid-frame")?;
+        if self.stopped {
+            return Err("worker-stopped");
+        }
+        let result = self
+            .worker
+            .as_mut()
+            .ok_or("worker-stopped")?
+            .submit(request);
+        match result {
+            Ok(id) => Ok(id),
+            Err(e) => Err(self.handle_failure(e)),
+        }
+    }
+    /// Non-blocking poll for an in-flight OCR request, preserving DML->CPU fallback recovery.
+    pub fn try_poll(&mut self, expected: fuze_contract::wire::Identity) -> Option<Result<Reply>> {
+        if self.stopped {
+            return Some(Err("worker-stopped"));
+        }
+        let Some(result) = self.worker.as_mut()?.try_poll(expected) else {
+            return None;
+        };
+        match result {
+            Ok(reply) => Some(Ok(reply)),
+            Err(e) => Some(Err(self.handle_failure(e))),
+        }
+    }
+    /// Terminate a timed-out in-flight worker and apply automatic recovery if eligible.
+    pub fn fail_pending(&mut self, cause: &'static str) -> &'static str {
+        if let Some(worker) = &mut self.worker {
+            let _ = worker.stop();
+        }
+        self.handle_failure(cause)
+    }
+    fn handle_failure(&mut self, e: &'static str) -> &'static str {
+        self.last_failure = Some(e);
+        if self.automatic && !self.recovered && self.worker.as_ref().is_some_and(Worker::stopped) {
+            match self.recover() {
+                Ok(()) => "worker-recovered-use-next-frame",
+                Err(err) => err,
+            }
+        } else {
+            self.stopped = true;
+            e
+        }
+    }
     /// On recovery this returns a fixed error, discarding the old frame. The next fresh frame
     /// uses CPU; no stale screenshot buffer is retained for a replay or copied per frame.
     pub fn run(&mut self, request: Request, timeout: Duration) -> Result<Reply> {
@@ -106,19 +154,7 @@ impl Supervisor {
             .run(request, timeout);
         match result {
             Ok(reply) => Ok(reply),
-            Err(e) => {
-                self.last_failure = Some(e);
-                if self.automatic
-                    && !self.recovered
-                    && self.worker.as_ref().is_some_and(Worker::stopped)
-                {
-                    self.recover()?;
-                    Err("worker-recovered-use-next-frame")
-                } else {
-                    self.stopped = true;
-                    Err(e)
-                }
-            }
+            Err(e) => Err(self.handle_failure(e)),
         }
     }
     pub fn stop(&mut self) -> Result<()> {
