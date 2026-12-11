@@ -2,7 +2,7 @@ import { MaintenancePage } from "maintenance.slint";
 import { ComboBox, LineEdit } from "std-widgets.slint";
 import { HostState, ShellState, RecordState, DiagnosticState, MaintenanceState } from "host-state.slint";
 import { RecordDetails, RecordLayout } from "records.slint";
-import { Theme, ActivityFill, Label, Action, Panel, SectionTitle, Toggle, Tabs } from "components.slint";
+import { Theme, ActivityFill, Label, NumLabel, Action, Panel, SectionTitle, Toggle, Tabs } from "components.slint";
 
 export component SettingsPage inherits VerticalLayout {
     in property <float> entrance: 1;
@@ -63,7 +63,7 @@ export component SettingsPage inherits VerticalLayout {
         Panel {
             height: 108px + (HostState.data-mismatch && HostState.data-compatibility != "" ? 44px : 0px) + (HostState.data-progress != "" ? 42px : 0px);
             SectionTitle { x: 21px; y: 17px; height: 26px; text: "推荐数据"; }
-            if HostState.data-version != "" && HostState.data-version != "—": Label { x: 21px; y: 55px; width: parent.width - 232px; height: 30px; text: HostState.data-version; font-size: 20px; font-weight: 700; }
+            if HostState.data-version != "" && HostState.data-version != "—": NumLabel { x: 21px; y: 55px; width: parent.width - 232px; height: 30px; text: HostState.data-version; font-size: 21px; font-weight: 700; }
             Action { x: parent.width - 191px; y: 53px; width: 170px; height: 34px; busy: HostState.pending-action == "data-update"; label: HostState.pending-action == "data-update" ? "正在更新…" : "检查数据更新"; enabled: HostState.connected && !HostState.offline && !HostState.busy; clicked => { HostState.command("data-update"); } }
             if HostState.data-mismatch && HostState.data-compatibility != "": Label { x: 21px; y: 98px; width: parent.width - 42px; height: 36px; text: HostState.data-compatibility; wrap: word-wrap; color: Theme.yellow; font-size: 12px; }
             if HostState.data-progress != "": Label { x: 21px; y: 98px + (HostState.data-mismatch && HostState.data-compatibility != "" ? 44px : 0px); width: parent.width - 42px; height: 34px; text: HostState.data-progress; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
@@ -319,13 +319,13 @@ export component HistoryPage inherits VerticalLayout {
         height: (RecordState.import-count > 0 ? 132px : 96px) + (HostState.history-selected == index ? 186px + RecordLayout.content-height + (RecordLayout.content-height > 0px ? 12px : 0px) : 0px);
         Rectangle {
             x: 1px; y: 1px; width: parent.width - 2px; height: 94px;
-            background: match.won ? @linear-gradient(90deg, #2bb6731a 0%, #10192600 55%)
-                : match.result == "失败" ? @linear-gradient(90deg, #e840571a 0%, #10192600 55%)
+            background: match.won ? @linear-gradient(90deg, #2ec79a1c 0%, #09161c00 55%)
+                : match.result == "失败" ? @linear-gradient(90deg, #d4746a1c 0%, #09161c00 55%)
                 : transparent;
         }
         Rectangle { x: 0px; y: 0px; width: 3px; height: 96px; background: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.muted; }
         Rectangle {
-            x: 18px; y: 23px; width: 50px; height: 50px; background: #0a1019;
+            x: 18px; y: 23px; width: 50px; height: 50px; background: #061015;
             border-width: 1.5px; border-color: match.won ? Theme.gold : Theme.gold-deep; border-radius: 3px; clip: true;
             Image { x: 1px; y: 1px; width: 48px; height: 48px; source: match.icon; image-fit: cover; }
         }
@@ -334,12 +334,12 @@ export component HistoryPage inherits VerticalLayout {
 
         Rectangle {
             x: parent.width - 318px; y: 34px; width: 62px; height: 26px; border-radius: 2px;
-            background: match.won ? #0e2d22 : match.result == "失败" ? #31141c : #17202e;
+            background: match.won ? #0a2924 : match.result == "失败" ? #2a1518 : #0d1d24;
             border-width: 1px; border-color: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.stroke;
             Label { width: parent.width; height: parent.height; text: match.result; color: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.muted; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
         }
-        Label { x: parent.width - 246px; y: 21px; width: 126px; height: 28px; text: match.kda; color: Theme.gold-bright; font-size: 20px; font-weight: 700; horizontal-alignment: right; }
-        Label { x: parent.width - 246px; y: 52px; width: 126px; height: 16px; text: "K / D / A"; font-size: 10.5px; letter-spacing: 0.8px; color: Theme.muted; horizontal-alignment: right; }
+        NumLabel { x: parent.width - 246px; y: 21px; width: 126px; height: 28px; text: match.kda; color: Theme.gold-bright; font-size: 20px; font-weight: 700; horizontal-alignment: right; }
+        NumLabel { x: parent.width - 246px; y: 52px; width: 126px; height: 16px; text: "K / D / A"; font-size: 10px; font-weight: 600; letter-spacing: 1px; color: Theme.muted; horizontal-alignment: right; }
 
         Action {
             x: parent.width - 104px; y: 32px; width: 88px; min-width: 0px; height: 30px;

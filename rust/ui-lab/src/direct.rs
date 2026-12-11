@@ -62,7 +62,7 @@ fn frame_cards(frame: &Frame) -> CardSlots<Card> {
     })
 }
 use windows::{
-    core::{w, Result},
+    core::{w, Interface, Result},
     Win32::{
         Foundation::*,
         Graphics::{
@@ -76,6 +76,7 @@ use windows::{
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
 };
+static GOOGLE_SANS_FLEX_BYTES: &[u8] = include_bytes!("../ui/assets/fonts/GoogleSansFlex.ttf");
 const WIDTH: u32 = 760;
 // The expanded offline inspector retains its established geometry. Production
 // cards derive their smaller height from the modules that actually exist.
@@ -83,15 +84,28 @@ const HEIGHT: u32 = 440;
 const TITLE_WIDTH: f32 = 154.;
 const TITLE_HEIGHT: f32 = 64.;
 const DETAIL_HEIGHT: u32 = 210;
-const BG: u32 = 0x0b0e14;
-const PANEL: u32 = 0x131822;
-const GOLD: u32 = 0xe2be74;
-const TEXT: u32 = 0xf1f5f9;
-const MUTED: u32 = 0x8b97ad;
-const QUIET: u32 = 0x64748b;
-const LINE: u32 = 0x232b3b;
-const CYAN: u32 = 0x38bdf8;
-const LAVENDER: u32 = 0xc084fc;
+// Frameless per-card crown geometry in 1080p logical game-UI pixels.
+const CROWN_W_3: u32 = 1054;
+const CROWN_W_4: u32 = 1448;
+const CROWN_H: u32 = 158;
+const CROWN_CARD_W: f32 = 320.;
+const CROWN_CARD_Y: f32 = 44.;
+const CROWN_CARD_H: f32 = 100.;
+const CROWN_HANDLE_Y: f32 = 4.;
+const CROWN_HANDLE_H: f32 = 22.;
+// Riot-native Hextech petrol-obsidian + brushed gold + official teal palette.
+const BG: u32 = 0x071419;
+const PANEL: u32 = 0x0b1c23;
+const GOLD: u32 = 0xc89b3c;
+const GOLD_BRIGHT: u32 = 0xf5e8c8;
+const GOLD_ANTIQUE: u32 = 0x785a28;
+const TEXT: u32 = 0xedf4f6;
+const MUTED: u32 = 0x8ea2ab;
+const QUIET: u32 = 0x5c737d;
+const LINE: u32 = 0x203740;
+const CYAN: u32 = 0x28d4c5;
+const CORAL: u32 = 0xd4746a;
+const LAVENDER: u32 = 0xb695e8;
 
 #[derive(Clone, Copy, Debug)]
 struct CardLayout {
@@ -115,21 +129,22 @@ struct FutureItemLayout {
 fn choice_badge(choice: fuze_data::contextual_advice::Choice) -> Option<(&'static str, u32, u32)> {
     use fuze_data::contextual_advice::Choice;
     match choice {
-        Choice::Preferred => Some(("本组优选", GOLD, 0x2a2315)),
-        Choice::Conditional => Some(("留意搭配", CYAN, 0x112438)),
-        Choice::NotAdvised => Some(("优先考虑其他卡", 0xf87171, 0x2b181d)),
+        Choice::Preferred => Some(("本组优选", GOLD_BRIGHT, 0x262012)),
+        Choice::Conditional => Some(("留意搭配", CYAN, 0x0a2528)),
+        Choice::NotAdvised => Some(("优先考虑其他卡", CORAL, 0x281619)),
         // A normal alternative or absent evidence does not need a repeated label.
         Choice::Optional | Choice::Insufficient => None,
     }
 }
 
-fn tier_style(tier: fuze_data::contextual_advice::Tier) -> (&'static str, u32, u32) {
+fn tier_diamond_palette(tier: fuze_data::contextual_advice::Tier) -> (&'static str, u32, u32, u32, u32) {
+    // (letter, letter_fg, fill_bg, border_top, border_bot)
     use fuze_data::contextual_advice::Tier;
     match tier {
-        Tier::S => ("S", 0xf3cf7a, 0x332813),
-        Tier::A => ("A", 0x34d399, 0x102a24),
-        Tier::B => ("B", MUTED, 0x1c2333),
-        Tier::C => ("C", 0xf87171, 0x2d181e),
+        Tier::S => ("S", 0xfff3d1, 0x1a160c, 0xf5e8c8, 0xc89b3c),
+        Tier::A => ("A", 0x4df2e4, 0x071e20, 0x6bf0e5, 0x1ca89c),
+        Tier::B => ("B", 0xdce6ec, 0x0e1b21, 0x98adb8, 0x4f646e),
+        Tier::C => ("C", 0xf09288, 0x1d1114, 0xd4746a, 0x7a3834),
     }
 }
 
@@ -141,16 +156,16 @@ fn win_bar_ratio(rate: f64) -> f32 {
 fn win_rate_colors(delta_points: Option<f64>, best: bool) -> (u32, u32, u32) {
     match delta_points {
         Some(d) if d >= 1.5 => (
-            if best { 0xf3cf7a } else { 0x34d399 },
-            0x34d399,
-            if best { GOLD } else { 0x34d399 },
+            if best { GOLD_BRIGHT } else { CYAN },
+            CYAN,
+            if best { GOLD } else { CYAN },
         ),
         Some(d) if d <= -2.5 => (
-            if best { TEXT } else { 0xfca5a5 },
-            0xf87171,
-            if best { GOLD } else { 0xb95858 },
+            if best { TEXT } else { 0xeaa199 },
+            CORAL,
+            if best { GOLD } else { 0xa8524a },
         ),
-        _ => (TEXT, MUTED, if best { GOLD } else { 0x475569 }),
+        _ => (TEXT, MUTED, if best { GOLD } else { 0x4a636e }),
     }
 }
 
@@ -191,11 +206,175 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     }
 }
 fn color(rgb: u32) -> D2D1_COLOR_F {
+    color_a(rgb, 1.)
+}
+fn color_a(rgb: u32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: ((rgb >> 16) & 255) as f32 / 255.,
         g: ((rgb >> 8) & 255) as f32 / 255.,
         b: (rgb & 255) as f32 / 255.,
-        a: 1.,
+        a,
+    }
+}
+unsafe fn chamfered_path(
+    factory: &ID2D1Factory,
+    area: D2D_RECT_F,
+    chamfer: f32,
+) -> Result<ID2D1PathGeometry> {
+    let path = factory.CreatePathGeometry()?;
+    let sink = path.Open()?;
+    let c = chamfer
+        .min((area.right - area.left) * 0.45)
+        .min((area.bottom - area.top) * 0.45)
+        .max(0.);
+    let (l, t, r, b) = (area.left, area.top, area.right, area.bottom);
+    sink.BeginFigure(
+        windows_numerics::Vector2 { X: l + c, Y: t },
+        D2D1_FIGURE_BEGIN_FILLED,
+    );
+    for (x, y) in [
+        (r - c, t),
+        (r, t + c),
+        (r, b - c),
+        (r - c, b),
+        (l + c, b),
+        (l, b - c),
+        (l, t + c),
+    ] {
+        sink.AddLine(windows_numerics::Vector2 { X: x, Y: y });
+    }
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(path)
+}
+unsafe fn diamond_path(
+    factory: &ID2D1Factory,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+) -> Result<ID2D1PathGeometry> {
+    let path = factory.CreatePathGeometry()?;
+    let sink = path.Open()?;
+    sink.BeginFigure(
+        windows_numerics::Vector2 {
+            X: cx,
+            Y: cy - radius,
+        },
+        D2D1_FIGURE_BEGIN_FILLED,
+    );
+    for (x, y) in [
+        (cx + radius, cy),
+        (cx, cy + radius),
+        (cx - radius, cy),
+    ] {
+        sink.AddLine(windows_numerics::Vector2 { X: x, Y: y });
+    }
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(path)
+}
+unsafe fn pointer_down_path(
+    factory: &ID2D1Factory,
+    cx: f32,
+    top_y: f32,
+    half_w: f32,
+    height: f32,
+) -> Result<ID2D1PathGeometry> {
+    let path = factory.CreatePathGeometry()?;
+    let sink = path.Open()?;
+    sink.BeginFigure(
+        windows_numerics::Vector2 {
+            X: cx - half_w,
+            Y: top_y,
+        },
+        D2D1_FIGURE_BEGIN_FILLED,
+    );
+    sink.AddLine(windows_numerics::Vector2 {
+        X: cx + half_w,
+        Y: top_y,
+    });
+    sink.AddLine(windows_numerics::Vector2 {
+        X: cx,
+        Y: top_y + height,
+    });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(path)
+}
+unsafe fn linear_gradient_v(
+    target: &ID2D1RenderTarget,
+    top_y: f32,
+    bot_y: f32,
+    stops: &[(f32, u32, f32)],
+) -> Result<ID2D1LinearGradientBrush> {
+    let raw: Vec<D2D1_GRADIENT_STOP> = stops
+        .iter()
+        .map(|&(position, rgb, alpha)| D2D1_GRADIENT_STOP {
+            position,
+            color: color_a(rgb, alpha),
+        })
+        .collect();
+    let collection =
+        target.CreateGradientStopCollection(&raw, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    target.CreateLinearGradientBrush(
+        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: windows_numerics::Vector2 { X: 0., Y: top_y },
+            endPoint: windows_numerics::Vector2 { X: 0., Y: bot_y },
+        },
+        None,
+        &collection,
+    )
+}
+struct CrownFormats {
+    tier_letter: IDWriteTextFormat,
+    tier_letter_compact: IDWriteTextFormat,
+    win_rate: IDWriteTextFormat,
+    delta: IDWriteTextFormat,
+    brand: IDWriteTextFormat,
+    verdict: IDWriteTextFormat,
+    meta: IDWriteTextFormat,
+    sub_strip: IDWriteTextFormat,
+    handle_zh: IDWriteTextFormat,
+}
+struct EmbeddedFont {
+    dw: IDWriteFactory,
+    loader: IDWriteInMemoryFontFileLoader,
+    collection: IDWriteFontCollection,
+}
+impl Drop for EmbeddedFont {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.dw.UnregisterFontFileLoader(&self.loader);
+        }
+    }
+}
+unsafe fn load_google_sans_flex(dw: &IDWriteFactory) -> Option<EmbeddedFont> {
+    let dw5: IDWriteFactory5 = dw.cast().ok()?;
+    let loader = dw5.CreateInMemoryFontFileLoader().ok()?;
+    dw5.RegisterFontFileLoader(&loader).ok()?;
+    let build = (|| -> Result<IDWriteFontCollection> {
+        let file = loader.CreateInMemoryFontFileReference(
+            dw,
+            GOOGLE_SANS_FLEX_BYTES.as_ptr().cast(),
+            GOOGLE_SANS_FLEX_BYTES.len() as u32,
+            None,
+        )?;
+        let builder = dw5.CreateFontSetBuilder()?;
+        builder.AddFontFile(&file)?;
+        let set = builder.CreateFontSet()?;
+        let col1 = dw5.CreateFontCollectionFromFontSet(&set)?;
+        col1.cast()
+    })();
+    match build {
+        Ok(collection) => Some(EmbeddedFont {
+            dw: dw.clone(),
+            loader,
+            collection,
+        }),
+        Err(_) => {
+            let _ = dw5.UnregisterFontFileLoader(&loader);
+            None
+        }
     }
 }
 fn properties(kind: D2D1_RENDER_TARGET_TYPE, dpi: f32) -> D2D1_RENDER_TARGET_PROPERTIES {
@@ -228,9 +407,12 @@ impl Drop for Com {
 }
 struct Scene {
     interactive: bool,
+    crown_mode: bool,
     reference: std::sync::Arc<crate::stage_cards::Comparison>,
     factory: ID2D1Factory,
     formats: Vec<IDWriteTextFormat>,
+    crown_formats: CrownFormats,
+    _embedded_font: Option<EmbeddedFont>,
     title_metrics: std::cell::RefCell<[Option<(String, f32)>; 4]>,
     icons: Vec<image::RgbaImage>,
     cards: CardSlots<Card>,
@@ -245,9 +427,80 @@ struct Scene {
 }
 impl Scene {
     fn new() -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_mode(false)
+    }
+    fn new_with_mode(crown_mode: bool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         unsafe {
             let factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let embedded_font = load_google_sans_flex(&dw);
+            let make_latin = |size: f32, weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat> {
+                let fmt = if let Some(ref font) = embedded_font {
+                    dw.CreateTextFormat(
+                        w!("Google Sans Flex"),
+                        &font.collection,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        w!("en-us"),
+                    )?
+                } else {
+                    dw.CreateTextFormat(
+                        w!("Segoe UI"),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        w!("en-us"),
+                    )?
+                };
+                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                Ok(fmt)
+            };
+            let make_cjk = |size: f32,
+                            weight: DWRITE_FONT_WEIGHT,
+                            align: DWRITE_TEXT_ALIGNMENT|
+             -> Result<IDWriteTextFormat> {
+                let fmt = dw.CreateTextFormat(
+                    w!("Microsoft YaHei UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("zh-cn"),
+                )?;
+                fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                fmt.SetTextAlignment(align)?;
+                let trim = dw.CreateEllipsisTrimmingSign(&fmt)?;
+                fmt.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        ..Default::default()
+                    },
+                    &trim,
+                )?;
+                Ok(fmt)
+            };
+            let tier_letter = make_latin(31.5, DWRITE_FONT_WEIGHT_BLACK)?;
+            tier_letter.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            tier_letter.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let tier_letter_compact = make_latin(19.5, DWRITE_FONT_WEIGHT_BLACK)?;
+            tier_letter_compact.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            tier_letter_compact.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let crown_formats = CrownFormats {
+                tier_letter,
+                tier_letter_compact,
+                win_rate: make_latin(21.5, DWRITE_FONT_WEIGHT_BOLD)?,
+                delta: make_latin(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                brand: make_latin(10.5, DWRITE_FONT_WEIGHT_BOLD)?,
+                verdict: make_cjk(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                meta: make_cjk(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                sub_strip: make_cjk(11., DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+                handle_zh: make_cjk(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            };
             let mut formats = Vec::new();
             for size in [
                 12., 15., 20., 30., 20., 20., 11., 10., 12., 12., 11., 10., 13., 10.,
@@ -306,10 +559,13 @@ impl Scene {
             .map(|bytes| image::load_from_memory(bytes).map(|i| i.into_rgba8()))
             .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(Self {
-                interactive: true,
+                interactive: !crown_mode,
+                crown_mode,
                 reference: std::sync::Arc::new(Default::default()),
                 factory,
                 formats,
+                crown_formats,
+                _embedded_font: embedded_font,
                 title_metrics: Default::default(),
                 icons,
                 cards: CardSlots::from_fn(Layout::Three, |i| Card {
@@ -324,7 +580,11 @@ impl Scene {
                     description: "离线说明示例。此处仅说明候选强化的效果，不表示玩家已领取。"
                         .into(),
                 }),
-                caption: "离线样例".into(),
+                caption: if crown_mode {
+                    String::new()
+                } else {
+                    "离线样例".into()
+                },
                 image_cache: Default::default(),
                 icon_urls: Default::default(),
                 dw,
@@ -336,10 +596,47 @@ impl Scene {
         }
     }
     fn width(&self) -> u32 {
-        WIDTH + (self.cards.len() as u32 - 3) * 250
+        if self.crown_mode {
+            if self.cards.len() == 4 {
+                CROWN_W_4
+            } else {
+                CROWN_W_3
+            }
+        } else {
+            WIDTH + (self.cards.len() as u32 - 3) * 250
+        }
+    }
+    fn crown_handle_bounds(&self) -> (f32, f32) {
+        let w = if self.reference.suggest_reroll {
+            210.
+        } else if self.caption.is_empty() {
+            152.
+        } else if self.caption.chars().count() <= 8 {
+            158.
+        } else {
+            240.
+        };
+        let left = (self.width() as f32 - w) * 0.5;
+        (left, w)
+    }
+    fn crown_card_bounds(&self, index: usize) -> (f32, f32) {
+        if self.cards.len() == 4 {
+            (12. + index as f32 * 368., CROWN_CARD_W)
+        } else {
+            match index {
+                0 => (12., 320.),
+                1 => (366., 321.),
+                _ => (721., 320.),
+            }
+        }
     }
     fn close_start(&self) -> f32 {
-        self.width() as f32 - 40.
+        if self.crown_mode {
+            let (left, w) = self.crown_handle_bounds();
+            left + w - 28.
+        } else {
+            self.width() as f32 - 40.
+        }
     }
     fn title_height(&self, index: usize) -> f32 {
         let title = &self.cards[index].title;
@@ -505,6 +802,9 @@ impl Scene {
             .fold(160., f32::max)
     }
     fn base_height(&self) -> u32 {
+        if self.crown_mode {
+            return CROWN_H;
+        }
         let natural = (self.card_bottom()
             + if self.reference.footer.is_empty() {
                 10.
@@ -706,7 +1006,692 @@ impl Surface {
             self.rounded(target, rect(x, y, size, size), 3., 0x203442, Some(LINE));
         }
     }
+    unsafe fn draw_text_fmt(
+        &self,
+        target: &ID2D1RenderTarget,
+        format: &IDWriteTextFormat,
+        text: &str,
+        area: D2D_RECT_F,
+        rgb: u32,
+        alpha: f32,
+    ) {
+        self.brush.SetColor(&color_a(rgb, alpha));
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        target.DrawText(
+            &utf16,
+            format,
+            &area,
+            &self.brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_diamond_tier(
+        &self,
+        scene: &Scene,
+        target: &ID2D1RenderTarget,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        letter: &str,
+        fg: u32,
+        fill: u32,
+        border_top: u32,
+        border_bot: u32,
+        compact: bool,
+        glow: bool,
+    ) {
+        if glow {
+            for (dr, alpha) in [(3.2, 0.14), (1.6, 0.28)] {
+                if let Ok(path) = diamond_path(&scene.factory, cx, cy, radius + dr) {
+                    self.brush.SetColor(&color_a(border_top, alpha));
+                    target.DrawGeometry(&path, &self.brush, 1.4, None);
+                }
+            }
+        }
+        if let Ok(outer) = diamond_path(&scene.factory, cx, cy, radius) {
+            self.brush.SetColor(&color_a(fill, 0.96));
+            target.FillGeometry(&outer, &self.brush, None);
+            if let Ok(grad) = linear_gradient_v(
+                target,
+                cy - radius,
+                cy + radius,
+                &[(0., border_top, 1.), (1., border_bot, 1.)],
+            ) {
+                target.DrawGeometry(&outer, &grad, if compact { 1.35 } else { 1.85 }, None);
+            } else {
+                self.brush.SetColor(&color(border_top));
+                target.DrawGeometry(&outer, &self.brush, if compact { 1.35 } else { 1.85 }, None);
+            }
+        }
+        if radius >= 10. {
+            if let Ok(inner) = diamond_path(&scene.factory, cx, cy, radius - 3.2) {
+                self.brush.SetColor(&color_a(border_top, 0.28));
+                target.DrawGeometry(&inner, &self.brush, 0.75, None);
+            }
+        }
+        let fmt = if compact {
+            &scene.crown_formats.tier_letter_compact
+        } else {
+            &scene.crown_formats.tier_letter
+        };
+        let box_r = if compact { radius + 7. } else { radius + 12. };
+        let halo = if compact { 1.1 } else { 1.65 };
+        let diag = halo * 0.72;
+        for (ox, oy) in [
+            (-halo, 0.),
+            (halo, 0.),
+            (0., -halo),
+            (0., halo),
+            (-diag, -diag),
+            (diag, -diag),
+            (-diag, diag),
+            (diag, diag),
+        ] {
+            self.draw_text_fmt(
+                target,
+                fmt,
+                letter,
+                rect(
+                    cx - box_r + ox,
+                    cy - box_r - 0.5 + oy,
+                    box_r * 2.,
+                    box_r * 2.,
+                ),
+                0x040b0e,
+                0.92,
+            );
+        }
+        self.draw_text_fmt(
+            target,
+            fmt,
+            letter,
+            rect(cx - box_r, cy - box_r - 0.5, box_r * 2., box_r * 2.),
+            fg,
+            1.,
+        );
+    }
+    unsafe fn draw_crowns(&self, scene: &Scene, target: &ID2D1RenderTarget) -> Result<()> {
+        use fuze_data::contextual_advice::Choice;
+        target.BeginDraw();
+        let right = scene.width() as f32;
+        let scale = target.GetSize().width / right;
+        target.SetTransform(&windows_numerics::Matrix3x2 {
+            M11: scale,
+            M12: 0.,
+            M21: 0.,
+            M22: scale,
+            M31: 0.,
+            M32: 0.,
+        });
+        target.Clear(Some(&D2D1_COLOR_F {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 0.,
+        }));
+        // 1. Centered micro-handle in the sky band (drag + dismiss only)
+        let (hx, hw) = scene.crown_handle_bounds();
+        let hy = CROWN_HANDLE_Y;
+        let hh = CROWN_HANDLE_H;
+        if let Ok(handle_path) = chamfered_path(&scene.factory, rect(hx, hy, hw, hh), 6.) {
+            if let Ok(bg) = linear_gradient_v(
+                target,
+                hy,
+                hy + hh,
+                &[(0., 0x0e2027, 0.90), (1., 0x061014, 0.93)],
+            ) {
+                target.FillGeometry(&handle_path, &bg, None);
+            } else {
+                self.brush.SetColor(&color_a(BG, 0.92));
+                target.FillGeometry(&handle_path, &self.brush, None);
+            }
+            if let Ok(border) = linear_gradient_v(
+                target,
+                hy,
+                hy + hh,
+                &[(0., GOLD, 0.72), (1., GOLD_ANTIQUE, 0.55)],
+            ) {
+                target.DrawGeometry(&handle_path, &border, 1.1, None);
+            }
+        }
+        if let Ok(gem) = diamond_path(&scene.factory, hx + 14., hy + hh * 0.5, 3.5) {
+            self.brush.SetColor(&color(GOLD_BRIGHT));
+            target.FillGeometry(&gem, &self.brush, None);
+        }
+        self.draw_text_fmt(
+            target,
+            &scene.crown_formats.brand,
+            "FUZE",
+            rect(hx + 23., hy + 4., 46., 15.),
+            GOLD_BRIGHT,
+            0.95,
+        );
+        let handle_note = if scene.reference.suggest_reroll {
+            "· 建议重随本轮"
+        } else if !scene.caption.is_empty() {
+            scene.caption.as_str()
+        } else {
+            "· 拖动微调"
+        };
+        self.draw_text_fmt(
+            target,
+            &scene.crown_formats.handle_zh,
+            handle_note,
+            rect(hx + 66., hy + 4., hw - 98., 15.),
+            if scene.reference.suggest_reroll {
+                CORAL
+            } else {
+                MUTED
+            },
+            0.92,
+        );
+        // Subtle separator & crisp vector X inside the handle
+        self.brush.SetColor(&color_a(LINE, 0.9));
+        target.DrawLine(
+            windows_numerics::Vector2 {
+                X: hx + hw - 28.,
+                Y: hy + 5.,
+            },
+            windows_numerics::Vector2 {
+                X: hx + hw - 28.,
+                Y: hy + hh - 5.,
+            },
+            &self.brush,
+            1.,
+            None,
+        );
+        self.brush.SetColor(&color_a(MUTED, 0.95));
+        let cx_btn = hx + hw - 14.;
+        let cy_btn = hy + hh * 0.5;
+        target.DrawLine(
+            windows_numerics::Vector2 {
+                X: cx_btn - 3.5,
+                Y: cy_btn - 3.5,
+            },
+            windows_numerics::Vector2 {
+                X: cx_btn + 3.5,
+                Y: cy_btn + 3.5,
+            },
+            &self.brush,
+            1.25,
+            None,
+        );
+        target.DrawLine(
+            windows_numerics::Vector2 {
+                X: cx_btn + 3.5,
+                Y: cy_btn - 3.5,
+            },
+            windows_numerics::Vector2 {
+                X: cx_btn - 3.5,
+                Y: cy_btn + 3.5,
+            },
+            &self.brush,
+            1.25,
+            None,
+        );
+
+        // 2. Frameless per-card Riot-native crowns locked 1:1 above each card
+        for (i, card) in scene.cards.iter().enumerate() {
+            let (x, w) = scene.crown_card_bounds(i);
+            let y = CROWN_CARD_Y;
+            let h = CROWN_CARD_H;
+            let mid_x = x + w * 0.5;
+
+            if card.id.is_none() {
+                if let Ok(body) = chamfered_path(&scene.factory, rect(x, y, w, h), 9.) {
+                    self.brush.SetColor(&color_a(BG, 0.62));
+                    target.FillGeometry(&body, &self.brush, None);
+                    self.brush.SetColor(&color_a(LINE, 0.72));
+                    target.DrawGeometry(&body, &self.brush, 1.1, None);
+                }
+                self.draw_diamond_tier(
+                    scene,
+                    target,
+                    x + 31.,
+                    y + 32.,
+                    13.,
+                    "—",
+                    QUIET,
+                    0x0a161c,
+                    0x3b535e,
+                    0x1f3038,
+                    false,
+                    false,
+                );
+                self.draw_text_fmt(
+                    target,
+                    &scene.crown_formats.sub_strip,
+                    "正在识别该卡位…",
+                    rect(x + 56., y + 24., w - 72., 20.),
+                    MUTED,
+                    0.82,
+                );
+                continue;
+            }
+
+            let best = scene.reference.preferred(i, card.id);
+            let choice = scene.reference.decision(i, card.id).map(|d| d.choice);
+            let is_combo = scene.reference.current_combos.get(i).copied().unwrap_or(false);
+            let is_reroll = choice == Some(Choice::NotAdvised)
+                || (scene.reference.suggest_reroll && !best);
+
+            // Soft champagne-gold outer aura for preferred card
+            if best {
+                for (expand, alpha, stroke) in [(5.5, 0.08, 2.2), (3.2, 0.16, 1.8), (1.4, 0.28, 1.5)]
+                {
+                    if let Ok(aura) = chamfered_path(
+                        &scene.factory,
+                        rect(x - expand, y - expand, w + expand * 2., h + expand * 2.),
+                        9. + expand * 0.6,
+                    ) {
+                        self.brush.SetColor(&color_a(GOLD_BRIGHT, alpha));
+                        target.DrawGeometry(&aura, &self.brush, stroke, None);
+                    }
+                }
+            }
+
+            // Outer chamfered body with Riot petrol-obsidian gradient
+            let body_stops: &[(f32, u32, f32)] = if best {
+                &[
+                    (0.0, 0x152b31, 0.95),
+                    (0.42, 0x09191f, 0.96),
+                    (1.0, 0x050d11, 0.97),
+                ]
+            } else if is_reroll {
+                &[
+                    (0.0, 0x1a1518, 0.93),
+                    (0.5, 0x0c1317, 0.95),
+                    (1.0, 0x060c0f, 0.96),
+                ]
+            } else {
+                &[
+                    (0.0, 0x0d2027, 0.93),
+                    (0.48, 0x071419, 0.95),
+                    (1.0, 0x050d11, 0.96),
+                ]
+            };
+            let border_stops: &[(f32, u32, f32)] = if best {
+                &[
+                    (0.0, GOLD_BRIGHT, 0.98),
+                    (0.45, GOLD, 0.96),
+                    (1.0, GOLD_ANTIQUE, 0.92),
+                ]
+            } else if is_combo || choice == Some(Choice::Conditional) {
+                &[
+                    (0.0, 0x7cebe0, 0.92),
+                    (0.5, CYAN, 0.85),
+                    (1.0, 0x155e59, 0.80),
+                ]
+            } else if is_reroll {
+                &[
+                    (0.0, CORAL, 0.82),
+                    (0.55, 0x7d3c38, 0.78),
+                    (1.0, 0x3b2224, 0.72),
+                ]
+            } else {
+                &[
+                    (0.0, 0x937c52, 0.78),
+                    (0.55, 0x544730, 0.72),
+                    (1.0, 0x2c2b26, 0.68),
+                ]
+            };
+
+            if let Ok(body) = chamfered_path(&scene.factory, rect(x, y, w, h), 9.) {
+                if let Ok(bg) = linear_gradient_v(target, y, y + h, body_stops) {
+                    target.FillGeometry(&body, &bg, None);
+                } else {
+                    self.brush.SetColor(&color_a(BG, 0.95));
+                    target.FillGeometry(&body, &self.brush, None);
+                }
+                if let Ok(bevel) = linear_gradient_v(target, y, y + h, border_stops) {
+                    target.DrawGeometry(&body, &bevel, if best { 2.0 } else { 1.45 }, None);
+                }
+            }
+            // Recessed inner filigree line
+            if let Ok(inner) =
+                chamfered_path(&scene.factory, rect(x + 4., y + 4., w - 8., h - 8.), 6.5)
+            {
+                self.brush.SetColor(&color_a(
+                    if best {
+                        GOLD
+                    } else if is_combo {
+                        CYAN
+                    } else {
+                        GOLD_ANTIQUE
+                    },
+                    if best { 0.42 } else { 0.24 },
+                ));
+                target.DrawGeometry(&inner, &self.brush, 0.85, None);
+            }
+
+            // Preferred card: top-center diamond jewel & bottom downward pointer
+            if best {
+                self.brush.SetColor(&color_a(GOLD_BRIGHT, 0.75));
+                target.DrawLine(
+                    windows_numerics::Vector2 {
+                        X: mid_x - 32.,
+                        Y: y,
+                    },
+                    windows_numerics::Vector2 {
+                        X: mid_x - 7.,
+                        Y: y,
+                    },
+                    &self.brush,
+                    1.6,
+                    None,
+                );
+                target.DrawLine(
+                    windows_numerics::Vector2 {
+                        X: mid_x + 7.,
+                        Y: y,
+                    },
+                    windows_numerics::Vector2 {
+                        X: mid_x + 32.,
+                        Y: y,
+                    },
+                    &self.brush,
+                    1.6,
+                    None,
+                );
+                if let Ok(jewel) = diamond_path(&scene.factory, mid_x, y, 4.8) {
+                    self.brush.SetColor(&color(GOLD_BRIGHT));
+                    target.FillGeometry(&jewel, &self.brush, None);
+                    self.brush.SetColor(&color(GOLD_ANTIQUE));
+                    target.DrawGeometry(&jewel, &self.brush, 1., None);
+                }
+                if let Ok(ptr) = pointer_down_path(&scene.factory, mid_x, y + h, 7.5, 8.5) {
+                    if let Ok(grad) = linear_gradient_v(
+                        target,
+                        y + h,
+                        y + h + 8.5,
+                        &[(0., GOLD, 0.95), (1., GOLD_BRIGHT, 0.98)],
+                    ) {
+                        target.FillGeometry(&ptr, &grad, None);
+                    } else {
+                        self.brush.SetColor(&color(GOLD));
+                        target.FillGeometry(&ptr, &self.brush, None);
+                    }
+                    self.brush.SetColor(&color_a(0x050d11, 0.8));
+                    target.DrawGeometry(&ptr, &self.brush, 0.8, None);
+                }
+            }
+
+            // Signature Breaking-Out Diamond Tier Crest (S / A / B / C or Skill Key)
+            let skill = card.id.and_then(fuze_contract::skill_choice::get);
+            if let Some(choice_info) = skill {
+                self.draw_diamond_tier(
+                    scene,
+                    target,
+                    x + 31.,
+                    y + 32.,
+                    13.5,
+                    choice_info.key,
+                    0x4df2e4,
+                    0x071e20,
+                    0x7cebe0,
+                    0x1ca89c,
+                    false,
+                    false,
+                );
+            } else if let Some(tier) = scene.reference.tiers.get(i).copied().flatten() {
+                let (letter, fg, fill, b_top, b_bot) = tier_diamond_palette(tier);
+                self.draw_diamond_tier(
+                    scene,
+                    target,
+                    x + 31.,
+                    y + 32.,
+                    13.5,
+                    letter,
+                    fg,
+                    fill,
+                    b_top,
+                    b_bot,
+                    false,
+                    matches!(tier, fuze_data::contextual_advice::Tier::S),
+                );
+            } else {
+                let letter = if best { "S" } else { "—" };
+                self.draw_diamond_tier(
+                    scene,
+                    target,
+                    x + 31.,
+                    y + 32.,
+                    13.5,
+                    letter,
+                    if best { GOLD_BRIGHT } else { MUTED },
+                    0x0e1b21,
+                    if best { GOLD_BRIGHT } else { 0x6c828c },
+                    if best { GOLD } else { 0x354852 },
+                    false,
+                    best,
+                );
+            }
+
+            // Upper Telemetry Row: Win Rate + Delta + Track Bar | Right Verdict + Sanity Name
+            let history = &scene.reference.history[i];
+            let (win_fg, delta_fg, bar_fg) = win_rate_colors(history.delta_points, best);
+            if let Some(choice_info) = skill {
+                self.draw_text_fmt(
+                    target,
+                    &scene.crown_formats.sub_strip,
+                    &format!("强化 {} 技能", choice_info.key),
+                    rect(x + 56., y + 14., 128., 22.),
+                    CYAN,
+                    1.,
+                );
+                self.draw_text_fmt(
+                    target,
+                    &scene.crown_formats.handle_zh,
+                    &card.title,
+                    rect(x + 56., y + 34., 128., 18.),
+                    TEXT,
+                    0.92,
+                );
+            } else {
+                let win_text = history
+                    .rate
+                    .map(|r| format!("{:.1}%", r.value * 100.))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| card.win.clone());
+                self.draw_text_fmt(
+                    target,
+                    &scene.crown_formats.win_rate,
+                    &win_text,
+                    rect(x + 55., y + 10., 84., 28.),
+                    win_fg,
+                    1.,
+                );
+                // Measure exact win-rate width so delta never collides
+                let win_w = (|| -> Result<f32> {
+                    let utf16: Vec<u16> = win_text.encode_utf16().collect();
+                    let layout = scene.dw.CreateTextLayout(
+                        &utf16,
+                        &scene.crown_formats.win_rate,
+                        120.,
+                        32.,
+                    )?;
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    layout.GetMetrics(&mut m)?;
+                    Ok(m.width.ceil())
+                })()
+                .unwrap_or(62.)
+                .min(76.);
+                if let Some(delta) = history.delta_points {
+                    let delta_str = format!("{delta:+.1}%");
+                    self.draw_text_fmt(
+                        target,
+                        &scene.crown_formats.delta,
+                        &delta_str,
+                        rect(x + 55. + win_w + 5., y + 17., 56., 18.),
+                        delta_fg,
+                        0.98,
+                    );
+                }
+                // Sleek metallic win-rate track + hero-average diamond baseline marker
+                let bar_x = x + 56.;
+                let bar_y = y + 42.;
+                let bar_w = 128.;
+                self.rounded(target, rect(bar_x, bar_y, bar_w, 3.), 1.5, 0x12262e, None);
+                if let Some(rate) = history.rate.filter(|r| r.value > 0.) {
+                    self.rounded(
+                        target,
+                        rect(bar_x, bar_y, bar_w * win_bar_ratio(rate.value), 3.),
+                        1.5,
+                        bar_fg,
+                        None,
+                    );
+                }
+                if let Some(hero) = history.hero_rate {
+                    let bx = bar_x + bar_w * win_bar_ratio(hero);
+                    if let Ok(tick) = diamond_path(&scene.factory, bx, bar_y + 1.5, 3.2) {
+                        self.brush.SetColor(&color(0xd8e6ec));
+                        target.FillGeometry(&tick, &self.brush, None);
+                    }
+                }
+            }
+
+            // Right Verdict & Sanity Name + Sample (guaranteed >=12px gap from delta)
+            let (verdict_text, verdict_color) = if skill.is_some() {
+                ("技能强化", CYAN)
+            } else if best && is_combo {
+                ("连携优选", GOLD_BRIGHT)
+            } else if best {
+                ("本轮优选", GOLD_BRIGHT)
+            } else if choice == Some(Choice::Conditional) {
+                ("留意搭配", CYAN)
+            } else if is_reroll {
+                ("↻ 建议重随", CORAL)
+            } else {
+                ("备选可留", MUTED)
+            };
+            self.draw_text_fmt(
+                target,
+                &scene.crown_formats.verdict,
+                verdict_text,
+                rect(x + 190., y + 12., w - 202., 19.),
+                verdict_color,
+                1.,
+            );
+            let sample_short = history
+                .rate
+                .and_then(|r| r.games)
+                .map(|n| {
+                    if n < 200 {
+                        format!("{}*", sample_count(n))
+                    } else {
+                        sample_count(n)
+                    }
+                });
+            let meta_line = match sample_short {
+                Some(s) => format!("{} · {s}", card.title),
+                None => card.title.clone(),
+            };
+            self.draw_text_fmt(
+                target,
+                &scene.crown_formats.meta,
+                &meta_line,
+                rect(x + 188., y + 32., w - 200., 16.),
+                MUTED,
+                0.92,
+            );
+
+            // Lower Recessed Tactical Signal Strip
+            let strip_rect = rect(x + 12., y + 60., w - 24., 28.);
+            if let Ok(strip_path) = chamfered_path(&scene.factory, strip_rect, 4.) {
+                self.brush.SetColor(&color_a(0x050e12, 0.84));
+                target.FillGeometry(&strip_path, &self.brush, None);
+                self.brush.SetColor(&color_a(
+                    if best {
+                        0x4e3e20
+                    } else if is_combo {
+                        0x1b4c4c
+                    } else {
+                        0x1b323b
+                    },
+                    0.85,
+                ));
+                target.DrawGeometry(&strip_path, &self.brush, 0.85, None);
+            }
+            let current_route = scene.reference.routes[i]
+                .iter()
+                .find(|r| r.kind == crate::stage_cards::RouteKind::Current);
+            let (strip_accent, strip_text, strip_rate): (u32, String, Option<String>) =
+                if let Some(route) = current_route {
+                    let rate_txt = route.rate.map(|r| format!("{:.1}%", r.value * 100.));
+                    (CYAN, format!("已成连携 · 搭配「{}」", route.partners), rate_txt)
+                } else if let Some(notice) = &scene.reference.mechanisms[i] {
+                    (GOLD_BRIGHT, notice.summary.clone(), None)
+                } else if let Some(pivot) = &scene.reference.build_pivots[i] {
+                    (GOLD, pivot.clone(), None)
+                } else if let Some(first_target) = scene.reference.future_targets[i].first() {
+                    let extra = scene.reference.future_targets[i].len().saturating_sub(1);
+                    let txt = if extra > 0 {
+                        format!("后续留意 · 「{}」等{}项", first_target.name, extra + 1)
+                    } else {
+                        format!("后续留意 · 「{}」", first_target.name)
+                    };
+                    (0x7dc4ce, txt, None)
+                } else if skill.is_some() {
+                    (CYAN, "+20 技能急速 · +10% 伤害/治疗/护盾".into(), None)
+                } else {
+                    let stages: Vec<String> = scene.reference.stage_rates[i]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, r)| {
+                            r.map(|rate| format!("{}轮 {:.0}%", idx + 1, rate.value * 100.))
+                        })
+                        .collect();
+                    if !stages.is_empty() {
+                        (MUTED, stages.join(" · "), None)
+                    } else if !card.ranking.is_empty() {
+                        (MUTED, card.ranking.clone(), None)
+                    } else {
+                        (QUIET, "已识别 · 结合阵容与手感选择".into(), None)
+                    }
+                };
+
+            if let Ok(dot) = diamond_path(&scene.factory, x + 22., y + 74., 3.2) {
+                self.brush.SetColor(&color(strip_accent));
+                target.FillGeometry(&dot, &self.brush, None);
+            }
+            let text_w = if strip_rate.is_some() {
+                w - 94.
+            } else {
+                w - 44.
+            };
+            self.draw_text_fmt(
+                target,
+                &scene.crown_formats.sub_strip,
+                &strip_text,
+                rect(x + 30., y + 66., text_w, 17.),
+                if current_route.is_some() {
+                    TEXT
+                } else if strip_accent == MUTED || strip_accent == QUIET {
+                    MUTED
+                } else {
+                    strip_accent
+                },
+                0.96,
+            );
+            if let Some(rate_txt) = strip_rate {
+                self.draw_text_fmt(
+                    target,
+                    &scene.crown_formats.delta,
+                    &rate_txt,
+                    rect(x + w - 62., y + 65., 46., 18.),
+                    CYAN,
+                    1.,
+                );
+            }
+        }
+        target.EndDraw(None, None)
+    }
     unsafe fn draw(&self, scene: &Scene, target: &ID2D1RenderTarget, partial: bool) -> Result<()> {
+        if scene.crown_mode {
+            return self.draw_crowns(scene, target);
+        }
         target.BeginDraw();
         let right = scene.width() as f32;
         let scale = target.GetSize().width / right;
@@ -847,9 +1832,21 @@ impl Surface {
                 if best { GOLD } else { TEXT },
             );
             if let Some(tier) = scene.reference.tiers.get(i).copied().flatten() {
-                let (label, fg, bg) = tier_style(tier);
-                self.rounded(target, rect(x + 210., 42., 22., 18.), 4., bg, None);
-                self.text(scene, target, label, 8, rect(x + 216., 43., 14., 16.), fg);
+                let (letter, fg, fill, b_top, b_bot) = tier_diamond_palette(tier);
+                self.draw_diamond_tier(
+                    scene,
+                    target,
+                    x + 221.,
+                    51.,
+                    8.5,
+                    letter,
+                    fg,
+                    fill,
+                    b_top,
+                    b_bot,
+                    true,
+                    matches!(tier, fuze_data::contextual_advice::Tier::S),
+                );
             }
             if let Some(choice) = card.id.and_then(fuze_contract::skill_choice::get) {
                 self.text(
@@ -1307,10 +2304,97 @@ impl Surface {
         target.EndDraw(None, None)
     }
 }
+struct LayeredBuffer {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    width: u32,
+    height: u32,
+    dc_target: ID2D1DCRenderTarget,
+    surface: Option<Surface>,
+}
+impl Drop for LayeredBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_bitmap.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_bitmap);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(self.bitmap.into());
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+impl LayeredBuffer {
+    unsafe fn new(scene: &Scene, width: u32, height: u32) -> Result<Self> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let mem_dc = CreateCompatibleDC(None);
+        if mem_dc.is_invalid() {
+            return Err(windows::core::Error::from_win32());
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bitmap = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        {
+            Ok(bmp) => bmp,
+            Err(e) => {
+                let _ = DeleteDC(mem_dc);
+                return Err(e);
+            }
+        };
+        let old_bitmap = SelectObject(mem_dc, bitmap.into());
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.,
+            dpiY: 96.,
+            ..Default::default()
+        };
+        let dc_target = match scene.factory.CreateDCRenderTarget(&props) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = SelectObject(mem_dc, old_bitmap);
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(mem_dc);
+                return Err(e);
+            }
+        };
+        let target: ID2D1RenderTarget = dc_target.cast()?;
+        let surface = Surface::new(scene, &target)?;
+        Ok(Self {
+            mem_dc,
+            bitmap,
+            old_bitmap,
+            width,
+            height,
+            dc_target,
+            surface: Some(surface),
+        })
+    }
+}
 struct Native {
     corners: Option<crate::window_style::Corners>,
     scene: Scene,
     target: Option<ID2D1HwndRenderTarget>,
+    layered: Option<LayeredBuffer>,
     surface: Option<Surface>,
     backend: &'static str,
     paints: u32,
@@ -1322,11 +2406,12 @@ struct Native {
     recover: bool,
 }
 impl Native {
-    fn new() -> std::result::Result<Self, Box<dyn std::error::Error>> {
+    fn new_with_mode(crown_mode: bool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
-            scene: Scene::new()?,
+            scene: Scene::new_with_mode(crown_mode)?,
             corners: None,
             target: None,
+            layered: None,
             surface: None,
             backend: "uninitialized",
             paints: 0,
@@ -1339,9 +2424,80 @@ impl Native {
         })
     }
     unsafe fn draw(&mut self, hwnd: HWND) -> Result<()> {
+        if self.scene.crown_mode {
+            return self.draw_layered(hwnd);
+        }
         match self.draw_once(hwnd) {
             Err(error) if error.code() == D2DERR_RECREATE_TARGET => self.draw_once(hwnd),
             result => result,
+        }
+    }
+    unsafe fn draw_layered(&mut self, hwnd: HWND) -> Result<()> {
+        let mut bounds = RECT::default();
+        GetWindowRect(hwnd, &mut bounds)?;
+        let width = (bounds.right - bounds.left).max(1) as u32;
+        let height = (bounds.bottom - bounds.top).max(1) as u32;
+        let recreate = self
+            .layered
+            .as_ref()
+            .is_none_or(|buf| buf.width != width || buf.height != height);
+        if recreate {
+            self.layered = Some(LayeredBuffer::new(&self.scene, width, height)?);
+            self.backend = "layered_d2d_dc";
+        }
+        let buf = self.layered.as_mut().unwrap();
+        let sub = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        buf.dc_target.BindDC(buf.mem_dc, &sub)?;
+        let target: ID2D1RenderTarget = buf.dc_target.cast()?;
+        if buf.surface.is_none() {
+            buf.surface = Some(Surface::new(&self.scene, &target)?);
+        }
+        let result = buf
+            .surface
+            .as_ref()
+            .unwrap()
+            .draw_crowns(&self.scene, &target);
+        if let Err(ref error) = result {
+            if error.code() == D2DERR_RECREATE_TARGET {
+                self.layered = None;
+            }
+            return result;
+        }
+        let size = SIZE {
+            cx: width as i32,
+            cy: height as i32,
+        };
+        let src_pt = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            hwnd,
+            None,
+            None,
+            Some(&size),
+            Some(buf.mem_dc),
+            Some(&src_pt),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+    }
+    unsafe fn repaint(&mut self, hwnd: HWND) {
+        if self.scene.crown_mode {
+            if self.draw_layered(hwnd).is_err() {
+                self.error = true;
+            }
+        } else {
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
     unsafe fn draw_once(&mut self, hwnd: HWND) -> Result<()> {
@@ -1402,6 +2558,34 @@ unsafe fn logical_point(hwnd: HWND, lp: LPARAM, width: u32) -> (f32, f32) {
         (((lp.0 >> 16) & 0xffff) as u16 as i16) as f32 / scale,
     )
 }
+unsafe fn crown_monitor_geometry(monitor: &MONITORINFO, cards_len: usize) -> (i32, i32, i32, i32) {
+    let mon_w = (monitor.rcMonitor.right - monitor.rcMonitor.left).max(1) as u32;
+    let mon_h = (monitor.rcMonitor.bottom - monitor.rcMonitor.top).max(1) as u32;
+    let (origin_x, ui_w, ui_h) = fuze_contract::titles::ui_viewport(mon_w, mon_h);
+    let origin_y = (f64::from(mon_h) - ui_h) / 2.;
+    let scale_ui = ui_w / 1920.;
+    let (logical_x, logical_w) = if cards_len == 4 {
+        (236., CROWN_W_4 as f64)
+    } else {
+        (433., CROWN_W_3 as f64)
+    };
+    let w = (logical_w * scale_ui).round().max(1.) as i32;
+    let h = (CROWN_H as f64 * scale_ui).round().max(1.) as i32;
+    let x = (monitor.rcMonitor.left as f64 + origin_x + logical_x * scale_ui).round() as i32;
+    let y = (monitor.rcMonitor.top as f64 + origin_y + 18. * scale_ui).round() as i32;
+    (
+        x.clamp(
+            monitor.rcMonitor.left,
+            (monitor.rcMonitor.right - w).max(monitor.rcMonitor.left),
+        ),
+        y.clamp(
+            monitor.rcMonitor.top,
+            (monitor.rcMonitor.bottom - h).max(monitor.rcMonitor.top),
+        ),
+        w,
+        h,
+    )
+}
 unsafe fn size_to_content(hwnd: HWND, scene: &Scene, expanded: bool) {
     let width = scene.width();
     let mut r = RECT::default();
@@ -1418,6 +2602,26 @@ unsafe fn size_to_content(hwnd: HWND, scene: &Scene, expanded: bool) {
     )
     .as_bool()
     {
+        return;
+    }
+    if scene.crown_mode {
+        let (default_x, _, w, h) = crown_monitor_geometry(&monitor, scene.cards.len());
+        let prev_w = (r.right - r.left).max(1);
+        let left = if (prev_w - w).abs() > 16 {
+            default_x
+        } else {
+            r.left
+        };
+        let area = monitor.rcMonitor;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            left.clamp(area.left, (area.right - w).max(area.left)),
+            r.top.clamp(area.top, (area.bottom - h).max(area.top)),
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
         return;
     }
     let area = monitor.rcWork;
@@ -1446,6 +2650,18 @@ unsafe fn size_to_content(hwnd: HWND, scene: &Scene, expanded: bool) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 unsafe fn handle_click(hwnd: HWND, state: &mut Native, x: f32, y: f32) {
+    if state.scene.crown_mode {
+        let (hx, hw) = state.scene.crown_handle_bounds();
+        if x >= hx + hw - 28. && x <= hx + hw && y <= CROWN_HANDLE_Y + CROWN_HANDLE_H + 6. {
+            if state.managed {
+                state.dismissed = true;
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        return;
+    }
     if x >= state.scene.close_start() && x <= state.scene.width() as f32 && y < 30. {
         if state.managed {
             state.dismissed = true;
@@ -1496,6 +2712,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             let scale = (bounds.right - bounds.left).max(1) as f32 / state.scene.width() as f32;
             let x = (((lp.0 & 0xffff) as u16 as i16) as i32 - bounds.left) as f32 / scale;
             let y = ((((lp.0 >> 16) & 0xffff) as u16 as i16) as i32 - bounds.top) as f32 / scale;
+            if state.scene.crown_mode {
+                let (hx, hw) = state.scene.crown_handle_bounds();
+                let in_handle_y = (0. ..CROWN_HANDLE_Y + CROWN_HANDLE_H + 6.).contains(&y);
+                return LRESULT(if in_handle_y && (hx..hx + hw - 28.).contains(&x) {
+                    HTCAPTION as isize
+                } else if in_handle_y && (hx + hw - 28. ..=hx + hw).contains(&x) {
+                    HTCLIENT as isize
+                } else {
+                    HTTRANSPARENT as isize
+                });
+            }
             return LRESULT(if (0. ..state.scene.close_start()).contains(&x)
                 && (0. ..30.).contains(&y)
             {
@@ -1514,12 +2741,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             state.position_dirty = true;
             let expanded = state.scene.selected.is_some();
             size_to_content(hwnd, &state.scene, expanded);
+            if state.scene.crown_mode {
+                state.repaint(hwnd);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
             state.surface = None;
             state.target = None;
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            state.layered = None;
+            state.repaint(hwnd);
             state.recover = true;
             LRESULT(0)
         }
@@ -1578,6 +2809,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             if let Some(style) = &mut state.corners {
                 style.resize(hwnd.0);
             }
+            if state.scene.crown_mode {
+                state.repaint(hwnd);
+                return LRESULT(0);
+            }
             if let Some(target) = &state.target {
                 if target
                     .Resize(&D2D_SIZE_U {
@@ -1596,7 +2831,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
         }
         WM_LBUTTONUP => {
             let (x, y) = logical_point(hwnd, lp, state.scene.width());
-            if state.scene.interactive
+            if state.scene.crown_mode
+                || state.scene.interactive
                 || (x >= state.scene.close_start() && x <= state.scene.width() as f32 && y < 30.)
             {
                 handle_click(hwnd, state, x, y);
@@ -1628,8 +2864,14 @@ impl Drop for ThreadDpi {
 }
 impl OwnWindow {
     fn new(offline: bool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_mode(offline, false)
+    }
+    fn new_with_mode(
+        offline: bool,
+        crown_mode: bool,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         unsafe {
-            let mut state = Box::new(Native::new()?);
+            let mut state = Box::new(Native::new_with_mode(crown_mode)?);
             let dpi = ThreadDpi(SetThreadDpiAwarenessContext(
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             ));
@@ -1641,8 +2883,14 @@ impl OwnWindow {
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 ..Default::default()
             });
+            let mut ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+            if crown_mode {
+                ex_style |= WS_EX_LAYERED;
+            }
+            let init_w = if crown_mode { CROWN_W_3 } else { WIDTH } as i32;
+            let init_h = if crown_mode { CROWN_H } else { HEIGHT } as i32;
             let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                ex_style,
                 w!("FuzeIsolatedD2DProbe"),
                 if offline {
                     w!("符择 · 离线三卡预览")
@@ -1652,34 +2900,39 @@ impl OwnWindow {
                 WS_POPUP,
                 40,
                 40,
-                WIDTH as i32,
-                HEIGHT as i32,
+                init_w,
+                init_h,
                 None,
                 None,
                 Some(instance.into()),
                 Some((&mut *state as *mut Native).cast()),
             )?;
-            let window = Self {
+            let mut window = Self {
                 hwnd,
                 state,
                 _dpi: dpi,
-                memory: fuze_worker_host::window_memory::Memory::new("direct-cards", offline),
+                memory: fuze_worker_host::window_memory::Memory::new(
+                    if crown_mode {
+                        "direct-crowns-v2"
+                    } else {
+                        "direct-cards"
+                    },
+                    offline,
+                ),
             };
             // This is our own non-activating overlay HWND, never a game window.
-            let mut window = window;
-            if !offline {
+            if !offline || crown_mode {
                 window.state.scene.interactive = false;
+            }
+            if !offline {
                 // Our recommendation must not be read back as game title text when dragged
                 // over a card. Never applies display affinity to the game or another process.
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             }
-            window.state.corners = Some(crate::window_style::Corners::new(hwnd.0, true));
-            let scale = GetDpiForWindow(hwnd) as f32 / 96.;
-            let win_w = (WIDTH as f32 * scale) as i32;
-            let win_h = (window.state.scene.base_height() as f32 * scale) as i32;
-            // Default placement: horizontally centered directly above the in-game augment cards
-            // using the centered 16:9 viewport (supports 16:9, 21:9, 16:10). User drag overrides via memory.restore().
-            let (default_x, default_y) = {
+            if !crown_mode {
+                window.state.corners = Some(crate::window_style::Corners::new(hwnd.0, true));
+            }
+            let (default_x, default_y, win_w, win_h) = {
                 let mut monitor = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     ..Default::default()
@@ -1690,19 +2943,36 @@ impl OwnWindow {
                 )
                 .as_bool()
                 {
-                    let mon_w = (monitor.rcMonitor.right - monitor.rcMonitor.left).max(1) as u32;
-                    let mon_h = (monitor.rcMonitor.bottom - monitor.rcMonitor.top).max(1) as u32;
-                    let (origin_x, ui_w, ui_h) = fuze_contract::titles::ui_viewport(mon_w, mon_h);
-                    let origin_y = (f64::from(mon_h) - ui_h) / 2.;
-                    let cx = monitor.rcMonitor.left as f64 + origin_x + ui_w / 2.;
-                    let x = (cx - win_w as f64 / 2.).round() as i32;
-                    let y = (monitor.rcMonitor.top as f64 + origin_y + ui_h * 0.015).round() as i32;
-                    (
-                        x.clamp(monitor.rcWork.left, (monitor.rcWork.right - win_w).max(monitor.rcWork.left)),
-                        y.clamp(monitor.rcWork.top, (monitor.rcWork.bottom - win_h).max(monitor.rcWork.top)),
-                    )
+                    if crown_mode {
+                        crown_monitor_geometry(&monitor, window.state.scene.cards.len())
+                    } else {
+                        let scale = GetDpiForWindow(hwnd) as f32 / 96.;
+                        let ww = (WIDTH as f32 * scale) as i32;
+                        let wh = (window.state.scene.base_height() as f32 * scale) as i32;
+                        let mon_w = (monitor.rcMonitor.right - monitor.rcMonitor.left).max(1) as u32;
+                        let mon_h = (monitor.rcMonitor.bottom - monitor.rcMonitor.top).max(1) as u32;
+                        let (origin_x, ui_w, ui_h) =
+                            fuze_contract::titles::ui_viewport(mon_w, mon_h);
+                        let origin_y = (f64::from(mon_h) - ui_h) / 2.;
+                        let cx = monitor.rcMonitor.left as f64 + origin_x + ui_w / 2.;
+                        let x = (cx - ww as f64 / 2.).round() as i32;
+                        let y =
+                            (monitor.rcMonitor.top as f64 + origin_y + ui_h * 0.015).round() as i32;
+                        (
+                            x.clamp(
+                                monitor.rcWork.left,
+                                (monitor.rcWork.right - ww).max(monitor.rcWork.left),
+                            ),
+                            y.clamp(
+                                monitor.rcWork.top,
+                                (monitor.rcWork.bottom - wh).max(monitor.rcWork.top),
+                            ),
+                            ww,
+                            wh,
+                        )
+                    }
                 } else {
-                    (40, 40)
+                    (40, 40, init_w, init_h)
                 }
             };
             SetWindowPos(
@@ -1716,6 +2986,9 @@ impl OwnWindow {
             )?;
             window.memory.restore(hwnd.0);
             size_to_content(hwnd, &window.state.scene, false);
+            if crown_mode {
+                let _ = window.state.draw_layered(hwnd);
+            }
             Ok(window)
         }
     }
@@ -1811,14 +3084,23 @@ impl HostOverlay {
                     self.window.state.scene.selected.is_some(),
                 );
             }
-            let _ = InvalidateRect(Some(self.window.hwnd), None, false);
+            self.window.state.repaint(self.window.hwnd);
         }
         self.request_art();
         Ok(())
     }
     pub fn new(offline: bool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_mode(offline, false)
+    }
+    pub fn new_crown(offline: bool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_mode(offline, true)
+    }
+    fn new_with_mode(
+        offline: bool,
+        crown_mode: bool,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let com = Com::new()?;
-        let mut window = OwnWindow::new(offline)?;
+        let mut window = OwnWindow::new_with_mode(offline, crown_mode)?;
         window.state.managed = true;
         Ok(Self {
             offline,
@@ -2021,7 +3303,7 @@ impl HostOverlay {
                 }
                 self.revisions += 1;
                 unsafe {
-                    let _ = InvalidateRect(Some(self.window.hwnd), None, false);
+                    self.window.state.repaint(self.window.hwnd);
                 }
             }
         }
@@ -2036,6 +3318,9 @@ impl HostOverlay {
                     &self.window.state.scene,
                     self.window.state.scene.selected.is_some(),
                 );
+                if self.window.state.scene.crown_mode {
+                    self.window.state.repaint(self.window.hwnd);
+                }
             }
             KillTimer(Some(self.window.hwnd), 73).ok();
             let mut show = visible && !expired && !self.window.state.dismissed;
@@ -2053,11 +3338,14 @@ impl HostOverlay {
             }
             // SW_SHOWNOACTIVATE is mandatory, including repeat shows and preference changes.
             if IsWindowVisible(self.window.hwnd).as_bool() != show {
+                if show && self.window.state.scene.crown_mode {
+                    self.window.state.repaint(self.window.hwnd);
+                }
                 let _ = ShowWindow(
                     self.window.hwnd,
                     if show { SW_SHOWNOACTIVATE } else { SW_HIDE },
                 );
-                if show {
+                if show && !self.window.state.scene.crown_mode {
                     let _ = InvalidateRect(Some(self.window.hwnd), None, false);
                 }
             }
@@ -2178,7 +3466,7 @@ impl HostOverlay {
             }
             self.revisions += 1;
             unsafe {
-                let _ = InvalidateRect(Some(self.window.hwnd), None, false);
+                self.window.state.repaint(self.window.hwnd);
             }
         }
         if Instant::now() >= self.art_retry {
@@ -3115,6 +4403,101 @@ mod skill_tests {
         }
         Ok(())
     }
+    #[test]
+    fn crown_overlay_renders_transparent_per_card_crowns_and_ignores_card_clicks(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use fuze_data::contextual_advice::{Choice, Tier};
+        let mut overlay = HostOverlay::new_crown(true)?;
+        assert!(overlay.window.state.scene.crown_mode);
+        let cards = [
+            Card {
+                id: Some(1001),
+                title: "残暴".into(),
+                win: "47.7%".into(),
+                pick: "8.2%".into(),
+                score: Some(0.42),
+                samples: "胜率样本 · 8200 场".into(),
+                ..Default::default()
+            },
+            Card {
+                id: Some(1002),
+                title: "闪现向前".into(),
+                win: "57.6%".into(),
+                pick: "16.4%".into(),
+                score: Some(0.91),
+                samples: "胜率样本 · 11200 场".into(),
+                ..Default::default()
+            },
+            Card {
+                id: Some(1003),
+                title: "小丑学院".into(),
+                win: "54.8%".into(),
+                pick: "12.5%".into(),
+                score: Some(0.79),
+                samples: "胜率样本 · 9400 场".into(),
+                ..Default::default()
+            },
+        ];
+        let mut reference = reference_view_fixture(&cards);
+        reference.tiers = [Some(Tier::C), Some(Tier::S), Some(Tier::A)].into();
+        reference.decisions[0].choice = Choice::NotAdvised;
+        reference.decisions[0].candidate_id = Some(1001);
+        reference.decisions[1].choice = Choice::Preferred;
+        reference.decisions[1].candidate_id = Some(1002);
+        reference.decisions[2].choice = Choice::Optional;
+        reference.decisions[2].candidate_id = Some(1003);
+        reference.history[0].delta_points = Some(-4.4);
+        reference.history[1].delta_points = Some(5.5);
+        reference.history[2].delta_points = Some(2.7);
+        reference.history[0].hero_rate = Some(0.521);
+        reference.history[1].hero_rate = Some(0.521);
+        reference.history[2].hero_rate = Some(0.521);
+        reference.current_combos = [false, true, false].into();
+        reference.routes[1] = vec![reference_route_fixture(
+            crate::stage_cards::RouteKind::Current,
+            &[10],
+            "秘术冲拳",
+            Some((0.648, 4210)),
+        )];
+        overlay.window.state.scene.cards = cards.into();
+        overlay.window.state.scene.reference = std::sync::Arc::new(reference);
+        overlay.window.state.scene.caption = "16.23".into();
+        let img = overlay.pixels()?;
+        assert_eq!(img.width(), CROWN_W_3);
+        assert_eq!(img.height(), CROWN_H);
+        // Gaps between crowns (e.g. x=350, y=90) must remain 100% transparent!
+        assert_eq!(img.get_pixel(350, 90)[3], 0);
+        // Inside the center preferred crown (x=520, y=90) must be opaque!
+        assert!(img.get_pixel(520, 90)[3] > 200);
+        if let Some(path) = std::env::var_os("FUZE_CROWN_REVIEW") {
+            img.save(Path::new(&path))?;
+        }
+        unsafe {
+            let mut bounds = RECT::default();
+            GetWindowRect(overlay.window.hwnd, &mut bounds)?;
+            // Clicking inside a crown area returns HTTRANSPARENT (click-through to game)
+            let scale = (bounds.right - bounds.left).max(1) as f32 / CROWN_W_3 as f32;
+            let card_pt = LPARAM(
+                ((bounds.left + (520. * scale) as i32) as u16 as isize)
+                    | (((bounds.top + (90. * scale) as i32) as u16 as isize) << 16),
+            );
+            assert_eq!(
+                SendMessageW(overlay.window.hwnd, WM_NCHITTEST, None, Some(card_pt)).0,
+                HTTRANSPARENT as isize
+            );
+            // Center of top handle returns HTCAPTION (drag handle)
+            let handle_pt = LPARAM(
+                ((bounds.left + (500. * scale) as i32) as u16 as isize)
+                    | (((bounds.top + (14. * scale) as i32) as u16 as isize) << 16),
+            );
+            assert_eq!(
+                SendMessageW(overlay.window.hwnd, WM_NCHITTEST, None, Some(handle_pt)).0,
+                HTCAPTION as isize
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn skill_cards_render_offscreen_without_statistics_or_stage_reference(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
