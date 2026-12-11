@@ -10,6 +10,7 @@ pub enum BuildArchetype {
     OnHit,
     HasteAp,
     HealShield,
+    BurstLethality,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,10 +71,14 @@ const RULES: &[Rule] = &[
             "坦克引擎",
             "歌利亚巨人",
             "歌利亞巨人",
-            "巨人杀手",
+            "死亡之环",
+            "巨像的勇气",
+            "艾卡西亚的陷落",
             "steel your heart",
             "tank engine",
             "goliath",
+            "circle of death",
+            "courage of the colossus",
         ],
         description_keywords: &["心之钢", "心之鋼", "heartsteel"],
         route_item_keywords: &[
@@ -105,8 +110,15 @@ const RULES: &[Rule] = &[
             "靈巧",
             "扇巴掌",
             "拔刀相助",
+            "伤不过三",
+            "虚幻武器",
+            "双发快射",
+            "终极九头蛇",
+            "弹跳蜜蜂",
             "tap dancer",
             "twice thrice",
+            "ethereal weapon",
+            "dual wield",
             "lightning strikes",
             "deft",
         ],
@@ -140,11 +152,18 @@ const RULES: &[Rule] = &[
             "魔法飛彈",
             "炼狱导管",
             "煉獄導管",
+            "回响施放",
+            "溢流",
+            "由心及物",
+            "沃格勒特的巫师帽",
             "eureka",
             "mystic punch",
             "recursion",
             "magic missile",
             "infernal conduit",
+            "overflow",
+            "mind to matter",
+            "wooglet",
         ],
         description_keywords: &[],
         route_item_keywords: &[
@@ -158,11 +177,19 @@ const RULES: &[Rule] = &[
             "黯炎火炬",
             "瑞莱",
             "恶火",
+            "大天使",
+            "时光之杖",
+            "灭世者的死亡之帽",
+            "中娅",
+            "影焰",
             "cosmic drive",
             "liandry",
             "seraph",
             "luden",
             "blackfire",
+            "rabadon",
+            "zhonya",
+            "rod of ages",
         ],
     },
     Rule {
@@ -175,10 +202,12 @@ const RULES: &[Rule] = &[
             "暴击治疗",
             "暴擊治療",
             "风语者的祝福",
+            "活力焕发",
             "first-aid kit",
             "holy fire",
             "critical healing",
             "windspeaker",
+            "invigorate",
         ],
         description_keywords: &[],
         route_item_keywords: &[
@@ -197,6 +226,33 @@ const RULES: &[Rule] = &[
             "dawncore",
         ],
     },
+    Rule {
+        archetype: BuildArchetype::BurstLethality,
+        direction: "穿甲 / 爆发秒杀出装",
+        name_keywords: &[
+            "亮出你的剑",
+            "海牛阿福的勇士",
+            "残暴",
+            "裁决使",
+            "draw your sword",
+            "executioner",
+        ],
+        description_keywords: &[],
+        route_item_keywords: &[
+            "收集者",
+            "幽梦",
+            "幕刃",
+            "赛瑞尔达",
+            "傲慢",
+            "公理圆弧",
+            "机会",
+            "collector",
+            "youmuu",
+            "hubris",
+            "serylda",
+            "opportunity",
+        ],
+    },
 ];
 
 fn contains_any(haystack_lower: &str, needles: &[&str]) -> bool {
@@ -205,12 +261,15 @@ fn contains_any(haystack_lower: &str, needles: &[&str]) -> bool {
 
 fn match_rule(name: &str, description: &str) -> Option<&'static Rule> {
     let name_lower = name.to_lowercase();
-    let desc_lower = description.to_lowercase();
-    RULES.iter().find(|rule| {
-        contains_any(&name_lower, rule.name_keywords)
-            || (!rule.description_keywords.is_empty()
-                && contains_any(&desc_lower, rule.description_keywords))
-    })
+    RULES
+        .iter()
+        .find(|rule| contains_any(&name_lower, rule.name_keywords))
+        .or_else(|| {
+            let desc_lower = description.to_lowercase();
+            RULES
+                .iter()
+                .find(|rule| contains_any(&desc_lower, rule.description_keywords))
+        })
 }
 
 fn best_matching_route(detail: &Detail, keywords: &[&str]) -> Option<usize> {
@@ -405,5 +464,52 @@ mod tests {
         assert_eq!(multi.archetype, BuildArchetype::Crit);
         assert!(multi.summary.contains("珠光护手"));
         assert!(multi.summary.contains("尤里卡"));
+    }
+
+    #[test]
+    fn giant_slayer_does_not_suggest_heartsteel() {
+        let description = "你变小，对最大生命值高于你的敌人造成额外伤害。";
+        assert_eq!(card_direction("巨人杀手", description), None);
+        assert!(analyze(&[(1001, "巨人杀手".into())], &detail_with_routes()).is_none());
+    }
+
+    #[test]
+    fn patch_16_23_build_cards_match_their_routes() {
+        for (hero, cards, core, expected, direction) in [
+            (
+                "卡特琳娜",
+                &["伤不过三", "虚幻武器"][..],
+                "纳什之牙 · 破败王者之刃",
+                BuildArchetype::OnHit,
+                "攻速 / 特效出装",
+            ),
+            (
+                "瑞兹",
+                &["溢流"],
+                "大天使之杖 · 时光之杖",
+                BuildArchetype::HasteAp,
+                "技能急速 / 高频施法出装",
+            ),
+            (
+                "伊泽瑞尔",
+                &["亮出你的剑"],
+                "幽梦之灵 · 傲慢",
+                BuildArchetype::BurstLethality,
+                "穿甲 / 爆发秒杀出装",
+            ),
+        ] {
+            let mut detail = detail_with_routes();
+            detail.title = hero.into();
+            detail.lines[1].text = format!("核心 · {core}");
+            for card in cards {
+                let hint = analyze(&[(1001, (*card).into())], &detail).unwrap();
+                assert_eq!(hint.archetype, expected, "{hero} {card}");
+                assert_eq!(hint.matched_route, Some(0), "{hero} {card}");
+                assert_eq!(
+                    card_direction(card, "传奇装备效果可以暴击"),
+                    Some(direction)
+                );
+            }
+        }
     }
 }

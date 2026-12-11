@@ -26,6 +26,7 @@ export component ChampionWindow inherits Window {
     in-out property <string> team-summary: "";
     in-out property <string> comp-advice: "";
     in-out property <bool> comp-warning: false;
+    in-out property <string> enemy-summary: "";
     private property <length> comp-height: root.comp-advice != "" ? 28px : 0px;
     callback drag-window;
     in-out property <bool> stage-open: false;
@@ -356,7 +357,17 @@ export component ChampionWindow inherits Window {
                     }
                 }
 
-                // ----- C. DETAIL TABS + SYNERGY NOTICE -----
+                // ----- C. DETAIL TABS + ENEMY MATCHUP + SYNERGY NOTICE -----
+                if root.side-mode && root.enemy-summary != "": Rectangle {
+                    height: 26px; border-radius: 3px;
+                    background: #0d1d24; border-width: 1px; border-color: #245760;
+                    Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: Theme.blue; }
+                    Label {
+                        x: 11px; y: 0px; width: parent.width - 18px; height: parent.height;
+                        text: "对局感知 · " + root.enemy-summary;
+                        color: #7cebe0; font-size: 11px; font-weight: 600;
+                    }
+                }
                 Tabs { labels: ["海克斯", "出装", "资料"]; current <=> root.detail-tab; }
 
                 if root.build-synergy-hint != "" && root.detail-tab != 2: Rectangle {

@@ -675,6 +675,7 @@ pub struct Controller {
     analysis_ms: Option<f64>,
     recent: Option<std::sync::Arc<fuze_contract::CardSlots<fuze_contract::Slot>>>,
     level_reader: Option<crate::live_level::Reader>,
+    enemies: Arc<Vec<String>>,
     records: crate::local_records::Journal,
     last_frame: Option<Instant>,
     last_error: Option<&'static str>,
@@ -711,6 +712,15 @@ impl Controller {
     }
     pub fn unbound_records(&self) -> crate::local_records::UnboundSnapshot {
         self.records.unbound_recent()
+    }
+    pub(crate) fn enemies(&self) -> Arc<Vec<String>> {
+        self.enemies.clone()
+    }
+    fn update_enemies(&mut self, enemies: Vec<String>) {
+        // A partial poll cannot shrink the known roster within this match.
+        if enemies.len() >= self.enemies.len() && enemies != *self.enemies {
+            self.enemies = Arc::new(enemies);
+        }
     }
     pub fn status(&self) -> PipelineStatus {
         PipelineStatus {
@@ -750,11 +760,14 @@ impl Controller {
             error: self.last_error,
             worker_cause: self.last_worker_cause,
             frame_age: self.last_frame.map(|t| t.elapsed().as_secs()),
-            level: self
-                .level_reader
-                .as_ref()
-                .and_then(|r| r.sample())
-                .map(|s| s.0),
+            level: if self.config.level_gate {
+                self.level_reader
+                    .as_ref()
+                    .and_then(|r| r.sample())
+                    .map(|s| s.0)
+            } else {
+                None
+            },
         }
     }
     fn finish_capture_tick(&mut self, fresh_frame: bool) {
@@ -833,6 +846,7 @@ impl Controller {
             analysis_ms: None,
             recent: None,
             level_reader: None,
+            enemies: Arc::default(),
             records: Default::default(),
             config,
             last_frame: None,
@@ -845,11 +859,17 @@ impl Controller {
         }
     }
     fn clear(&mut self) {
-        self.recent_tiers = Default::default();
-        self.recent = None;
         if let Some(reader) = &self.level_reader {
             reader.enable(false);
         }
+        if !self.enemies.is_empty() {
+            self.enemies = Arc::default();
+        }
+        self.clear_pipeline();
+    }
+    fn clear_pipeline(&mut self) {
+        self.recent_tiers = Default::default();
+        self.recent = None;
         self.records.finish();
         self.last_frame = None;
         if let Some(p) = self.pipeline.take() {
@@ -906,6 +926,23 @@ impl Controller {
             return Ok(());
         };
         self.gate_context = Some(context);
+        let live = if review.is_none() && context.phase == Phase::InProgress {
+            if self.level_reader.is_none() {
+                self.level_reader = crate::live_level::Reader::start().ok();
+            }
+            self.level_reader.as_ref().and_then(|reader| {
+                reader.enable(true);
+                reader.state()
+            })
+        } else {
+            None
+        };
+        let (level, dead) = if let Some((state, at)) = live {
+            self.update_enemies(state.enemies);
+            (Some((state.level, at)), state.dead)
+        } else {
+            (None, None)
+        };
         let now = self.epoch.elapsed().as_millis() as u64;
         let locale = self.config.locale.or_else(|| {
             detected_locale.map(|l| match l {
@@ -976,16 +1013,10 @@ impl Controller {
             if phase != Phase::InProgress {
                 return Ok(());
             }
-            if review.is_none() && self.config.level_gate && self.level_reader.is_none() {
-                self.level_reader = crate::live_level::Reader::start().ok();
-            }
-            let sample = if let Some(inputs) = review.as_ref() {
-                inputs.level
+            let sample = if self.config.level_gate {
+                review.as_ref().map_or(level, |inputs| inputs.level)
             } else {
-                self.level_reader.as_ref().and_then(|r| {
-                    r.enable(self.config.level_gate);
-                    r.sample()
-                })
+                None
             };
             let pipeline = self.pipeline.as_mut().ok_or("pipeline-missing")?;
             if !pipeline.has_capture() {
@@ -998,12 +1029,7 @@ impl Controller {
                     pipeline.capture_screen()?;
                 }
             }
-            if review.is_none() {
-                let dead = self
-                    .level_reader
-                    .as_ref()
-                    .and_then(|r| r.state())
-                    .and_then(|(s, _)| s.dead);
+            if review.is_none() && self.config.level_gate {
                 pipeline.life_sample(dead);
             }
             if let Some((level, at)) = sample {
@@ -1073,7 +1099,7 @@ impl Controller {
                     self.retry.fail(now);
                 }
                 if !keep_capture_worker(error) {
-                    self.clear();
+                    self.clear_pipeline();
                 }
                 Err(error)
             }
@@ -1089,6 +1115,51 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_enemies_update_with_level_gate_off_and_clear_on_leaving_the_match() {
+        let fixture = crate::preferences::locale_tests::Fixture::new();
+        let mut config = fixture.config();
+        config.level_gate = false;
+        let monitor = Monitor::review();
+        let context = fuze_lcu::context::parse(
+            Phase::InProgress,
+            br#"{"phase":"InProgress","gameData":{"queue":{"id":2400},"gameId":1,"teamOne":[{"summonerId":7,"championId":81}],"teamTwo":[]}}"#,
+            br#"{"summonerId":7}"#,
+        ).unwrap();
+        monitor.review_publish(context);
+        let mut controller = Controller::new(config);
+        controller.level_reader = Some(
+            crate::live_level::Reader::with_source(Box::new(|| {
+                Some(fuze_lcu::transport::LiveState {
+                    level: 7,
+                    enemies: vec!["Soraka".into()],
+                    ..Default::default()
+                })
+            }))
+            .unwrap(),
+        );
+        // Exercise live polling during capture backoff without opening a game or window.
+        controller.revision = monitor.latest.lock().unwrap().revision;
+        controller.retry.next = u64::MAX;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while controller.enemies().is_empty() {
+            controller.tick(&monitor).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "live enemy sample did not arrive"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(controller.enemies().as_slice(), ["Soraka"]);
+        assert_eq!(controller.status().level, None);
+
+        monitor.review_publish(Context::idle(Phase::PostGame));
+        controller.tick(&monitor).unwrap();
+        assert!(controller.enemies().is_empty());
+        assert!(controller.level_reader.as_ref().unwrap().state().is_none());
+    }
+
     #[test]
     fn fresh_loading_session_exposes_only_the_confirmed_local_champion() {
         let monitor = Monitor::review();
@@ -1137,6 +1208,12 @@ mod tests {
         gate.screen_closed();
         let closed = gate.closed_window().unwrap();
         let mut controller = Controller::new(config.clone());
+        controller.update_enemies(vec!["Sona".into(), "Soraka".into()]);
+        let enemies = controller.enemies();
+        controller.update_enemies(Vec::new());
+        controller.update_enemies(vec!["Soraka".into()]);
+        controller.clear_pipeline();
+        assert!(Arc::ptr_eq(&enemies, &controller.enemies()));
         controller.last_error = Some("worker-recovered-use-next-frame");
         controller.last_worker_cause = Some("worker-inference-failed");
         controller.retry.fail(0);
@@ -1160,6 +1237,7 @@ mod tests {
         let picked = Arc::new(vec![(1004, "已选符文".into())]);
         controller.pick_resume = Some((context(8, 1), picked.clone()));
         controller.suspend();
+        assert!(controller.enemies().is_empty());
         assert_eq!(controller.status().error, None);
         assert_eq!(controller.status().worker_cause, None);
         controller.reconfigure(config);

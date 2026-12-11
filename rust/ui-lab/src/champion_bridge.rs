@@ -19,6 +19,7 @@ struct Work {
     invalidate: bool,
     reload: bool,
     roles: Arc<HashMap<u32, Vec<String>>>,
+    enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
     reply: Option<(u64, Result<Arc<Loaded>, &'static str>, bool)>,
 }
 struct Worker {
@@ -110,9 +111,11 @@ impl Worker {
                             match Cache::prepare(&roots, &expected) {
                                 Ok(next) => {
                                     let roles = next.roles();
+                                    let enemy_index = next.enemy_index();
                                     cache = Some(next);
                                     if let Ok(mut guard) = task.0.lock() {
                                         guard.roles = roles;
+                                        guard.enemy_index = enemy_index;
                                     }
                                 }
                                 Err(error) => failure = error,
@@ -138,9 +141,11 @@ impl Worker {
                         match Cache::prepare(&roots, &expected) {
                             Ok(next) => {
                                 let roles = next.roles();
+                                let enemy_index = next.enemy_index();
                                 cache = Some(next);
                                 if let Ok(mut guard) = task.0.lock() {
                                     guard.roles = roles;
+                                    guard.enemy_index = enemy_index;
                                 }
                             }
                             Err(error) => failure = error,
@@ -230,6 +235,27 @@ impl Binding {
         p.owned = owned.to_vec();
         update_synergy(ui, &p);
     }
+    pub fn set_enemies(&self, ui: &ChampionWindow, enemies: &[String]) {
+        {
+            let mut p = self.state.borrow_mut();
+            if p.enemies.as_slice() == enemies {
+                return;
+            }
+            p.enemies = enemies.to_vec();
+        }
+        let enemy_index = self
+            ._worker
+            .shared
+            .0
+            .lock()
+            .ok()
+            .map(|s| s.enemy_index.clone())
+            .unwrap_or_default();
+        let summary = fuze_data::enemy_comp::analyze(enemies, &enemy_index)
+            .map(|profile| profile.summary)
+            .unwrap_or_default();
+        ui.set_enemy_summary(summary.into());
+    }
     /// Every changed selection snapshot replaces both models; never retain an obsolete bench.
     pub fn selection(
         &self,
@@ -266,6 +292,7 @@ impl Binding {
             ui.set_team_summary("".into());
             ui.set_comp_advice("".into());
             ui.set_comp_warning(false);
+            ui.set_enemy_summary("".into());
             ui.set_inspected_icon(Default::default());
             ui.set_inspected_win("—".into());
             ui.set_inspected_pick("—".into());
@@ -448,6 +475,7 @@ struct Presentation {
     loaded: Option<Arc<Loaded>>,
     icons: HashMap<String, slint::Image>,
     owned: Vec<(u32, String)>,
+    enemies: Vec<String>,
 }
 fn update_synergy(ui: &ChampionWindow, p: &Presentation) {
     let hint = p
@@ -666,6 +694,7 @@ pub fn attach_shared(
         download: false,
         icons: HashMap::new(),
         owned: Vec::new(),
+        enemies: Vec::new(),
     }));
     let weak = ui.as_weak();
     let artwork_state = state.clone();
@@ -894,9 +923,10 @@ pub fn attach_shared(
                     current.borrow_mut().loaded = Some(loaded);
                     let p = current.borrow();
                     if let Ok(guard) = service.shared.0.lock() {
-                        if !guard.roles.is_empty() && ui.get_comp_advice().is_empty() {
-                            let roles = guard.roles.clone();
-                            drop(guard);
+                        let roles = guard.roles.clone();
+                        let enemy_index = guard.enemy_index.clone();
+                        drop(guard);
+                        if !roles.is_empty() && ui.get_comp_advice().is_empty() {
                             let team_roles: Vec<Vec<String>> = ui
                                 .get_team()
                                 .iter()
@@ -920,6 +950,13 @@ pub fn attach_shared(
                                 };
                                 ui.set_bench(mark(ui.get_bench()));
                                 ui.set_choices(mark(ui.get_choices()));
+                            }
+                        }
+                        if !p.enemies.is_empty() && ui.get_enemy_summary().is_empty() {
+                            if let Some(profile) =
+                                fuze_data::enemy_comp::analyze(&p.enemies, &enemy_index)
+                            {
+                                ui.set_enemy_summary(profile.summary.into());
                             }
                         }
                     }

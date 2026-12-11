@@ -15,6 +15,7 @@ pub struct Cache {
     identity: String,
     source: Option<Prepared>,
     roles: Arc<HashMap<u32, Vec<String>>>,
+    enemy_index: Arc<crate::enemy_comp::ChampionIndex>,
     pending: VecDeque<u32>,
     details: HashMap<u32, Result<Arc<Loaded>>>,
 }
@@ -61,10 +62,12 @@ impl Cache {
             return Err("data-champion-missing");
         }
         let roles = Arc::new(crate::team_comp::champion_roles(&data));
+        let enemy_index = Arc::new(crate::enemy_comp::champion_index(&data));
         Ok(Self {
             identity,
             source: Some(data),
             roles,
+            enemy_index,
             pending: ids.into_iter().collect(),
             details: HashMap::new(),
         })
@@ -74,6 +77,9 @@ impl Cache {
     }
     pub fn roles(&self) -> Arc<HashMap<u32, Vec<String>>> {
         self.roles.clone()
+    }
+    pub fn enemy_index(&self) -> Arc<crate::enemy_comp::ChampionIndex> {
+        self.enemy_index.clone()
     }
     pub fn warming(&self) -> bool {
         !self.pending.is_empty()
