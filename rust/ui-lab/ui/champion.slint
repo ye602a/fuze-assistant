@@ -180,7 +180,7 @@ export component ChampionWindow inherits Window {
             hero-summary := Panel { height: 86px;
                 Image { x: 16px; y: 16px; width: 54px; height: 54px; source: root.inspected-icon; }
                 Label { x: 84px; y: 16px; width: parent.width - (root.can-configure-items && !root.loading-mode ? 204px : 100px); height: 32px; vertical-alignment: top; text: root.inspected-name + (root.inspected-title != "" && root.inspected-title != root.inspected-name ? " · " + root.inspected-title : ""); font-size: 18px; font-weight: 700; }
-                if !root.offline: Label { x: 84px; y: 52px; width: parent.width - (root.can-configure-items && !root.loading-mode ? 204px : 100px); height: 18px; text: root.loading-mode ? "加载中 · 速查本局强势海克斯与出装" : root.inspected-id == 0 ? "等待选择英雄" : root.inspected-id == root.local-id ? "当前英雄" : "候选英雄"; color: root.loading-mode ? #7ee2c8 : root.inspected-id == root.local-id ? Theme.gold : Theme.muted; font-size: 12px; }
+                if !root.offline: Label { x: 84px; y: 52px; width: parent.width - (root.can-configure-items && !root.loading-mode ? 204px : 100px); height: 18px; text: root.loading-mode ? "加载中 · 速查本局强势海克斯与出装" : root.inspected-id == 0 ? "等待选择英雄" : root.inspected-id == root.local-id ? "当前英雄" : "候选英雄"; color: root.loading-mode ? Theme.green : root.inspected-id == root.local-id ? Theme.gold : Theme.muted; font-size: 12px; }
                 if root.can-configure-items && !root.loading-mode: Action { x: parent.width - 114px; y: 24px; width: 102px; height: 34px; min-width: 0px; primary: true; busy: root.action-busy; label: root.action-busy ? "导入中…" : "一键导入出装"; enabled: !root.action-busy; clicked => { root.player-action("quick-items", 0); } }
             }
             if root.has-win || root.has-pick || root.has-games: HorizontalLayout { height: 68px; spacing: 8px;
@@ -199,15 +199,15 @@ export component ChampionWindow inherits Window {
             }
             Tabs { labels: ["海克斯", "出装", "资料"]; current <=> root.detail-tab; }
             if root.build-synergy-hint != "" && root.detail-tab != 2: Rectangle {
-                height: max(38px, synergy-label.preferred-height + 16px);
-                background: #1d1a10;
+                height: max(40px, synergy-label.preferred-height + 16px);
+                background: #1b1710;
                 border-width: 1px;
-                border-color: Theme.gold;
-                border-radius: 3px;
+                border-color: #6b562e;
+                border-radius: 8px;
                 synergy-label := Label {
-                    x: 10px;
+                    x: 12px;
                     y: 8px;
-                    width: parent.width - (root.suggested-route >= 0 && root.detail-tab != 1 ? 84px : 20px);
+                    width: parent.width - (root.suggested-route >= 0 && root.detail-tab != 1 ? 86px : 24px);
                     text: root.build-synergy-hint;
                     color: #f3d796;
                     font-size: 12px;
@@ -249,7 +249,7 @@ export component ChampionWindow inherits Window {
                     for a[index] in root.augments: Panel {
                         height: 86px;
                         Image { x: 12px; y: 14px; width: 44px; height: 44px; source: a.icon; }
-                        Label { x: 68px; y: 14px; width: parent.width - ((a.win != "" && a.win != "—") ? 163px : 82px); height: 38px; vertical-alignment: top; text: a.title; wrap: word-wrap; font-size: 15px; font-weight: 600; color: a.rarity == 2 ? #bf9ee9 : a.rarity == 1 ? Theme.gold : Theme.ivory; }
+                        Label { x: 68px; y: 14px; width: parent.width - ((a.win != "" && a.win != "—") ? 163px : 82px); height: 38px; vertical-alignment: top; text: a.title; wrap: word-wrap; font-size: 15px; font-weight: 600; color: a.rarity == 2 ? #c084fc : a.rarity == 1 ? Theme.gold : Theme.ivory; }
                         if a.tier != "" || (a.pick != "" && a.pick != "—"): Label { x: 68px; y: 57px; width: parent.width - ((a.win != "" && a.win != "—") ? 163px : 82px); height: 18px; text: a.tier + (a.tier != "" && (a.pick != "" && a.pick != "—") ? " · " : "") + ((a.pick != "" && a.pick != "—") ? "选 " + a.pick : ""); color: Theme.muted; font-size: 11px; }
                         if (a.win != "" && a.win != "—"): Label { x: parent.width - 84px; y: 14px; width: 70px; height: 17px; text: "历史胜率"; horizontal-alignment: right; color: Theme.muted; font-size: 11px; }
                         if (a.win != "" && a.win != "—"): Label { x: parent.width - 89px; y: 36px; width: 75px; height: 29px; text: a.win; horizontal-alignment: right; font-size: 22px; font-weight: 700; }
@@ -271,7 +271,7 @@ export component ChampionWindow inherits Window {
                 for line in root.build-lines: Panel { height: line.skills.length > 0 ? 170px : build-text.preferred-height + (line.icons.length > 0 ? 65px : 24px);
                     build-text := Label { x: 12px; y: 8px; width: parent.width - 24px; height: line.skills.length > 0 ? 30px : self.preferred-height; text: line.skills.length > 0 ? "1–18 级加点" : line.text; wrap: word-wrap; font-size: 12px; }
                     if line.skills.length > 0: Rectangle { x: 12px; y: 43px; width: parent.width - 24px; height: 119px;
-                        for key[index] in line.skills: Rectangle { x: mod(index, 6) * (self.width + 4px); y: floor(index / 6) * 39px; width: (parent.width - 20px) / 6; height: 34px; background: #0a1925; border-width: 1px; border-color: Theme.stroke;
+                        for key[index] in line.skills: Rectangle { x: mod(index, 6) * (self.width + 4px); y: floor(index / 6) * 39px; width: (parent.width - 20px) / 6; height: 34px; background: #0e131d; border-radius: 6px; border-width: 1px; border-color: Theme.stroke;
                             Label { x: 4px; y: 0px; width: 15px; height: 34px; text: index + 1; color: Theme.muted; font-size: 12px; }
                             Label { x: 17px; y: 0px; width: parent.width - 19px; height: 34px; text: key; color: key == "R" ? Theme.gold : Theme.ivory; horizontal-alignment: center; font-weight: 700; }
                         }

@@ -83,15 +83,15 @@ const HEIGHT: u32 = 440;
 const TITLE_WIDTH: f32 = 154.;
 const TITLE_HEIGHT: f32 = 64.;
 const DETAIL_HEIGHT: u32 = 210;
-const BG: u32 = 0x07131e;
-const PANEL: u32 = 0x101e2a;
-const GOLD: u32 = 0xc8aa6e;
-const TEXT: u32 = 0xf0e6d2;
-const MUTED: u32 = 0xa9bdc6;
-const QUIET: u32 = 0x728995;
-const LINE: u32 = 0x293d4b;
-const CYAN: u32 = 0x82c7c2;
-const LAVENDER: u32 = 0xb2aad3;
+const BG: u32 = 0x0b0e14;
+const PANEL: u32 = 0x131822;
+const GOLD: u32 = 0xe2be74;
+const TEXT: u32 = 0xf1f5f9;
+const MUTED: u32 = 0x8b97ad;
+const QUIET: u32 = 0x64748b;
+const LINE: u32 = 0x232b3b;
+const CYAN: u32 = 0x38bdf8;
+const LAVENDER: u32 = 0xc084fc;
 
 #[derive(Clone, Copy, Debug)]
 struct CardLayout {
@@ -115,9 +115,9 @@ struct FutureItemLayout {
 fn choice_badge(choice: fuze_data::contextual_advice::Choice) -> Option<(&'static str, u32, u32)> {
     use fuze_data::contextual_advice::Choice;
     match choice {
-        Choice::Preferred => Some(("本组优选", GOLD, 0x302b21)),
-        Choice::Conditional => Some(("留意搭配", CYAN, 0x142d35)),
-        Choice::NotAdvised => Some(("优先考虑其他卡", 0xc3a28d, 0x2b2525)),
+        Choice::Preferred => Some(("本组优选", GOLD, 0x2a2315)),
+        Choice::Conditional => Some(("留意搭配", CYAN, 0x112438)),
+        Choice::NotAdvised => Some(("优先考虑其他卡", 0xf87171, 0x2b181d)),
         // A normal alternative or absent evidence does not need a repeated label.
         Choice::Optional | Choice::Insufficient => None,
     }
@@ -126,10 +126,10 @@ fn choice_badge(choice: fuze_data::contextual_advice::Choice) -> Option<(&'stati
 fn tier_style(tier: fuze_data::contextual_advice::Tier) -> (&'static str, u32, u32) {
     use fuze_data::contextual_advice::Tier;
     match tier {
-        Tier::S => ("S", 0xf2c96b, 0x3b2f17),
-        Tier::A => ("A", 0x7ee2c8, 0x163233),
-        Tier::B => ("B", MUTED, 0x1c2c38),
-        Tier::C => ("C", 0xd98d6e, 0x31201f),
+        Tier::S => ("S", 0xf3cf7a, 0x332813),
+        Tier::A => ("A", 0x34d399, 0x102a24),
+        Tier::B => ("B", MUTED, 0x1c2333),
+        Tier::C => ("C", 0xf87171, 0x2d181e),
     }
 }
 
@@ -141,16 +141,16 @@ fn win_bar_ratio(rate: f64) -> f32 {
 fn win_rate_colors(delta_points: Option<f64>, best: bool) -> (u32, u32, u32) {
     match delta_points {
         Some(d) if d >= 1.5 => (
-            if best { 0xf2c96b } else { 0x8be5d2 },
-            0x7ee2c8,
-            if best { GOLD } else { CYAN },
+            if best { 0xf3cf7a } else { 0x34d399 },
+            0x34d399,
+            if best { GOLD } else { 0x34d399 },
         ),
         Some(d) if d <= -2.5 => (
-            if best { TEXT } else { 0xe3b9a6 },
-            0xd98d6e,
-            if best { GOLD } else { 0x9c6e5c },
+            if best { TEXT } else { 0xfca5a5 },
+            0xf87171,
+            if best { GOLD } else { 0xb95858 },
         ),
-        _ => (TEXT, MUTED, if best { GOLD } else { 0x7797a4 }),
+        _ => (TEXT, MUTED, if best { GOLD } else { 0x475569 }),
     }
 }
 
@@ -789,18 +789,18 @@ impl Surface {
             self.rounded(
                 target,
                 rect(x, 34., 242., card_bottom - 34.),
-                6.,
-                if best { 0x17232b } else { PANEL },
+                8.,
+                if best { 0x1a1711 } else { PANEL },
                 Some(if best { GOLD } else { LINE }),
             );
             if best {
-                self.fill(target, rect(x + 15., 34., 42., 2.), GOLD);
+                self.fill(target, rect(x + 16., 34., 52., 2.), GOLD);
             }
             if (partial && i == 1) || card.id.is_none() {
                 // Preserve the game card's position without a paragraph of absence states.
-                self.rounded(target, rect(x + 14., 50., 44., 44.), 8., 0x14242e, None);
+                self.rounded(target, rect(x + 14., 50., 44., 44.), 8., 0x181f2e, None);
                 self.rounded(target, rect(x + 74., 57., 112., 7.), 3., LINE, None);
-                self.rounded(target, rect(x + 74., 75., 76., 6.), 3., 0x20313d, None);
+                self.rounded(target, rect(x + 74., 75., 76., 6.), 3., 0x1c2536, None);
                 continue;
             }
             self.rounded(target, rect(x + 14., 50., 48., 48.), 8., BG, Some(LINE));

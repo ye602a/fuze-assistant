@@ -62,7 +62,7 @@ export component Workbench inherits Window {
     private property <length> rail-width: root.narrow ? 158px : 184px;
     private property <length> inset: root.narrow ? 20px : 30px;
     private property <color> tone: root.paused ? Theme.yellow : root.health == 0 ? Theme.blue : root.health == 1 ? Theme.green : root.health == 2 ? Theme.yellow : Theme.red;
-    private property <color> tone-background: root.paused ? #27251f : root.health == 0 ? #142532 : root.health == 1 ? #142a27 : root.health == 2 ? #27251f : #2c2029;
+    private property <color> tone-background: root.paused ? #211c12 : root.health == 0 ? #121c2c : root.health == 1 ? #0f231e : root.health == 2 ? #211c12 : #26141a;
     private property <string> status-hint: HostState.connected ? HostState.status-hint : root.health == 3 ? "正在重新连接客户端。" : "";
     private property <bool> has-cards: HostState.connected ? HostState.has-recent : !root.paused && (root.health == 1 || root.health == 2);
     out property <float> content-bottom: (content.y + content.height) / 1px;
@@ -70,24 +70,25 @@ export component Workbench inherits Window {
     out property <float> module-width: (body.width - (root.narrow ? 12px : 36px)) / (root.narrow ? 2px : 4px);
 
     Rectangle { x: 0px; y: 0px;
-        width: root.rail-width; height: root.height; background: #06101a;
-        Rectangle { y: 0px; x: parent.width - 1px; width: 1px; height: parent.height; background: #5d5139; }
-        Image { x: 21px; y: 30px; width: 43px; height: 48px; source: @image-url("../../../public/fuze.svg"); image-fit: contain; }
-        Label { x: 76px; y: 29px; height: 34px; width: root.rail-width - 80px; text: "符择"; color: #e1c68c; font-size: root.narrow ? 23px : 25px; font-weight: 700; letter-spacing: 5px; }
-        Label { x: 76px; y: 65px; height: 18px; text: "FUZE"; color: #9f875a; font-size: 12px; letter-spacing: 5px; }
+        width: root.rail-width; height: root.height; background: #080b10;
+        Rectangle { y: 0px; x: parent.width - 1px; width: 1px; height: parent.height; background: #1c2434; }
+        Image { x: 20px; y: 28px; width: 38px; height: 42px; source: @image-url("../../../public/fuze.svg"); image-fit: contain; }
+        Label { x: 68px; y: 26px; height: 30px; width: root.rail-width - 74px; text: "符择"; color: Theme.ivory; font-size: root.narrow ? 20px : 22px; font-weight: 700; letter-spacing: 3px; }
+        Label { x: 68px; y: 56px; height: 16px; text: "FUZE · ARAM"; color: Theme.gold; font-size: 10px; font-weight: 600; letter-spacing: 2px; }
         VerticalLayout {
-            x: 12px; y: 115px; width: parent.width - 24px; height: 189px; spacing: 12px;
+            x: 12px; y: 104px; width: parent.width - 24px; height: 152px; spacing: 8px;
             Navigation { enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; icon: @image-url("assets/overview.svg"); label: "对局助手"; selected: root.page == 0; clicked => { root.page = 0; root.scroll-y = 0px; } }
             Navigation { enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; icon: @image-url("assets/history.svg"); label: "战绩查询"; selected: root.page == 1; clicked => { root.page = 1; root.scroll-y = 0px; } }
             Navigation { enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; icon: @image-url("assets/settings.svg"); label: "偏好设置"; selected: root.page == 2; clicked => { root.page = 2; root.scroll-y = 0px; } }
         }
-        Image { x: 21px; y: parent.height - 50px; width: 8px; height: 8px; source: @image-url("assets/diamond.svg"); colorize: #42c6cc; }
-        Label { x: 36px; y: parent.height - 58px; width: parent.width - 44px; height: 24px; text: HostState.offline ? "离线界面预览" : MaintenanceState.release-label; color: Theme.muted; font-size: 12px; }
+        Rectangle { x: 16px; y: parent.height - 62px; width: parent.width - 32px; height: 1px; background: #192030; }
+        Image { x: 20px; y: parent.height - 38px; width: 8px; height: 8px; source: @image-url("assets/diamond.svg"); colorize: Theme.blue; }
+        Label { x: 35px; y: parent.height - 46px; width: parent.width - 43px; height: 24px; text: HostState.offline ? "离线界面预览" : MaintenanceState.release-label; color: Theme.muted; font-size: 11px; }
     }
     Rectangle { y: 0px;
-        x: root.rail-width; width: root.width - self.x; height: 42px;
-        Rectangle { x: 0px; y: 41px; height: 1px; background: #253340; }
-        Label { y: 0px; x: root.inset; height: 41px; text: root.page == 0 ? "对局助手" : root.page == 1 ? "战绩查询" : "偏好设置"; color: #91a0ac; font-size: 12px; }
+        x: root.rail-width; width: root.width - self.x; height: 42px; background: #0d1118;
+        Rectangle { x: 0px; y: 41px; height: 1px; background: #1c2434; }
+        Label { y: 0px; x: root.inset; height: 41px; text: root.page == 0 ? "对局助手" : root.page == 1 ? "战绩查询" : "偏好设置"; color: Theme.muted; font-size: 12px; font-weight: 500; }
         TouchArea { x: 0px; y: 0px; width: parent.width - 92px; pointer-event(event) => { if event.kind == PointerEventKind.down { root.drag-window(); } } }
         Action { y: 0px; x: parent.width - 92px; width: 46px; height: 41px; enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; quiet: true; icon-only: true; icon: @image-url("assets/minus.svg"); description: "最小化窗口"; clicked => { root.minimize(); } }
         Action { y: 0px; x: parent.width - 46px; width: 46px; height: 41px; enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; quiet: true; icon-only: true; icon: @image-url("assets/x.svg"); description: "关闭窗口"; clicked => { root.request-close(); } }
