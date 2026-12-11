@@ -13,6 +13,8 @@ pub mod install_entries;
 pub mod local_setup;
 #[cfg(windows)]
 pub mod stage_reference;
+#[cfg(windows)]
+pub use fuze_capture::game_monitor_rect;
 use fuze_contract::wire::{self, ActiveBackend, Reply, Request};
 use std::{
     io::Write,

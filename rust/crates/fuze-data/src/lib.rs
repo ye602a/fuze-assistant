@@ -19,6 +19,8 @@ pub mod item_sets;
 pub mod mechanism_reference;
 pub mod recognition;
 pub mod recommendations;
+pub mod signature_augments;
+pub mod team_comp;
 pub mod tencent;
 #[cfg(test)]
 mod history_scope_tests {

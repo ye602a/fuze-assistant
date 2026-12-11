@@ -236,7 +236,7 @@ impl Prepared {
             })
             .collect()
     }
-    pub fn champion_detail(&self, id: u32) -> Result<Detail> {
+    pub(crate) fn champion_shard(&self, id: u32) -> Result<&Value> {
         let key = id.to_string();
         let mut matches = self
             .documents
@@ -247,6 +247,11 @@ impl Prepared {
         if matches.next().is_some() {
             return Err("detail-champion-duplicate");
         }
+        Ok(row)
+    }
+
+    pub fn champion_detail(&self, id: u32) -> Result<Detail> {
+        let row = self.champion_shard(id)?;
         let items = self.document("items.json").ok_or("detail-items-missing")?;
         let mut detail = parse(row, items, self.locale);
         if let Some(catalog) = self.document("augments.json") {

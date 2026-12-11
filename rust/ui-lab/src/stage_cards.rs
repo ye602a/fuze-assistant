@@ -79,6 +79,7 @@ pub struct Comparison {
     /// One source line only when every visible numeric/route module shares this scope.
     pub footer: String,
     pub mechanisms: CardSlots<Option<fuze_data::mechanism_reference::Notice>>,
+    pub signatures: CardSlots<Option<fuze_data::signature_augments::SignatureTag>>,
     pub build_pivots: CardSlots<Option<String>>,
     pub combos: CardSlots<fuze_worker_host::augment_combos::Reference>,
     /// Other champions' observed routes are display-only and never become hero evidence.
@@ -111,6 +112,7 @@ impl Comparison {
             future_targets: layout.empty_slots(),
             footer: String::new(),
             mechanisms: layout.empty_slots(),
+            signatures: layout.empty_slots(),
             build_pivots: layout.empty_slots(),
             combos: layout.empty_slots(),
             cross_hero: layout.empty_slots(),
@@ -632,6 +634,7 @@ struct Rendered {
     history: Option<Arc<HistoryContext>>,
     snapshot: Option<Arc<Snapshot>>,
     routes: Option<Arc<fuze_data::combination_routes::Index>>,
+    signatures: Arc<HashMap<u32, fuze_data::signature_augments::SignatureTag>>,
     stale: bool,
     usable: bool,
     view: Arc<Comparison>,
@@ -659,6 +662,7 @@ pub struct Reference {
     routes: Option<Arc<fuze_data::combination_routes::Index>>,
     names: Arc<HashMap<u32, String>>,
     icons: Arc<HashMap<u32, String>>,
+    signatures: Arc<HashMap<u32, fuze_data::signature_augments::SignatureTag>>,
     rendered: Option<Rendered>,
 }
 impl Reference {
@@ -715,6 +719,7 @@ impl Reference {
             routes: None,
             names: Default::default(),
             icons: Default::default(),
+            signatures: Default::default(),
             rendered: None,
         }
     }
@@ -769,6 +774,7 @@ impl Reference {
             self.routes = None;
             self.names = Default::default();
             self.icons = Default::default();
+            self.signatures = Default::default();
             self.rendered = None;
         }
         let Some(context) = &self.context else { return };
@@ -790,6 +796,10 @@ impl Reference {
             }
             if !same_arc(Some(&self.icons), Some(&reply.icons)) {
                 self.icons = reply.icons.clone();
+                self.rendered = None;
+            }
+            if !same_arc(Some(&self.signatures), Some(&reply.signatures)) {
+                self.signatures = reply.signatures.clone();
                 self.rendered = None;
             }
             if let Some(s) = reply.snapshot.filter(|s| s.usable(context.champion, at)) {
@@ -877,6 +887,7 @@ impl Reference {
                 && r.scores == frame.scores
                 && same_arc(r.history.as_ref(), frame.history.as_ref())
                 && same_arc(r.routes.as_ref(), self.routes.as_ref())
+                && same_arc(Some(&r.signatures), Some(&self.signatures))
                 && r.cards
                     .iter()
                     .zip(&frame.cards)
@@ -1032,18 +1043,21 @@ impl Reference {
             .map(|candidate| candidate.stages.map(display_rate));
         let dataset_patch =
             |value: &str| fuze_data::recognition::patch(value.rsplit('@').next().unwrap_or(value));
-        // recognition::patch normalizes both 16.x and 26.x to the 2026 family;
-        // the reviewed resource snapshot uses the exact provider label 16.22.
-        let mechanism_patch = fuze_data::recognition::patch(&self.patch)
-            .filter(|patch| {
-                Some(*patch) == dataset_patch(dataset)
-                    && self
-                        .context
-                        .as_ref()
-                        .is_some_and(|c| Some(*patch) == dataset_patch(&c.dataset))
-            })
-            .filter(|patch| *patch == (2026, 22))
-            .map(|_| "16.22");
+        // Apply version-independent catalog-gated mechanism & quest rules whenever client,
+        // dataset, and hero context patches agree.
+        let patches_consistent = fuze_data::recognition::patch(&self.patch).is_some_and(|patch| {
+            Some(patch) == dataset_patch(dataset)
+                && self
+                    .context
+                    .as_ref()
+                    .is_some_and(|c| Some(patch) == dataset_patch(&c.dataset))
+        });
+        let catalog_ids = (!self.names.is_empty()).then(|| {
+            self.names
+                .keys()
+                .copied()
+                .collect::<std::collections::HashSet<u32>>()
+        });
         let mut withheld = false;
         for i in 0..ids.len() {
             let Some(e) = evidence[i].as_ref() else {
@@ -1052,8 +1066,18 @@ impl Reference {
             let decision = &view.decisions[i];
             view.reasons[i] = reason_text(decision, &names);
             view.mechanisms[i] = ids[i].and_then(|id| {
-                fuze_data::mechanism_reference::notice(id, &self.owned, mechanism_patch?)
+                if !patches_consistent {
+                    return None;
+                }
+                fuze_data::mechanism_reference::active_notice(
+                    id,
+                    &self.owned,
+                    catalog_ids.as_ref(),
+                )
             });
+            view.signatures[i] = ids[i]
+                .filter(|id| fuze_contract::skill_choice::get(*id).is_none())
+                .and_then(|id| self.signatures.get(&id).cloned());
             view.build_pivots[i] = frame.cards[i].as_ref().and_then(|card| {
                 fuze_data::build_synergy::card_direction(&card.name, &card.description)
                     .map(|dir| format!("出装方向 · {dir}"))
@@ -1156,6 +1180,9 @@ impl Reference {
             if let Some(hero) = h.hero_rate {
                 view.details[i].push_str(&format!("\n英雄整体胜率 {:.1}%", hero * 100.));
             }
+            if let Some(sig) = &view.signatures[i] {
+                view.details[i].push_str(&format!("\n\n✦ {}\n{}", sig.badge, sig.callout));
+            }
             if let Some(notice) = &view.mechanisms[i] {
                 view.details[i].push_str(&format!("\n\n{}\n{}", notice.heading, notice.detail));
             }
@@ -1210,6 +1237,7 @@ impl Reference {
             history: frame.history.clone(),
             snapshot: self.snapshot.clone(),
             routes: self.routes.clone(),
+            signatures: self.signatures.clone(),
             stale,
             usable,
             view: view.clone(),
@@ -1752,6 +1780,40 @@ mod tests {
             .mechanisms
             .iter()
             .all(Option::is_none));
+    }
+
+    #[test]
+    fn v08_mechanisms_and_signatures_work_on_patch_16_23() {
+        let (mut reference, _, at) = contextual_fixture();
+        reference.context.as_mut().unwrap().dataset = "zh-CN@16.23.1".into();
+        reference.patch = "16.23.1".into();
+        reference.owned = Arc::new(vec![(1004, "回归基本功".into())]);
+        reference.signatures = Arc::new(HashMap::from([(
+            1152,
+            fuze_data::signature_augments::SignatureTag {
+                augment_id: 1152,
+                rarity: 1,
+                hidden_gem: true,
+                score: 21.5,
+                delta_points: 7.4,
+                specificity_points: 5.2,
+                pick_affinity: 12.0,
+                combo_peak: Some(0.684),
+                combo_count: 2,
+                badge: "伪彩质变".into(),
+                callout: "特化+5.2·组合68.4%".into(),
+            },
+        )]));
+        let frame = frame([Some(1349), Some(1152), Some(3)], "zh-CN@16.23.1");
+        let view = reference.cards_at(&frame, at);
+        assert_eq!(view.mechanisms[0].as_ref().unwrap().related, [1004]);
+        assert!(view.mechanisms[1]
+            .as_ref()
+            .unwrap()
+            .summary
+            .contains("心之钢"));
+        assert_eq!(view.signatures[1].as_ref().unwrap().badge, "伪彩质变");
+        assert!(view.signatures[0].is_none());
     }
 
     #[test]

@@ -1313,19 +1313,26 @@ impl Surface {
             let best = scene.reference.preferred(i, card.id);
             let choice = scene.reference.decision(i, card.id).map(|d| d.choice);
             let is_combo = scene.reference.current_combos.get(i).copied().unwrap_or(false);
+            let sig = scene.reference.signatures.get(i).and_then(|s| s.as_ref());
+            let is_gem = sig.is_some_and(|s| s.hidden_gem);
             let is_reroll = choice == Some(Choice::NotAdvised)
                 || (scene.reference.suggest_reroll && !best);
 
-            // Soft champagne-gold outer aura for preferred card
-            if best {
-                for (expand, alpha, stroke) in [(5.5, 0.08, 2.2), (3.2, 0.16, 1.8), (1.4, 0.28, 1.5)]
-                {
+            // Soft outer aura for preferred card or hero-signature God-Roll card
+            if best || sig.is_some() {
+                let aura_color = if best || !is_gem { GOLD_BRIGHT } else { CYAN };
+                let aura_levels: [(f32, f32, f32); 3] = if best {
+                    [(5.5, 0.08, 2.2), (3.2, 0.16, 1.8), (1.4, 0.28, 1.5)]
+                } else {
+                    [(4.2, 0.06, 1.8), (2.4, 0.13, 1.5), (1.1, 0.22, 1.3)]
+                };
+                for (expand, alpha, stroke) in aura_levels {
                     if let Ok(aura) = chamfered_path(
                         &scene.factory,
                         rect(x - expand, y - expand, w + expand * 2., h + expand * 2.),
                         9. + expand * 0.6,
                     ) {
-                        self.brush.SetColor(&color_a(GOLD_BRIGHT, alpha));
+                        self.brush.SetColor(&color_a(aura_color, alpha));
                         target.DrawGeometry(&aura, &self.brush, stroke, None);
                     }
                 }
@@ -1336,6 +1343,12 @@ impl Surface {
                 &[
                     (0.0, 0x152b31, 0.95),
                     (0.42, 0x09191f, 0.96),
+                    (1.0, 0x050d11, 0.97),
+                ]
+            } else if sig.is_some() {
+                &[
+                    (0.0, 0x12292f, 0.95),
+                    (0.45, 0x08181e, 0.96),
                     (1.0, 0x050d11, 0.97),
                 ]
             } else if is_reroll {
@@ -1356,6 +1369,18 @@ impl Surface {
                     (0.0, GOLD_BRIGHT, 0.98),
                     (0.45, GOLD, 0.96),
                     (1.0, GOLD_ANTIQUE, 0.92),
+                ]
+            } else if is_gem {
+                &[
+                    (0.0, 0x7cebe0, 0.96),
+                    (0.5, CYAN, 0.92),
+                    (1.0, GOLD, 0.88),
+                ]
+            } else if sig.is_some() {
+                &[
+                    (0.0, GOLD_BRIGHT, 0.96),
+                    (0.5, GOLD, 0.92),
+                    (1.0, GOLD_ANTIQUE, 0.86),
                 ]
             } else if is_combo || choice == Some(Choice::Conditional) {
                 &[
@@ -1385,7 +1410,18 @@ impl Surface {
                     target.FillGeometry(&body, &self.brush, None);
                 }
                 if let Ok(bevel) = linear_gradient_v(target, y, y + h, border_stops) {
-                    target.DrawGeometry(&body, &bevel, if best { 2.0 } else { 1.45 }, None);
+                    target.DrawGeometry(
+                        &body,
+                        &bevel,
+                        if best {
+                            2.0
+                        } else if sig.is_some() {
+                            1.75
+                        } else {
+                            1.45
+                        },
+                        None,
+                    );
                 }
             }
             // Recessed inner filigree line
@@ -1393,21 +1429,29 @@ impl Surface {
                 chamfered_path(&scene.factory, rect(x + 4., y + 4., w - 8., h - 8.), 6.5)
             {
                 self.brush.SetColor(&color_a(
-                    if best {
+                    if best || (sig.is_some() && !is_gem) {
                         GOLD
-                    } else if is_combo {
+                    } else if is_gem || is_combo {
                         CYAN
                     } else {
                         GOLD_ANTIQUE
                     },
-                    if best { 0.42 } else { 0.24 },
+                    if best {
+                        0.42
+                    } else if sig.is_some() {
+                        0.36
+                    } else {
+                        0.24
+                    },
                 ));
                 target.DrawGeometry(&inner, &self.brush, 0.85, None);
             }
 
-            // Preferred card: top-center diamond jewel & bottom downward pointer
-            if best {
-                self.brush.SetColor(&color_a(GOLD_BRIGHT, 0.75));
+            // Preferred or God-Roll card: top-center diamond jewel; downward pointer reserved for #1 pick
+            if best || sig.is_some() {
+                let jewel_color = if best || !is_gem { GOLD_BRIGHT } else { 0x6bf0e5 };
+                let jewel_rim = if best || !is_gem { GOLD_ANTIQUE } else { 0x155e59 };
+                self.brush.SetColor(&color_a(jewel_color, 0.78));
                 target.DrawLine(
                     windows_numerics::Vector2 {
                         X: mid_x - 32.,
@@ -1434,12 +1478,14 @@ impl Surface {
                     1.6,
                     None,
                 );
-                if let Ok(jewel) = diamond_path(&scene.factory, mid_x, y, 4.8) {
-                    self.brush.SetColor(&color(GOLD_BRIGHT));
+                if let Ok(jewel) = diamond_path(&scene.factory, mid_x, y, if best { 4.8 } else { 4.2 }) {
+                    self.brush.SetColor(&color(jewel_color));
                     target.FillGeometry(&jewel, &self.brush, None);
-                    self.brush.SetColor(&color(GOLD_ANTIQUE));
+                    self.brush.SetColor(&color(jewel_rim));
                     target.DrawGeometry(&jewel, &self.brush, 1., None);
                 }
+            }
+            if best {
                 if let Ok(ptr) = pointer_down_path(&scene.factory, mid_x, y + h, 7.5, 8.5) {
                     if let Ok(grad) = linear_gradient_v(
                         target,
@@ -1594,6 +1640,12 @@ impl Surface {
             // Right Verdict & Sanity Name + Sample (guaranteed >=12px gap from delta)
             let (verdict_text, verdict_color) = if skill.is_some() {
                 ("技能强化", CYAN)
+            } else if sig.is_some() && is_combo {
+                ("✦ 天胡成型", GOLD_BRIGHT)
+            } else if is_gem {
+                ("✦ 伪彩质变", 0x4df2e4)
+            } else if sig.is_some() {
+                ("✦ 本命爽局", GOLD_BRIGHT)
             } else if best && is_combo {
                 ("连携优选", GOLD_BRIGHT)
             } else if best {
@@ -1656,12 +1708,25 @@ impl Surface {
             let current_route = scene.reference.routes[i]
                 .iter()
                 .find(|r| r.kind == crate::stage_cards::RouteKind::Current);
+            let urgent_conflict = scene.reference.mechanisms[i]
+                .as_ref()
+                .filter(|n| n.heading.contains("冲突") || !n.related.is_empty());
             let (strip_accent, strip_text, strip_rate): (u32, String, Option<String>) =
                 if let Some(route) = current_route {
                     let rate_txt = route.rate.map(|r| format!("{:.1}%", r.value * 100.));
-                    (CYAN, format!("已成连携 · 搭配「{}」", route.partners), rate_txt)
+                    let prefix = if sig.is_some() { "天胡连携" } else { "已成连携" };
+                    (CYAN, format!("{prefix} · 搭配「{}」", route.partners), rate_txt)
+                } else if let Some(notice) = urgent_conflict {
+                    (CORAL, format!("{} · {}", notice.heading, notice.summary), None)
+                } else if let Some(tag) = sig {
+                    let sig_accent = if tag.hidden_gem { 0x4df2e4 } else { GOLD_BRIGHT };
+                    if let Some(notice) = &scene.reference.mechanisms[i] {
+                        (sig_accent, format!("{} · {}", notice.heading, notice.summary), None)
+                    } else {
+                        (sig_accent, tag.callout.clone(), None)
+                    }
                 } else if let Some(notice) = &scene.reference.mechanisms[i] {
-                    (GOLD_BRIGHT, notice.summary.clone(), None)
+                    (GOLD_BRIGHT, format!("{} · {}", notice.heading, notice.summary), None)
                 } else if let Some(pivot) = &scene.reference.build_pivots[i] {
                     (GOLD, pivot.clone(), None)
                 } else if let Some(first_target) = scene.reference.future_targets[i].first() {
@@ -2834,27 +2899,71 @@ unsafe fn primary_monitor_info() -> Option<MONITORINFO> {
         None
     }
 }
+unsafe fn crown_target_monitor(
+    hwnd: Option<HWND>,
+    handle_hwnd: Option<HWND>,
+    prefer_game_monitor: bool,
+) -> Option<MONITORINFO> {
+    if prefer_game_monitor {
+        if let Some((left, top, right, bottom)) = fuze_worker_host::game_monitor_rect() {
+            if right > left && bottom > top {
+                let mut monitor = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let center = POINT {
+                    x: left + (right - left) / 2,
+                    y: top + (bottom - top) / 2,
+                };
+                if GetMonitorInfoW(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), &mut monitor)
+                    .as_bool()
+                {
+                    return Some(monitor);
+                }
+                let rc = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                return Some(MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    rcMonitor: rc,
+                    rcWork: rc,
+                    dwFlags: 0,
+                });
+            }
+        }
+    }
+    if let Some(target_hwnd) = handle_hwnd.or(hwnd) {
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(
+            MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTOPRIMARY),
+            &mut monitor,
+        )
+        .as_bool()
+        {
+            return Some(monitor);
+        }
+    }
+    primary_monitor_info()
+}
 unsafe fn size_crown_windows(
     hwnd: HWND,
     handle_hwnd: Option<HWND>,
     cards_len: usize,
     offset: CrownOffset,
     handle_bounds: (f32, f32),
+    prefer_game_monitor: bool,
 ) {
-    // Capture currently targets the primary display's 16:9 viewport; anchor consistently there
-    // unless dragged onto another display's work area.
-    let mut monitor = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let ok = GetMonitorInfoW(
-        MonitorFromWindow(handle_hwnd.unwrap_or(hwnd), MONITOR_DEFAULTTOPRIMARY),
-        &mut monitor,
-    )
-    .as_bool();
-    if !ok {
+    // Anchor to the active game window's monitor (multi-monitor aware) when live,
+    // falling back cleanly to the handle's current display or the primary monitor.
+    let Some(monitor) = crown_target_monitor(Some(hwnd), handle_hwnd, prefer_game_monitor) else {
         return;
-    }
+    };
     let ((cx, cy, cw, ch), (hx, hy, hw, hh)) =
         crown_monitor_geometry(&monitor, cards_len, offset, handle_bounds);
     let _ = SetWindowPos(
@@ -2888,9 +2997,17 @@ unsafe fn size_to_content_params(
     width: u32,
     base_height: u32,
     expanded: bool,
+    prefer_game_monitor: bool,
 ) {
     if crown_mode {
-        size_crown_windows(hwnd, handle_hwnd, cards_len, offset, handle_bounds);
+        size_crown_windows(
+            hwnd,
+            handle_hwnd,
+            cards_len,
+            offset,
+            handle_bounds,
+            prefer_game_monitor,
+        );
         return;
     }
     let mut r = RECT::default();
@@ -2945,6 +3062,7 @@ unsafe fn size_to_content(hwnd: HWND, state: &Native, expanded: bool) {
         state.scene.width(),
         state.scene.base_height(),
         expanded,
+        !state.offline,
     );
 }
 enum ClickEffect {
@@ -3059,6 +3177,7 @@ unsafe fn apply_click_effect(hwnd: HWND, effect: ClickEffect) {
                 width,
                 base_height,
                 expanded,
+                false,
             );
         }
     }
@@ -3164,7 +3283,14 @@ unsafe extern "system" fn handle_procedure(
                     )
                 };
                 if let Some(canvas) = canvas {
-                    size_crown_windows(canvas, Some(hwnd), cards_len, offset, handle_bounds);
+                    size_crown_windows(
+                        canvas,
+                        Some(hwnd),
+                        cards_len,
+                        offset,
+                        handle_bounds,
+                        false,
+                    );
                     let _ = PostMessageW(Some(canvas), WM_APP_REPAINT, WPARAM(0), LPARAM(0));
                 }
             }
@@ -3291,6 +3417,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 width,
                 base_height,
                 expanded,
+                false,
             );
             if crown_mode {
                 let _ = PostMessageW(Some(hwnd), WM_APP_REPAINT, WPARAM(0), LPARAM(0));
@@ -3430,6 +3557,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 width,
                 base_height,
                 expanded,
+                false,
             );
             if crown_mode {
                 let _ = PostMessageW(Some(hwnd), WM_APP_REPAINT, WPARAM(0), LPARAM(0));
@@ -3614,7 +3742,7 @@ impl OwnWindow {
                 window.state.corners = Some(crate::window_style::Corners::new(hwnd.0, true));
             }
             if crown_mode {
-                if let Some(monitor) = primary_monitor_info() {
+                if let Some(monitor) = crown_target_monitor(Some(hwnd), handle_hwnd, !offline) {
                     let ((cx, cy, cw, ch), (hx, hy, hw, hh)) = crown_monitor_geometry(
                         &monitor,
                         window.state.scene.cards.len(),
@@ -5168,6 +5296,32 @@ mod skill_tests {
             "秘术冲拳",
             Some((0.648, 4210)),
         )];
+        reference.signatures[1] = Some(fuze_data::signature_augments::SignatureTag {
+            augment_id: 1002,
+            rarity: 2,
+            hidden_gem: false,
+            score: 26.4,
+            delta_points: 7.8,
+            specificity_points: 6.4,
+            pick_affinity: 21.9,
+            combo_peak: Some(0.695),
+            combo_count: 3,
+            badge: "本命爽局".into(),
+            callout: "特化+6.4·组合69.5%".into(),
+        });
+        reference.signatures[2] = Some(fuze_data::signature_augments::SignatureTag {
+            augment_id: 1003,
+            rarity: 1,
+            hidden_gem: true,
+            score: 21.1,
+            delta_points: 5.2,
+            specificity_points: 4.1,
+            pick_affinity: 18.4,
+            combo_peak: None,
+            combo_count: 0,
+            badge: "伪彩质变".into(),
+            callout: "选率18× · 金阶质变核心".into(),
+        });
         overlay.window.state.scene.cards = cards.into();
         overlay.window.state.scene.reference = std::sync::Arc::new(reference);
         overlay.window.state.scene.caption = "16.23".into();
