@@ -44,6 +44,7 @@ struct Contract {
     minimum: Version,
     dlls: Vec<String>,
     binaries: Vec<(String, String)>,
+    formal_desktop: bool,
 }
 fn contract(build: &Value) -> Result<Option<Contract>> {
     // Missing means unknown legacy evidence, not today's minimum. Preserve legacy health checks.
@@ -126,6 +127,7 @@ fn contract(build: &Value) -> Result<Option<Contract>> {
         minimum,
         dlls: required,
         binaries: hashes,
+        formal_desktop: build.get("desktopExecutable").and_then(Value::as_str) == Some("FUZE.exe"),
     }))
 }
 fn x64(path: &Path) -> bool {
@@ -197,14 +199,7 @@ fn inspect(path: &Path) -> Option<Version> {
     }
     file_version(path)
 }
-fn check_with(directory: &Path, inventory: &dyn Fn(&str) -> Option<Version>) -> Result<bool> {
-    inspect_with(directory, inventory, true)
-}
-fn inspect_with(
-    directory: &Path,
-    inventory: &dyn Fn(&str) -> Option<Version>,
-    verify_hashes: bool,
-) -> Result<bool> {
+fn read_contract(directory: &Path) -> Result<Option<Contract>> {
     let meta = fs::symlink_metadata(directory.join("build.json"))
         .map_err(|_| "runtime-contract-invalid")?;
     if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
@@ -213,93 +208,231 @@ fn inspect_with(
     let bytes = update_channel::bounded(&directory.join("build.json"), 16384)
         .map_err(|_| "runtime-contract-invalid")?;
     let build = serde_json::from_slice(&bytes).map_err(|_| "runtime-contract-invalid")?;
-    let Some(contract) = contract(&build)? else {
-        return Ok(false);
-    };
-    // Reject changed native bytes before trusting their recorded dependency list.
-    for (name, hash) in contract.binaries {
-        let path = directory.join(
-            if name == "fuze-ui-lab.exe"
-                && !directory.join(&name).exists()
-                && build.get("desktopExecutable").and_then(|v| v.as_str()) == Some("FUZE.exe")
-            {
-                "FUZE.exe"
-            } else {
-                &name
-            },
-        );
-        let meta = fs::symlink_metadata(&path).map_err(|_| "runtime-artifact-changed")?;
-        if !meta.is_file()
-            || meta.file_attributes() & 0x400 != 0
-            || meta.len() > MAX_NATIVE_BYTES
-            || !x64(&path)
-        {
-            return Err("runtime-artifact-changed");
-        }
-        if !verify_hashes {
-            continue;
-        }
-        // Installation validates complete bytes; ordinary launch only inspects PE headers.
-        // Reuse the updater's 64 KiB buffer rather than allocating an entire native DLL.
+    contract(&build)
+}
+
+fn validate_artifact(path: &Path, hash: &str, verify_hashes: bool) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "缺失",
+        _ => "无法读取",
+    })?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 || meta.len() > MAX_NATIVE_BYTES {
+        return Err("文件类型或大小不符合构建记录要求");
+    }
+    if !x64(path) {
+        return Err("已损坏、无法读取或不是 x64 程序文件");
+    }
+    if verify_hashes {
         // One extra byte detects a file growing past the limit after the metadata check.
-        let mut reader = fs::File::open(&path)
-            .map_err(|_| "runtime-artifact-changed")?
+        let mut reader = fs::File::open(path)
+            .map_err(|_| "无法读取")?
             .take(MAX_NATIVE_BYTES + 1);
         let actual =
             crate::private_update::hash_reader_with_algorithm(&mut reader, &|| false, false)
-                .map_err(|_| "runtime-artifact-changed")?;
+                .map_err(|_| "无法校验文件")?;
         if reader.limit() == 0 || update_io::hex(&actual) != hash {
-            return Err("runtime-artifact-changed");
+            return Err("文件内容与 build.json 记录不符");
         }
     }
-    for name in contract.dlls {
-        if inventory(&name).is_none_or(|v| v[0] != 14 || v < contract.minimum) {
-            return Err("runtime-required");
-        }
+    Ok(())
+}
+
+fn validate_artifacts(
+    directory: &Path,
+    contract: &Contract,
+    verify_hashes: bool,
+) -> std::result::Result<(), String> {
+    // Reject changed native bytes before trusting their recorded dependency list.
+    for (name, hash) in &contract.binaries {
+        let name = if name == "fuze-ui-lab.exe"
+            && contract.formal_desktop
+            && !directory.join(name).exists()
+        {
+            "FUZE.exe"
+        } else {
+            name.as_str()
+        };
+        validate_artifact(&directory.join(name), hash, verify_hashes)
+            .map_err(|reason| format!("{name} {reason}"))?;
+    }
+    Ok(())
+}
+
+fn inspect_bundle(
+    directory: &Path,
+    verify_hashes: bool,
+    runtime_satisfies: impl Fn(&str, Version) -> bool,
+) -> Result<bool> {
+    let Some(contract) = read_contract(directory)? else {
+        return Ok(false);
+    };
+    validate_artifacts(directory, &contract, verify_hashes)
+        .map_err(|_| "runtime-artifact-changed")?;
+    if contract
+        .dlls
+        .iter()
+        .any(|name| !runtime_satisfies(name, contract.minimum))
+    {
+        return Err("runtime-required");
     }
     Ok(true)
 }
+
+#[cfg(test)]
+fn check_with(directory: &Path, inventory: &dyn Fn(&str) -> Option<Version>) -> Result<bool> {
+    inspect_with(directory, inventory, true)
+}
+
+#[cfg(test)]
+fn inspect_with(
+    directory: &Path,
+    inventory: &dyn Fn(&str) -> Option<Version>,
+    verify_hashes: bool,
+) -> Result<bool> {
+    inspect_bundle(directory, verify_hashes, |name, minimum| {
+        inventory(name).is_some_and(|actual| meets_minimum(actual, minimum))
+    })
+}
+
 /// `false` preserves legacy compatibility and means unknown, never dependency acceptance.
 pub fn check(directory: &Path) -> Result<bool> {
-    let system = system_directory()?;
-    check_with(directory, &|name| {
-        inspect(&runtime_path(directory, &system, name))
-    })
+    check_directory(directory, true)
 }
 /// Installed files were verified at installation/update. Avoid rereading all EXEs/DLLs
 /// on every launch; retain file structure and loader dependency checks.
 pub fn check_launch(directory: &Path) -> Result<bool> {
-    let system = system_directory()?;
-    inspect_with(
-        directory,
-        &|name| inspect(&runtime_path(directory, &system, name)),
-        false,
-    )
+    check_directory(directory, false)
 }
+
+fn check_directory(directory: &Path, verify_hashes: bool) -> Result<bool> {
+    let system = system_directory()?;
+    inspect_bundle(directory, verify_hashes, |name, minimum| {
+        runtime_issue(directory, &system, name, minimum, inspect).is_none()
+    })
+}
+
 fn runtime_path(directory: &Path, system: &Path, name: &str) -> PathBuf {
     let local = directory.join(name);
     // Match the loader: a present local DLL takes precedence, even if invalid.
-    if local.exists() {
-        local
-    } else {
+    if fs::symlink_metadata(&local).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         system.join(name)
+    } else {
+        local
     }
 }
+
+fn meets_minimum(actual: Version, minimum: Version) -> bool {
+    actual[0] == minimum[0] && actual >= minimum
+}
+
+fn format_version([major, minor, build, revision]: Version) -> String {
+    format!("{major}.{minor}.{build}.{revision}")
+}
+
+fn runtime_issue(
+    directory: &Path,
+    system: &Path,
+    name: &str,
+    minimum: Version,
+    inspect_version: impl Fn(&Path) -> Option<Version>,
+) -> Option<String> {
+    let path = runtime_path(directory, system, name);
+    let system_path = system.join(name);
+    let Some(actual) = inspect_version(&path) else {
+        let minimum = format_version(minimum);
+        return Some(if path != system_path {
+            format!("应用目录中的 {name} 已损坏、不是 x64 或无法读取版本（要求 {minimum}）")
+        } else if fs::symlink_metadata(&path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            format!("缺少 {name}（需要 x64 {minimum} 或更高版本）")
+        } else {
+            format!("系统中的 {name} 已损坏、不是 x64 或无法读取版本（要求 {minimum}）")
+        });
+    };
+    if meets_minimum(actual, minimum) {
+        return None;
+    }
+    if actual[0] != minimum[0] {
+        return Some(format!(
+            "{name} 版本 {} 不属于要求的 VC++ {} 系列（至少 {}）",
+            format_version(actual),
+            minimum[0],
+            format_version(minimum)
+        ));
+    }
+    // The minimum is the supported baseline. A valid but older app-local VC14
+    // DLL can satisfy this policy via System32 without changing loader precedence.
+    if path != system_path
+        && inspect_version(&system_path).is_some_and(|v| meets_minimum(v, minimum))
+    {
+        return None;
+    }
+    Some(format!(
+        "{name} 版本 {} 低于要求 {}",
+        format_version(actual),
+        format_version(minimum)
+    ))
+}
+
+/// The validated VC++ baseline, if this bundle declares one.
+pub fn required_minimum(directory: &Path) -> Option<String> {
+    read_contract(directory)
+        .ok()?
+        .map(|c| format_version(c.minimum))
+}
+
 /// Older update/rollback bundles omitted the CRT. Carry our private runtime with them.
 /// Never replace a DLL shipped by the target bundle or change the system runtime.
 pub fn supply_app_local(directory: &Path, source: &Path) -> Result<()> {
+    let minimum = if directory.join("build.json").exists() {
+        read_contract(directory)?.map(|c| c.minimum)
+    } else {
+        None
+    };
     for name in DLLS {
         let from = source.join(name);
         let to = directory.join(name);
         if !to.exists() && from.is_file() {
-            if inspect(&from).is_none() {
-                return Err("runtime-required");
+            let actual = inspect(&from).ok_or("runtime-required")?;
+            if minimum.is_some_and(|minimum| !meets_minimum(actual, minimum)) {
+                // Leave the DLL absent so the bundle can use a qualifying system copy.
+                continue;
             }
             fs::copy(from, to).map_err(|_| "runtime-copy-failed")?;
         }
     }
     Ok(())
 }
+
+/// Describe a preflight error using the bundle's current files and recorded baseline.
+pub fn diagnose_failure(directory: &Path, error: &str) -> String {
+    match error {
+        "runtime-contract-invalid" => return "build.json 缺失或运行库声明无效。".into(),
+        "runtime-inspection-failed" => return "无法定位 Windows 系统运行库目录。".into(),
+        "runtime-required" | "runtime-artifact-changed" => {
+            if let Ok(Some(contract)) = read_contract(directory) {
+                let detail = if error == "runtime-artifact-changed" {
+                    validate_artifacts(directory, &contract, false)
+                        .and_then(|()| validate_artifacts(directory, &contract, true))
+                        .err()
+                } else {
+                    system_directory().ok().and_then(|system| {
+                        contract.dlls.iter().find_map(|name| {
+                            runtime_issue(directory, &system, name, contract.minimum, inspect)
+                        })
+                    })
+                };
+                if let Some(detail) = detail {
+                    return detail;
+                }
+            }
+        }
+        _ => (),
+    }
+    guidance(error).unwrap_or(error).to_owned()
+}
+
 pub fn guidance(error: &str) -> Option<&'static str> {
     match error {
         "runtime-required" | "runtime-inspection-failed" => Some("未能确认本版本所需的 Visual C++ x64 运行库。请从本版本原始 ZIP 运行 Install-local.cmd 或 Start-this-build.cmd 检查并按提示处理依赖。没有自动安装运行库。"),
@@ -324,6 +457,60 @@ mod tests {
             assert!(crate::managed_install::allowed(name));
         }
     }
+
+    #[test]
+    fn system_baseline_can_cover_an_old_vc14_dll_but_not_an_invalid_local_dll() {
+        let (root, _) = fixture();
+        let system = root.join("system");
+        let name = "vcruntime140.dll";
+        let local = root.join(name);
+        let system_dll = system.join(name);
+        let old = [14, 44, 35211, 0];
+        let minimum = [14, 51, 36247, 0];
+        fs::write(&local, b"local loader candidate").unwrap();
+
+        assert_eq!(
+            runtime_issue(&root, &system, name, minimum, |path| {
+                assert_eq!(path, local.as_path());
+                None
+            }),
+            Some(format!(
+                "应用目录中的 {name} 已损坏、不是 x64 或无法读取版本（要求 14.51.36247.0）"
+            ))
+        );
+        assert_eq!(
+            runtime_issue(&root, &system, name, minimum, |path| {
+                Some(if path == local.as_path() {
+                    old
+                } else {
+                    assert_eq!(path, system_dll.as_path());
+                    minimum
+                })
+            }),
+            None
+        );
+        assert_eq!(
+            runtime_issue(&root, &system, name, minimum, |path| {
+                (path == local.as_path()).then_some(old)
+            }),
+            Some(format!("{name} 版本 14.44.35211.0 低于要求 14.51.36247.0"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failure_diagnostic_names_the_changed_artifact() {
+        let (root, build) = fixture();
+        write(&root, &build);
+        assert_eq!(required_minimum(&root).as_deref(), Some("14.51.36247.0"));
+        fs::remove_file(root.join("dxil.dll")).unwrap();
+        assert_eq!(
+            diagnose_failure(&root, "runtime-artifact-changed"),
+            "dxil.dll 缺失"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn bundled_crt_covers_missing_system_and_survives_legacy_bundle_copy() {
         let Some(source) = std::env::var_os("FUZE_APP_LOCAL_CRT") else {
