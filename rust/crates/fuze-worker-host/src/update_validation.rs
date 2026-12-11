@@ -140,7 +140,7 @@ fn in_place_lifecycle(
         .map_err(|_| "validation-baseline")?;
     install::unpack(archive, &payload, &manifest.revision)?;
     install::check_bundle(&payload)?;
-    crate::in_place_update::replace(&directory, &payload)?;
+    crate::in_place_update::apply_smoke(&directory, &payload)?;
     if install::bundled_version(&directory)?.revision != manifest.revision
         || install::application_directory(&directory)? != directory
         || directory.join("versions").exists()
@@ -152,7 +152,7 @@ fn in_place_lifecycle(
     {
         return Err("validation-in-place");
     }
-    install::start_smoke(&directory)
+    Ok(())
 }
 fn verify_rollback(root: &Path, initial: &install::State, manifest: &Manifest) -> Result<()> {
     let state = install::read(root)?;

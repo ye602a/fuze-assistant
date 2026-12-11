@@ -142,6 +142,22 @@ impl<D: ScreenDriver> ScreenCapture<D> {
         self.failed(now, reason);
         self.failure_details = Some(crate::native::failure_details(error));
     }
+    fn start_stream(&mut self, now: u64) -> Result<()> {
+        match self.driver.start() {
+            Ok(()) => {
+                self.running = true;
+                self.waiting_since = now;
+                self.seen = false;
+                self.busy = 0;
+                self.generation = self
+                    .generation
+                    .checked_add(1)
+                    .ok_or("capture-generation-overflow")?;
+            }
+            Err(error) => self.failed_error(now, "screen-start", &*error),
+        }
+        Ok(())
+    }
     fn accept(&mut self) -> Result<FrameStatus> {
         self.sequence = self
             .sequence
@@ -165,19 +181,7 @@ impl<D: ScreenDriver> ScreenCapture<D> {
             return self.accept();
         }
         if !self.running && now >= self.retry_at {
-            match self.driver.start() {
-                Ok(()) => {
-                    self.running = true;
-                    self.waiting_since = now;
-                    self.seen = false;
-                    self.busy = 0;
-                    self.generation = self
-                        .generation
-                        .checked_add(1)
-                        .ok_or("capture-generation-overflow")?;
-                }
-                Err(error) => self.failed_error(now, "screen-start", &*error),
-            }
+            self.start_stream(now)?;
         }
         if self.running {
             match self.driver.stream(timeout, active_layout) {
@@ -251,6 +255,17 @@ impl<D: ScreenDriver> ScreenCapture<D> {
                     }
                 }
                 Ok(FrameStatus::Suspended) => self.failed(now, "screen-frame"),
+                Err(error) if error.to_string() == "desktop-output-moved" => {
+                    // Release the old duplication before opening the new monitor.
+                    self.driver.stop();
+                    self.start_stream(now)?;
+                    if self.running {
+                        self.bitmap = false;
+                        self.reason = None;
+                        self.failure_details = None;
+                        return Ok(FrameStatus::Resized);
+                    }
+                }
                 Err(error) => self.failed_error(now, "screen-frame", &*error),
             }
         }
@@ -342,6 +357,8 @@ mod tests {
         start_fail: bool,
         frame: FrameStatus,
         starts: u32,
+        stops: u32,
+        output_moved: bool,
         bitmaps: u32,
         black: bool,
         bitmap_black: bool,
@@ -356,9 +373,15 @@ mod tests {
                 Ok(())
             }
         }
-        fn stop(&mut self) {}
+        fn stop(&mut self) {
+            self.stops += 1;
+        }
         fn stream(&mut self, _: Duration, _: Layout) -> Result<FrameStatus> {
-            Ok(self.frame)
+            if std::mem::take(&mut self.output_moved) {
+                Err("desktop-output-moved".into())
+            } else {
+                Ok(self.frame)
+            }
         }
         fn bitmap(&mut self, _: Layout) -> Result<()> {
             self.bitmaps += 1;
@@ -388,12 +411,57 @@ mod tests {
             start_fail: false,
             frame: FrameStatus::Ready,
             starts: 0,
+            stops: 0,
+            output_moved: false,
             bitmaps: 0,
             black: false,
             bitmap_black: false,
             title_error: false,
         })
     }
+    #[test]
+    fn monitor_move_rebinds_immediately_and_resets_the_capture_generation() {
+        let mut c = capture();
+        c.next_at(0, Duration::ZERO, Layout::Three).unwrap();
+        let generation = c.key().0;
+        c.driver.output_moved = true;
+        assert_eq!(
+            c.next_at(2_000, Duration::ZERO, Layout::Three).unwrap(),
+            FrameStatus::Resized
+        );
+        assert_eq!(c.driver.stops, 1);
+        assert_eq!(c.driver.starts, 2);
+        assert_eq!(c.key().0, generation + 1);
+        assert_eq!(c.fallback(), None);
+        assert_eq!(c.source(), "screen-stream");
+        assert_eq!(
+            c.next_at(2_120, Duration::ZERO, Layout::Three).unwrap(),
+            FrameStatus::Ready
+        );
+        assert_eq!(c.driver.bitmaps, 0);
+    }
+
+    #[test]
+    fn monitor_move_uses_bitmap_cooldown_when_rebind_fails() {
+        let mut c = capture();
+        c.next_at(0, Duration::ZERO, Layout::Three).unwrap();
+        c.driver.output_moved = true;
+        c.driver.start_fail = true;
+        assert_eq!(
+            c.next_at(2_000, Duration::ZERO, Layout::Three).unwrap(),
+            FrameStatus::Ready
+        );
+        assert_eq!(c.driver.starts, 2);
+        assert_eq!(c.source(), "screen-bitmap");
+        assert_eq!(c.fallback(), Some("screen-start"));
+        c.driver.start_fail = false;
+        c.next_at(61_999, Duration::ZERO, Layout::Three).unwrap();
+        assert_eq!(c.driver.starts, 2);
+        c.next_at(62_000, Duration::ZERO, Layout::Three).unwrap();
+        assert_eq!(c.driver.starts, 3);
+        assert_eq!(c.source(), "screen-stream");
+    }
+
     #[test]
     fn level_one_saving_releases_stream_and_resume_has_no_artificial_cooldown() {
         let mut c = capture();

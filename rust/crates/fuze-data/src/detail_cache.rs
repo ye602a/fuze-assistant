@@ -8,11 +8,14 @@ pub struct Loaded {
     pub detail: Detail,
     pub version: String,
     pub display_version: String,
+    pub signatures: HashMap<u32, crate::signature_augments::SignatureTag>,
 }
 
 pub struct Cache {
     identity: String,
     source: Option<Prepared>,
+    roles: Arc<HashMap<u32, Vec<String>>>,
+    enemy_index: Arc<crate::enemy_comp::ChampionIndex>,
     pending: VecDeque<u32>,
     details: HashMap<u32, Result<Arc<Loaded>>>,
 }
@@ -58,15 +61,25 @@ impl Cache {
         if ids.is_empty() {
             return Err("data-champion-missing");
         }
+        let roles = Arc::new(crate::team_comp::champion_roles(&data));
+        let enemy_index = Arc::new(crate::enemy_comp::champion_index(&data));
         Ok(Self {
             identity,
             source: Some(data),
+            roles,
+            enemy_index,
             pending: ids.into_iter().collect(),
             details: HashMap::new(),
         })
     }
     pub fn identity(&self) -> &str {
         &self.identity
+    }
+    pub fn roles(&self) -> Arc<HashMap<u32, Vec<String>>> {
+        self.roles.clone()
+    }
+    pub fn enemy_index(&self) -> Arc<crate::enemy_comp::ChampionIndex> {
+        self.enemy_index.clone()
     }
     pub fn warming(&self) -> bool {
         !self.pending.is_empty()
@@ -79,19 +92,16 @@ impl Cache {
         if !self.pending.contains(&id) {
             return Err("detail-champion-missing");
         }
-        let result = self
-            .source
-            .as_ref()
-            .ok_or("detail-source-missing")?
-            .champion_detail(id)
-            .map(|detail| {
-                Arc::new(Loaded {
-                    id,
-                    detail,
-                    version: self.identity.clone(),
-                    display_version: self.source.as_ref().unwrap().display_version(),
-                })
-            });
+        let source = self.source.as_ref().ok_or("detail-source-missing")?;
+        let result = source.champion_detail(id).map(|detail| {
+            Arc::new(Loaded {
+                id,
+                detail,
+                version: self.identity.clone(),
+                display_version: source.display_version(),
+                signatures: crate::signature_augments::for_champion(source, id),
+            })
+        });
         self.details.insert(id, result.clone());
         self.pending.retain(|n| *n != id);
         if self.pending.is_empty() {

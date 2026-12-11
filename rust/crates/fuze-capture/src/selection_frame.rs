@@ -1,4 +1,4 @@
-use crate::native::{DiagnosticPixels, Result};
+use crate::native::{validate_regions, DiagnosticPixels, Result};
 use fuze_contract::{
     selection_pixels::{self, Evidence},
     titles::{self, Atlas, Region},
@@ -10,6 +10,18 @@ pub(crate) struct CaptureRegions {
     three: CardSlots<Region>,
     four: CardSlots<Region>,
     screen: (u32, u32),
+}
+
+pub(crate) struct BitmapPlan {
+    pub strips: [(Region, u32); 3],
+    pub size: (u32, u32),
+    offsets: [usize; 8],
+}
+
+impl BitmapPlan {
+    pub fn row_offset(&self, area: usize, y: usize) -> usize {
+        self.offsets[area] + y * self.size.0 as usize * 4
+    }
 }
 
 impl CaptureRegions {
@@ -25,20 +37,46 @@ impl CaptureRegions {
             width: four[3].x + four[3].width - four[0].x,
             ..four[0]
         };
+        let areas = [band, old[0], old[1], old[2], new[0], new[1], new[2], new[3]];
+        validate_regions(w, h, &areas)?;
         Ok(Self {
-            areas: [band, old[0], old[1], old[2], new[0], new[1], new[2], new[3]],
+            areas,
             three,
             four,
             screen,
         })
     }
 
-    pub fn bitmap_bounds(&self) -> Region {
-        let band = self.areas[0];
-        let last = self.areas[4];
-        Region {
-            height: last.y + last.height - band.y,
-            ..band
+    pub fn bitmap_plan(&self) -> BitmapPlan {
+        let span = |first: usize, last: usize| {
+            let left = self.areas[first];
+            let right = self.areas[last];
+            Region {
+                width: right.x + right.width - left.x,
+                ..left
+            }
+        };
+        // Pack the three distinct y bands consecutively in one reusable DIB.
+        let [title, three, four] = [self.areas[0], span(1, 3), span(4, 7)];
+        let strips = [
+            (title, 0),
+            (three, title.height),
+            (four, title.height + three.height),
+        ];
+        let width = title.width.max(three.width).max(four.width);
+        let offsets = std::array::from_fn(|i| {
+            let area = self.areas[i];
+            let (strip, dest_y) = strips[match i {
+                0 => 0,
+                1..=3 => 1,
+                _ => 2,
+            }];
+            ((dest_y * width) + (area.x - strip.x)) as usize * 4
+        });
+        BitmapPlan {
+            strips,
+            size: (width, title.height + three.height + four.height),
+            offsets,
         }
     }
 }
@@ -191,20 +229,50 @@ mod tests {
 
     #[test]
     fn both_layouts_fit_the_existing_gpu_readback_budget() {
-        for width in 320..=4096 {
-            let plan = CaptureRegions::new((width, 2160)).unwrap();
+        for screen in (320..=4096).map(|width| (width, 2304)).chain([
+            (7680, 2304),
+            (4096, 4320),
+            (3440, 1440),
+            (5120, 1440),
+            (2560, 1600),
+        ]) {
+            let plan = CaptureRegions::new(screen).unwrap();
             assert!(
                 plan.areas.iter().map(|r| r.width).sum::<u32>() <= 4096,
-                "{width}"
+                "{screen:?}"
             );
             assert!(plan.areas.iter().all(|r| r.height <= 256));
-            let bounds = plan.bitmap_bounds();
-            assert!(plan.areas.iter().all(|r| {
-                r.x >= bounds.x
-                    && r.x + r.width <= bounds.x + bounds.width
-                    && r.y >= bounds.y
-                    && r.y + r.height <= bounds.y + bounds.height
-            }));
+        }
+        assert!(CaptureRegions::new((7680, 4320)).is_err());
+    }
+
+    #[test]
+    fn bitmap_rows_match_the_original_screen_coordinates() {
+        for screen in [(1920, 1080), (3440, 1440), (5120, 1440), (2560, 1600)] {
+            let regions = CaptureRegions::new(screen).unwrap();
+            let plan = regions.bitmap_plan();
+            let stride = plan.size.0 as usize;
+            let mut pixels = vec![None; stride * plan.size.1 as usize];
+            let mut copied_pixels = 0;
+            for (strip, dest_y) in plan.strips {
+                copied_pixels += strip.width * strip.height;
+                for y in 0..strip.height {
+                    for x in 0..strip.width {
+                        let index = (dest_y + y) as usize * stride + x as usize;
+                        assert!(pixels[index].replace((strip.x + x, strip.y + y)).is_none());
+                    }
+                }
+            }
+            let [title, _, four] = plan.strips.map(|(strip, _)| strip);
+            assert!(copied_pixels < title.width * (four.y + four.height - title.y));
+            for (i, area) in regions.areas.iter().enumerate() {
+                for y in 0..area.height {
+                    let offset = plan.row_offset(i, y as usize) / 4;
+                    for x in 0..area.width {
+                        assert_eq!(pixels[offset + x as usize], Some((area.x + x, area.y + y)));
+                    }
+                }
+            }
         }
     }
 

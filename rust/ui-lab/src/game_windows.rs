@@ -171,15 +171,31 @@ impl Panel {
                 unsafe {
                     self.memory.borrow().restore(h);
                     if !self.ui.get_side_mode() {
-                        // Keep the remembered position/width, but replace the old compact height.
-                        let size = self
-                            .ui
-                            .window()
-                            .size()
-                            .to_logical(self.ui.window().scale_factor());
+                        // Fit cleanly inside the monitor's logical work area (never overflow 720p/150% DPI laptops).
+                        let scale = self.ui.window().scale_factor().max(1.);
+                        let mut monitor: windows_sys::Win32::Graphics::Gdi::MONITORINFO =
+                            std::mem::zeroed();
+                        monitor.cbSize = std::mem::size_of::<
+                            windows_sys::Win32::Graphics::Gdi::MONITORINFO,
+                        >() as u32;
+                        let max_h = if windows_sys::Win32::Graphics::Gdi::GetMonitorInfoW(
+                            windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
+                                h,
+                                windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                            ),
+                            &mut monitor,
+                        ) != 0
+                        {
+                            let work_h =
+                                (monitor.rcWork.bottom - monitor.rcWork.top).max(420) as f32;
+                            (work_h / scale - 24.).clamp(420., 800.)
+                        } else {
+                            760.
+                        };
+                        let size = self.ui.window().size().to_logical(scale);
                         self.ui
                             .window()
-                            .set_size(slint::LogicalSize::new(size.width, 800.));
+                            .set_size(slint::LogicalSize::new(size.width, max_h));
                         self.memory.borrow().recover(h);
                     }
                 }
@@ -231,6 +247,7 @@ pub struct Manager {
     offline: bool,
     visible: bool,
     manual_side: bool,
+    last_locked: Option<View>,
     pub sample_champion: Option<Panel>,
     pub sample_cards: Option<HostOverlay>,
     pub champion: Option<Panel>,
@@ -256,6 +273,7 @@ impl Manager {
             offline,
             visible,
             manual_side: false,
+            last_locked: None,
             sample_champion: None,
             sample_cards: None,
             champion,
@@ -351,7 +369,12 @@ impl Manager {
             false,
             None,
         );
-        let mut overlay = HostOverlay::new(true).map_err(|_| "overlay-window")?;
+        let mut overlay = if self.visible {
+            HostOverlay::new_crown(true)
+        } else {
+            HostOverlay::new(true)
+        }
+        .map_err(|_| "overlay-window")?;
         let frame = publisher.current().ok_or("preview-data-unavailable")?;
         overlay
             .preview(frame.clone(), self.visible)
@@ -386,6 +409,35 @@ impl Manager {
         let choose = (active && phase == Phase::ChampSelect && status.preferences.champ_select)
             .then_some(status.selection.as_ref())
             .flatten();
+        if let Some(view) = choose {
+            if let Some(hero) = view
+                .local_slot
+                .and_then(|slot| view.team.get(slot))
+                .filter(|h| h.id > 0)
+            {
+                self.last_locked = Some(View {
+                    team: vec![hero.clone()],
+                    local_slot: Some(0),
+                    bench: Vec::new(),
+                    choices: None,
+                    version: view.version.clone(),
+                });
+            }
+        } else if !active || !matches!(phase, Phase::ChampSelect | Phase::Loading) {
+            self.last_locked = None;
+        }
+        let loading_fallback = (active
+            && phase == Phase::Loading
+            && status.preferences.champ_select
+            && choose.is_none()
+            && status.playing.is_none())
+        .then(|| self.last_locked.clone())
+        .flatten();
+        let loading_prep = (active && phase == Phase::Loading && status.preferences.champ_select)
+            .then(|| status.playing.as_ref().or(loading_fallback.as_ref()))
+            .flatten();
+        let champion_view = choose.or(loading_prep);
+        let is_loading_view = choose.is_none() && loading_prep.is_some();
         if !active || phase != Phase::InProgress {
             self.manual_side = false;
         }
@@ -395,17 +447,23 @@ impl Manager {
             .then_some(status.playing.as_ref())
             .flatten();
         // Live game surfaces always supersede previews, including after reconnect.
-        if active && matches!(phase, Phase::ChampSelect | Phase::InProgress) {
+        if active
+            && matches!(
+                phase,
+                Phase::ChampSelect | Phase::Loading | Phase::InProgress
+            )
+        {
             self.sample_champion = None;
             self.sample_cards = None;
         }
-        if choose.is_some() || self.champion.is_some() {
+        if champion_view.is_some() || self.champion.is_some() {
             let visible = self.visible;
             let panel = self.panel(false)?;
+            panel.ui.set_loading_mode(is_loading_view);
             panel
                 .details
                 .options(&panel.ui, status.preferences.icon_downloads);
-            panel.update(choose, status.preferences.champ_topmost, visible)?;
+            panel.update(champion_view, status.preferences.champ_topmost, visible)?;
             panel.details.automatic(
                 &panel.ui,
                 choose.is_some() && active && status.preferences.auto_item_sets,
@@ -418,12 +476,37 @@ impl Manager {
                 .details
                 .options(&panel.ui, status.preferences.icon_downloads);
             panel.update(side, true, visible)?;
+            panel.details.set_owned(&panel.ui, &status.pipeline.picked);
+            panel.details.set_enemies(&panel.ui, &status.enemies);
+        }
+        // Prewarm the Direct2D overlay during Loading so the first in-game augment
+        // frame paints immediately without cold COM/D2D/DWrite/HWND creation latency.
+        if active
+            && matches!(phase, Phase::Loading | Phase::InProgress)
+            && status.preferences.augment_overlay
+            && self.cards.is_none()
+        {
+            self.cards = Some(
+                if self.offline {
+                    HostOverlay::new(true)
+                } else {
+                    HostOverlay::new_crown(false)
+                }
+                .map_err(|_| "overlay-window")?,
+            );
         }
         let frame = (active && phase == Phase::InProgress && status.preferences.augment_overlay)
             .then_some(status.pipeline.overlay.clone())
             .flatten();
         if frame.is_some() && self.cards.is_none() {
-            self.cards = Some(HostOverlay::new(self.offline).map_err(|_| "overlay-window")?);
+            self.cards = Some(
+                if self.offline {
+                    HostOverlay::new(true)
+                } else {
+                    HostOverlay::new_crown(false)
+                }
+                .map_err(|_| "overlay-window")?,
+            );
         }
         if let Some(cards) = self.cards.as_mut() {
             cards.options(status.preferences.icon_downloads);

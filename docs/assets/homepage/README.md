@@ -1,8 +1,8 @@
 # 首页图片来源
 
-- hextech-popup.png、champion-select.png：PR #242 的 Windows UI CI（[运行 43703602512](https://github.com/ye602a/fuze-assistant/actions/runs/43703602512)，提交 `dab0d95a417d540296925cec476a905df0550997`），分别原样复制 `direct/direct-192-stage-and-combo.png`（1520×580）与 `restored-champion.png`（420×640）。前者展示金色本组优选和当前搭配，后者展示英雄称号。均为原生界面的固定离线样例，无玩家账号或游戏截图，未重绘或合成图中文字。
-- 来源 artifact：`synthetic-ui-screenshots`，ID `14158335753`；下载 ZIP 为 8,468,001 字节，SHA-256 `e5f8342a30444379f21b8b944d13cbc1781c832309b156bc83eeef8c76141ff5`，复制前已核对。
-- home.png：沿用 PR #212 的 UI CI（运行 42481252997，提交 `5ac555782179e1340ef8a0fa439fbf1c0ed12e77`）中的 `restored-home.png`；本轮主界面未改变。
-- 首页沿用上级目录 fuze-banner.png 品牌图。
+- `hextech-popup.png`：由 `rust/ui-lab` 原生 Direct2D / DirectWrite 局内皇冠渲染器在离线合成样例下生成（对应 v0.7.20 新版 S/A/B/C 菱形徽章、天胡组合与敌方克制提示布局），并叠加暗色海克斯展示底板以便在 GitHub 浅色/深色主题下均保持清晰可读。
+- `home.png`：由 `rust/ui-lab` 原生 Slint 主工作台在离线合成样例下生成，展示客户端连接、识别引擎、数据版本与实时同步三卡区域。
+- `champion-select.png`：由 `rust/ui-lab` 原生 Slint 选人浮窗在离线合成样例下生成，展示我方五人阵容、按胜率排序的候选池与右侧英雄详情。
+- 首页顶部横幅沿用上级目录 `fuze-banner.png`。
 
-首页不引用旧 Electron 截图或个人对局画面。截图中的样例版本/数据不代表当前数据站版本。
+所有首页配图均为原生界面的固定离线合成样例，不含真实玩家账号、对局截图或旧版 Electron 画面；图中版本与胜率数值仅用于布局演示。

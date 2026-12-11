@@ -5,10 +5,17 @@ export const managedFiles = Object.freeze(readFileSync(new URL('../rust/bundle-f
 const managed = new Set(managedFiles)
 const portable = new Set(['Start-this-build.cmd','Start-this-build.ps1','Install-local.ps1'])
 
+const visionFiles = new Set([
+ 'resources/vision/manifest.json',
+ 'resources/vision/augment_icon_encoder_fp32.onnx',
+ 'resources/vision/icon_embeddings.json',
+ 'resources/vision/unique_map.json',
+])
+
 export function managedPath(name) {
  if(typeof name!=='string' || !name || name.length>240 || name.includes('\\'))return false
  if(name.split('/').some(part=>!part || part==='.' || part==='..' || part.endsWith('.') || part.startsWith('.') || !/^[a-zA-Z0-9._-]+$/.test(part) || ['con','prn','aux','nul','com1','lpt1'].includes(part.split('.')[0].toLowerCase())))return false
- return managed.has(name) || ['resources/inference.onnx','resources/dictionary.json'].includes(name) || name.startsWith('resources/client-data/') && name.endsWith('.json')
+ return managed.has(name) || ['resources/inference.onnx','resources/dictionary.json'].includes(name) || visionFiles.has(name) || name.startsWith('resources/client-data/') && name.endsWith('.json')
 }
 export function previewPath(name) { return portable.has(name) || managedPath(name) }
 

@@ -8,17 +8,33 @@ pub struct Region {
     pub width: u32,
     pub height: u32,
 }
+
+pub const MAX_FRAME_WIDTH: u32 = 7680;
+pub const MAX_FRAME_HEIGHT: u32 = 4320;
+
+/// Dimensions and horizontal origin of the centered 16:9 selection panel.
+/// Its vertical origin is half the difference between the frame and UI heights.
+pub fn ui_viewport(width: u32, height: u32) -> (f64, f64, f64) {
+    let width = f64::from(width);
+    let height = f64::from(height);
+    let ui_w = width.min(height * 16. / 9.);
+    let ui_h = height.min(width * 9. / 16.);
+    ((width - ui_w) / 2., ui_w, ui_h)
+}
+
 pub fn regions(width: u32, height: u32) -> Result<[Region; 3], &'static str> {
-    if !(320..=4096).contains(&width) || !(180..=2160).contains(&height) {
+    if !(320..=MAX_FRAME_WIDTH).contains(&width) || !(180..=MAX_FRAME_HEIGHT).contains(&height) {
         return Err("invalid-title-frame");
     }
+    let (origin_x, ui_w, ui_h) = ui_viewport(width, height);
+    let origin_y = (height as f64 - ui_h) / 2.;
     let regions = std::array::from_fn(|i| Region {
         // v0.6.3 Paddle title envelope. The recognizer locates the title line inside it;
         // clipping to a fixed 3%-high strip loses glyphs during card motion/scaling.
-        x: ((0.2305 + i as f64 * 0.1855 + 0.00336) * width as f64).round() as u32,
-        y: (0.35 * height as f64).round() as u32,
-        width: (0.16128 * width as f64).round() as u32,
-        height: (0.095 * height as f64).round().max(1.) as u32,
+        x: (origin_x + (0.2305 + i as f64 * 0.1855 + 0.00336) * ui_w).round() as u32,
+        y: (origin_y + 0.35 * ui_h).round() as u32,
+        width: (0.16128 * ui_w).round() as u32,
+        height: (0.095 * ui_h).round().max(1.) as u32,
     });
     if regions
         .iter()
@@ -40,10 +56,11 @@ pub fn regions_for(
     layout: Layout,
 ) -> Result<CardSlots<Region>, &'static str> {
     let ordinary = regions(width, height)?;
+    let (origin_x, ui_w, _) = ui_viewport(width, height);
     Ok(match layout {
         Layout::Three => ordinary.into(),
         Layout::Four => CardSlots::from_fn(layout, |i| Region {
-            x: ((four_center(i) - 0.16128 / 2.) * width as f64).round() as u32,
+            x: (origin_x + (four_center(i) - 0.16128 / 2.) * ui_w).round() as u32,
             ..ordinary[0]
         }),
     })
@@ -59,9 +76,12 @@ pub fn pick_regions(
         Layout::Three => (0.19, 0.61),
         Layout::Four => (198. / 1080., 714. / 1080.),
     };
-    let top = (height as f64 * top) as u32;
-    let bottom = (height as f64 * bottom) as u32;
-    Ok(regions_for(width, height, layout)?.map(|r| Region {
+    let regions = regions_for(width, height, layout)?;
+    let (_, _, ui_h) = ui_viewport(width, height);
+    let origin_y = (height as f64 - ui_h) / 2.;
+    let top = (origin_y + ui_h * top) as u32;
+    let bottom = (origin_y + ui_h * bottom) as u32;
+    Ok(regions.map(|r| Region {
         y: top,
         height: bottom - top,
         ..r
@@ -132,5 +152,40 @@ mod tests {
         assert!(atlas.rgb_slot(3).is_err());
         assert!(Atlas::new(&data[..8], 1, 1).is_err());
         assert!(regions(u32::MAX, 1080).is_err());
+    }
+
+    #[test]
+    fn selection_crops_share_the_centered_viewport() {
+        for (screen, origin) in [
+            ((3440, 1440), (440, 0)),
+            ((5120, 1440), (1280, 0)),
+            ((2560, 1600), (0, 80)),
+        ] {
+            let (w, h) = screen;
+            let (x, y) = origin;
+            assert_eq!(ui_viewport(w, h), (x as f64, 2560., 1440.));
+            let shift = |r: Region| Region {
+                x: r.x + x,
+                y: r.y + y,
+                ..r
+            };
+            assert_eq!(
+                regions(w, h).unwrap(),
+                regions(2560, 1440).unwrap().map(shift)
+            );
+            for layout in [Layout::Three, Layout::Four] {
+                assert_eq!(
+                    regions_for(w, h, layout).unwrap(),
+                    regions_for(2560, 1440, layout).unwrap().map(shift)
+                );
+                assert_eq!(
+                    pick_regions(w, h, layout).unwrap(),
+                    pick_regions(2560, 1440, layout).unwrap().map(shift)
+                );
+            }
+        }
+        assert!(regions(MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT).is_ok());
+        assert!(regions(MAX_FRAME_WIDTH + 1, 1440).is_err());
+        assert!(regions(2560, MAX_FRAME_HEIGHT + 1).is_err());
     }
 }

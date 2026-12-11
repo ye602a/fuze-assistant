@@ -52,21 +52,30 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +1.90.0 test --manifest-path rust/Cargo.toml --locked --target-dir rust/ui-lab/target -p fuze-ocr --lib title_matcher
           exit $LASTEXITCODE
-      - name: Build normal frontend and exercise real detail callbacks
+      - name: Build review frontend and exercise real detail callbacks
         working-directory: rust/ui-lab
         run: |
           cargo +1.90.0 fmt -- --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +1.90.0 build --release --locked --features gpu -j 2
+          cargo +1.90.0 build --release --locked --features gpu,dev-review -j 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node ../../scripts/create-ui-host-fixture.mjs artifacts/detail-data
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./target/release/fuze-ui-lab.exe --review-details artifacts/detail-data
+          $details = ./target/release/fuze-ui-lab.exe --review-details artifacts/detail-data artifacts/details
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $details | Set-Content -LiteralPath artifacts/details/detail-review.json
+          $report = Get-Content -LiteralPath artifacts/details/detail-review.json -Raw | ConvertFrom-Json -ErrorAction Stop
+          if ($report.returned_after_twelve -ne $true) { throw 'Missing detail review result' }
           ./target/release/fuze-ui-lab.exe --review-host artifacts/detail-data artifacts/detail-host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./target/release/fuze-ui-lab.exe --review-feedback artifacts/feedback-ui
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($file in @('detail-host/host-review.json', 'feedback-ui/feedback-review.json')) {
+            if ($null -eq (Get-Content -LiteralPath "artifacts/$file" -Raw | ConvertFrom-Json -ErrorAction Stop)) { throw "Missing review report: artifacts/$file" }
+          }
+          foreach ($file in @('details/morgana-build.png', 'details/morgana-augments.png', 'detail-host/host-home-paused.png', 'feedback-ui/public-update.png', 'feedback-ui/feedback-disabled.png', 'feedback-ui/feedback-queued.png')) {
+            if ((Get-Item -LiteralPath "artifacts/$file").Length -le 0) { throw "Missing review image: $file" }
+          }
       - name: Screen stream and native bitmap fallback through OCR to production popup
         env:
           FUZE_RUST_CI_VISIBLE: '1'
@@ -77,5 +86,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/check-rust-screen.mjs
           exit $LASTEXITCODE
+      - name: Build and smoke test the normal frontend
+        working-directory: rust/ui-lab
+        run: |
+          cargo +1.90.0 build --release --locked --features gpu -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/release/fuze-ui-lab.exe --desktop-smoke artifacts/detail-data/preview.json
+          exit $LASTEXITCODE
+      - name: Detail and feedback review artifacts
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: detail-startup-review
+          retention-days: 3
+          if-no-files-found: warn
+          path: |
+            rust/ui-lab/artifacts/details/
+            rust/ui-lab/artifacts/detail-host/host-review.json
+            rust/ui-lab/artifacts/detail-host/host-*.png
+            rust/ui-lab/artifacts/feedback-ui/
       # Actual monitor capture only on disposable CI, covered by an owned full-screen fixture.
       # Local runs use offline pixels and hidden popup windows; no game or system input.

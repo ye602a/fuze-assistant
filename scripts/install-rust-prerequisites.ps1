@@ -53,11 +53,15 @@ function Read-VcContract([string] $Bundle) {
     }
     return $c
 }
-function Get-VcInventory($Contract) {
+function Get-VcInventory($Contract, [string] $Bundle = $PSScriptRoot, [string] $SystemDirectory = [Environment]::SystemDirectory) {
     foreach ($name in $Contract.requiredDlls) {
-        $file = Join-Path $PSScriptRoot $name
-        if (-not (Test-Path -LiteralPath $file)) {
-            $file = Join-Path ([Environment]::SystemDirectory) $name
+        $file = Join-Path $Bundle $name
+        # A DLL beside the application shadows System32 even if it is too old.
+        $local = $true
+        try { $null = Get-Item -LiteralPath $file -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] {
+            $local = $false
+            $file = Join-Path $SystemDirectory $name
         }
         $present = [IO.File]::Exists($file)
         $version = $null; $architecture = $null
@@ -66,21 +70,26 @@ function Get-VcInventory($Contract) {
             $version = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart
             $architecture = Get-VcArchitecture $file
         }
-        [pscustomobject]@{name=$name;present=$present;version=$version;architecture=$architecture}
+        [pscustomobject]@{name=$name;present=$present;version=$version;architecture=$architecture;appLocal=$local}
     }
 }
 function Get-VcDecision($Contract, $Inventory) {
     if (-not $Contract) { return [pscustomobject]@{state='unknown-build';minimumVersion=$null;problems=@()} }
     $problems = @()
+    $localProblems = @()
     foreach ($name in $Contract.requiredDlls) {
         $items = @($Inventory | Where-Object { $_.name -ceq $name })
-        if ($items.Count -ne 1 -or -not $items[0].present) { $problems += "missing:$name" }
-        elseif ($items[0].architecture -ne 'x64') { $problems += "architecture:$name" }
-        elseif (-not (Test-VcVersion $items[0].version $Contract.minimumVersion)) { $problems += "version:$name" }
+        $problem = if ($items.Count -ne 1 -or -not $items[0].present) { "missing:$name" }
+        elseif ($items[0].architecture -ne 'x64') { "architecture:$name" }
+        elseif (-not (Test-VcVersion $items[0].version $Contract.minimumVersion)) { "version:$name" }
+        if ($problem) {
+            $problems += $problem
+            if ($items.Count -eq 1 -and $items[0].appLocal) { $localProblems += $name }
+        }
     }
     $state = 'ready'
     if ($problems.Count) { $state = 'runtime-required' }
-    return [pscustomobject]@{state=$state;minimumVersion=$Contract.minimumVersion;problems=$problems}
+    return [pscustomobject]@{state=$state;minimumVersion=$Contract.minimumVersion;problems=$problems;localProblems=$localProblems}
 }
 function Assert-VcInstaller([string] $File, $Contract) {
     $item = Get-Item -LiteralPath $File
@@ -96,7 +105,7 @@ function Invoke-VcFlow($Contract, [scriptblock] $Inspect, [scriptblock] $ChooseI
     [scriptblock] $Confirm, [scriptblock] $ValidateInstaller, [scriptblock] $InstallRuntime,
     [scriptblock] $StartSetup, [switch] $InspectOnly) {
     $state = Get-VcDecision $Contract (& $Inspect)
-    if ($InspectOnly -or $state.state -eq 'unknown-build') { return $state }
+    if ($InspectOnly -or $state.state -eq 'unknown-build' -or $state.localProblems.Count) { return $state }
     if ($state.state -eq 'runtime-required') {
         $installer = & $ChooseInstaller $Contract
         if (-not $installer -or -not (& $Confirm)) { return [pscustomobject]@{state='cancelled'} }
@@ -133,7 +142,7 @@ function Invoke-VcBootstrap {
     if (-not [Environment]::Is64BitProcess) { throw 'runtime-x64-powershell-required' }
     $bundle = $PSScriptRoot
     $contract = Read-VcContract $bundle
-    $inspect = { @(Get-VcInventory $contract) }
+    $inspect = { @(Get-VcInventory $contract $bundle) }
     $choose = {
         param($c)
         Write-Host "FUZE needs Microsoft Visual C++ x64 $($c.minimumVersion) or newer."
@@ -175,6 +184,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $result | ConvertTo-Json -Depth 5
         if (-not $CheckOnly) {
             if ($result.state -eq 'unknown-build') { Write-Host 'This older build has no verified runtime record. Use a newer original ZIP; no version was inferred.' }
+            if ($result.localProblems.Count) { Write-Host "Replace the original FUZE bundle. Installing the system runtime will not fix these app-local DLLs: $($result.localProblems -join ', ')" }
             if ($result.state -eq 'restart-required') { Write-Host 'Windows restart is required. Restart when convenient, then run this original ZIP entry again.' }
             if (-not ($LaunchThisBuild -and $result.state -eq 'setup-returned' -and $result.exitCode -eq 0)) { $null = Read-Host 'Press Enter to close' }
         }

@@ -1,6 +1,6 @@
 //! Selection screen evidence from bounded pixel samples, without OCR or encoding.
 use crate::{
-    titles::{four_center, regions, Atlas, Region},
+    titles::{four_center, regions, ui_viewport, Atlas, Region},
     CardSlots, Layout,
 };
 
@@ -16,11 +16,13 @@ pub enum Evidence {
 
 pub fn buttons(width: u32, height: u32) -> Result<[Region; 3], &'static str> {
     regions(width, height)?;
+    let (origin_x, ui_w, ui_h) = ui_viewport(width, height);
+    let origin_y = (height as f64 - ui_h) / 2.;
     Ok(std::array::from_fn(|i| Region {
-        x: ((0.2305 + i as f64 * 0.1855 + 0.168 * 0.56) * width as f64).round() as u32,
-        y: (0.63 * height as f64).round() as u32,
-        width: (0.168 * 0.34 * width as f64).round().max(1.) as u32,
-        height: (0.045 * height as f64).round().max(1.) as u32,
+        x: (origin_x + (0.2305 + i as f64 * 0.1855 + 0.168 * 0.56) * ui_w).round() as u32,
+        y: (origin_y + 0.63 * ui_h).round() as u32,
+        width: (0.168 * 0.34 * ui_w).round().max(1.) as u32,
+        height: (0.045 * ui_h).round().max(1.) as u32,
     }))
 }
 
@@ -30,15 +32,17 @@ pub fn buttons_for(
     layout: Layout,
 ) -> Result<CardSlots<Region>, &'static str> {
     let ordinary = buttons(width, height)?;
+    let (origin_x, ui_w, ui_h) = ui_viewport(width, height);
+    let origin_y = (height as f64 - ui_h) / 2.;
     Ok(match layout {
         Layout::Three => ordinary.into(),
         Layout::Four => CardSlots::from_fn(layout, |i| Region {
             // The center of each reroll is four pixels right of its card at 1080p.
             // Sample the straight middle of the border, away from rounded corners.
-            x: ((four_center(i) + (4. - 21.) / 1920.) * width as f64).round() as u32,
-            y: (728. / 1080. * height as f64).round() as u32,
-            width: (42. / 1920. * width as f64).round() as u32,
-            height: (60. / 1080. * height as f64).round() as u32,
+            x: (origin_x + (four_center(i) + (4. - 21.) / 1920.) * ui_w).round() as u32,
+            y: (origin_y + 728. / 1080. * ui_h).round() as u32,
+            width: (42. / 1920. * ui_w).round() as u32,
+            height: (60. / 1080. * ui_h).round() as u32,
         }),
     })
 }
@@ -197,6 +201,32 @@ pub fn classify(titles: &Atlas<'_>, buttons: &Atlas<'_>) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_button_layouts_follow_the_centered_viewport() {
+        for ((w, h), (x, y)) in [
+            ((3440, 1440), (440, 0)),
+            ((5120, 1440), (1280, 0)),
+            ((2560, 1600), (0, 80)),
+        ] {
+            let shift = |r: Region| Region {
+                x: r.x + x,
+                y: r.y + y,
+                ..r
+            };
+            assert_eq!(
+                buttons(w, h).unwrap(),
+                buttons(2560, 1440).unwrap().map(shift)
+            );
+            for layout in [Layout::Three, Layout::Four] {
+                assert_eq!(
+                    buttons_for(w, h, layout).unwrap(),
+                    buttons_for(2560, 1440, layout).unwrap().map(shift)
+                );
+            }
+        }
+    }
+
     #[test]
     fn three_titles_without_buttons_only_admit_the_skill_probe() {
         let (w, h) = (120, 48);

@@ -90,11 +90,18 @@ impl Observer {
 }
 impl Drop for Observer {
     fn drop(&mut self) {
-        unsafe {
-            PostThreadMessageW(self.id, WM_QUIT, 0, 0);
+        let mut posted = false;
+        for _ in 0..5 {
+            if unsafe { PostThreadMessageW(self.id, WM_QUIT, 0, 0) } != 0 {
+                posted = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if posted || thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }

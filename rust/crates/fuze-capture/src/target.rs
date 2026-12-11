@@ -9,6 +9,18 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::*,
 };
 type Result<T> = std::result::Result<T, &'static str>;
+/// Verified physical client-area geometry of the League game window.
+/// Supports primary, secondary, negative-coordinate, borderless, and windowed layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientViewport {
+    pub hwnd: isize,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub foreground: bool,
+}
+
 pub struct GameWindow {
     hwnd: isize,
     pid: u32,
@@ -22,6 +34,36 @@ impl Drop for GameWindow {
     }
 }
 impl GameWindow {
+    /// Verified client-area coordinates in physical virtual-screen pixels across any monitor
+    /// (including secondary/negative-coordinate displays and windowed mode).
+    pub fn client_viewport(&self) -> Option<ClientViewport> {
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        unsafe {
+            if !self.valid() || self.minimized() {
+                return None;
+            }
+            let mut rect: RECT = zeroed();
+            let mut origin = POINT { x: 0, y: 0 };
+            if GetClientRect(self.hwnd as HWND, &mut rect) == 0
+                || ClientToScreen(self.hwnd as HWND, &mut origin) == 0
+            {
+                return None;
+            }
+            let width = u32::try_from(rect.right - rect.left).ok()?;
+            let height = u32::try_from(rect.bottom - rect.top).ok()?;
+            if width < 640 || height < 480 {
+                return None;
+            }
+            Some(ClientViewport {
+                hwnd: self.hwnd,
+                left: origin.x,
+                top: origin.y,
+                width,
+                height,
+                foreground: self.foreground(),
+            })
+        }
+    }
     /// Metadata for passive click correlation with the existing primary-screen capture.
     /// A moved/windowed game must not be matched against the desktop's fixed card coordinates.
     pub fn primary_client(&self) -> Option<(isize, u32, u32)> {

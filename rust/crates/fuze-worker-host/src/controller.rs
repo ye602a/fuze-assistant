@@ -46,16 +46,26 @@ pub enum GrabOutcome {
     Stopped = 4,
     Acquired = 5,
 }
-/// One lobby request: cancellation and its terminal result stay available to the UI.
+const BENCH_GRAB_DEADLINE: Duration = Duration::from_secs(15);
+const BENCH_CONFIRM_POLLS: u8 = 4;
+
+/// One lobby request: cancellation, bounded deadline, error backoff, and read-only
+/// post-acceptance confirmation stay self-contained without spamming LCU.
 pub struct BenchGrab {
     active: AtomicBool,
     outcome: AtomicU8,
+    started: Instant,
+    error_streak: AtomicU8,
+    confirm_remaining: AtomicU8,
 }
 impl BenchGrab {
     fn new() -> Self {
         Self {
             active: AtomicBool::new(true),
             outcome: AtomicU8::new(0),
+            started: Instant::now(),
+            error_streak: AtomicU8::new(0),
+            confirm_remaining: AtomicU8::new(0),
         }
     }
     pub fn outcome(&self) -> GrabOutcome {
@@ -67,25 +77,55 @@ impl BenchGrab {
             _ => GrabOutcome::Stopped,
         }
     }
-    /// A retry always re-enters grab_bench, which re-reads the phase and target ID.
+    fn read_only_confirm(&self) -> bool {
+        self.confirm_remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+    }
+    fn expired(&self) -> bool {
+        self.started.elapsed() >= BENCH_GRAB_DEADLINE
+    }
+    /// A retry always re-enters grab_bench (or read-only confirmation right after Accepted).
     fn apply_result(&self, result: fuze_lcu::Result<fuze_lcu::bench::Attempt>) -> Option<Duration> {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
         use fuze_lcu::bench::Attempt;
         match result {
-            Ok(Attempt::Retry) | Err(_) => return Some(Duration::from_millis(125)),
+            Ok(Attempt::Acquired) => {
+                self.finish(GrabOutcome::Acquired);
+                return None;
+            }
+            Ok(Attempt::Stop) => {
+                self.finish(GrabOutcome::Unavailable);
+                return None;
+            }
+            _ if self.expired() => {
+                self.finish(GrabOutcome::Unavailable);
+                return None;
+            }
             Ok(Attempt::Accepted) => {
-                // Acceptance is not ownership. Keep checking the target until observed.
+                // Acceptance is not ownership. Switch to read-only polling first so we do not
+                // spam duplicate swap POSTs while LCU commits the champion change.
+                self.error_streak.store(0, Ordering::Release);
+                self.confirm_remaining
+                    .store(BENCH_CONFIRM_POLLS, Ordering::Release);
                 let _ = self
                     .outcome
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+                return Some(Duration::from_millis(150));
+            }
+            Ok(Attempt::Retry) => {
+                self.error_streak.store(0, Ordering::Release);
                 return Some(Duration::from_millis(125));
             }
-            Ok(Attempt::Acquired) => self.finish(GrabOutcome::Acquired),
-            Ok(Attempt::Stop) => self.finish(GrabOutcome::Unavailable),
+            Err(_) => {
+                // Exponential backoff on transport / rate-limit errors (125 -> 250 -> 500 -> 1000 ms).
+                let streak = self.error_streak.fetch_add(1, Ordering::AcqRel).min(3);
+                let ms = 125u64 << streak;
+                return Some(Duration::from_millis(ms));
+            }
         }
-        None
     }
     fn finish(&self, outcome: GrabOutcome) {
         let _ = self
@@ -328,7 +368,7 @@ impl Monitor {
         if latest.updated.elapsed() >= Duration::from_secs(8)
             || !matches!(
                 latest.state,
-                fuze_lcu::reconnect::State::Connected(Phase::InProgress)
+                fuze_lcu::reconnect::State::Connected(Phase::Loading | Phase::InProgress)
             )
         {
             return None;
@@ -475,10 +515,12 @@ impl Monitor {
                         s.grab.clone()
                     });
                     if let Some(g) = grab {
-                        if let Some(delay) =
-                            g.task
-                                .apply_result(client.grab_bench(g.game, g.hero, &g.task.active))
-                        {
+                        let attempt = if g.task.read_only_confirm() {
+                            client.check_bench_grab(g.game, g.hero)
+                        } else {
+                            client.grab_bench(g.game, g.hero, &g.task.active)
+                        };
+                        if let Some(delay) = g.task.apply_result(attempt) {
                             thread::park_timeout(delay);
                             continue;
                         }
@@ -675,6 +717,7 @@ pub struct Controller {
     analysis_ms: Option<f64>,
     recent: Option<std::sync::Arc<fuze_contract::CardSlots<fuze_contract::Slot>>>,
     level_reader: Option<crate::live_level::Reader>,
+    enemies: Arc<Vec<String>>,
     records: crate::local_records::Journal,
     last_frame: Option<Instant>,
     last_error: Option<&'static str>,
@@ -711,6 +754,15 @@ impl Controller {
     }
     pub fn unbound_records(&self) -> crate::local_records::UnboundSnapshot {
         self.records.unbound_recent()
+    }
+    pub(crate) fn enemies(&self) -> Arc<Vec<String>> {
+        self.enemies.clone()
+    }
+    fn update_enemies(&mut self, enemies: Vec<String>) {
+        // A partial poll cannot shrink the known roster within this match.
+        if enemies.len() >= self.enemies.len() && enemies != *self.enemies {
+            self.enemies = Arc::new(enemies);
+        }
     }
     pub fn status(&self) -> PipelineStatus {
         PipelineStatus {
@@ -750,11 +802,14 @@ impl Controller {
             error: self.last_error,
             worker_cause: self.last_worker_cause,
             frame_age: self.last_frame.map(|t| t.elapsed().as_secs()),
-            level: self
-                .level_reader
-                .as_ref()
-                .and_then(|r| r.sample())
-                .map(|s| s.0),
+            level: if self.config.level_gate {
+                self.level_reader
+                    .as_ref()
+                    .and_then(|r| r.sample())
+                    .map(|s| s.0)
+            } else {
+                None
+            },
         }
     }
     fn finish_capture_tick(&mut self, fresh_frame: bool) {
@@ -833,6 +888,7 @@ impl Controller {
             analysis_ms: None,
             recent: None,
             level_reader: None,
+            enemies: Arc::default(),
             records: Default::default(),
             config,
             last_frame: None,
@@ -845,11 +901,17 @@ impl Controller {
         }
     }
     fn clear(&mut self) {
-        self.recent_tiers = Default::default();
-        self.recent = None;
         if let Some(reader) = &self.level_reader {
             reader.enable(false);
         }
+        if !self.enemies.is_empty() {
+            self.enemies = Arc::default();
+        }
+        self.clear_pipeline();
+    }
+    fn clear_pipeline(&mut self) {
+        self.recent_tiers = Default::default();
+        self.recent = None;
         self.records.finish();
         self.last_frame = None;
         if let Some(p) = self.pipeline.take() {
@@ -906,6 +968,23 @@ impl Controller {
             return Ok(());
         };
         self.gate_context = Some(context);
+        let live = if review.is_none() && context.phase == Phase::InProgress {
+            if self.level_reader.is_none() {
+                self.level_reader = crate::live_level::Reader::start().ok();
+            }
+            self.level_reader.as_ref().and_then(|reader| {
+                reader.enable(true);
+                reader.state()
+            })
+        } else {
+            None
+        };
+        let (level, dead) = if let Some((state, at)) = live {
+            self.update_enemies(state.enemies);
+            (Some((state.level, at)), state.dead)
+        } else {
+            (None, None)
+        };
         let now = self.epoch.elapsed().as_millis() as u64;
         let locale = self.config.locale.or_else(|| {
             detected_locale.map(|l| match l {
@@ -976,16 +1055,10 @@ impl Controller {
             if phase != Phase::InProgress {
                 return Ok(());
             }
-            if review.is_none() && self.config.level_gate && self.level_reader.is_none() {
-                self.level_reader = crate::live_level::Reader::start().ok();
-            }
-            let sample = if let Some(inputs) = review.as_ref() {
-                inputs.level
+            let sample = if self.config.level_gate {
+                review.as_ref().map_or(level, |inputs| inputs.level)
             } else {
-                self.level_reader.as_ref().and_then(|r| {
-                    r.enable(self.config.level_gate);
-                    r.sample()
-                })
+                None
             };
             let pipeline = self.pipeline.as_mut().ok_or("pipeline-missing")?;
             if !pipeline.has_capture() {
@@ -998,12 +1071,7 @@ impl Controller {
                     pipeline.capture_screen()?;
                 }
             }
-            if review.is_none() {
-                let dead = self
-                    .level_reader
-                    .as_ref()
-                    .and_then(|r| r.state())
-                    .and_then(|(s, _)| s.dead);
+            if review.is_none() && self.config.level_gate {
                 pipeline.life_sample(dead);
             }
             if let Some((level, at)) = sample {
@@ -1073,7 +1141,7 @@ impl Controller {
                     self.retry.fail(now);
                 }
                 if !keep_capture_worker(error) {
-                    self.clear();
+                    self.clear_pipeline();
                 }
                 Err(error)
             }
@@ -1089,6 +1157,72 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_enemies_update_with_level_gate_off_and_clear_on_leaving_the_match() {
+        let fixture = crate::preferences::locale_tests::Fixture::new();
+        let mut config = fixture.config();
+        config.level_gate = false;
+        let monitor = Monitor::review();
+        let context = fuze_lcu::context::parse(
+            Phase::InProgress,
+            br#"{"phase":"InProgress","gameData":{"queue":{"id":2400},"gameId":1,"teamOne":[{"summonerId":7,"championId":81}],"teamTwo":[]}}"#,
+            br#"{"summonerId":7}"#,
+        ).unwrap();
+        monitor.review_publish(context);
+        let mut controller = Controller::new(config);
+        controller.level_reader = Some(
+            crate::live_level::Reader::with_source(Box::new(|| {
+                Some(fuze_lcu::transport::LiveState {
+                    level: 7,
+                    enemies: vec!["Soraka".into()],
+                    ..Default::default()
+                })
+            }))
+            .unwrap(),
+        );
+        // Exercise live polling during capture backoff without opening a game or window.
+        controller.revision = monitor.latest.lock().unwrap().revision;
+        controller.retry.next = u64::MAX;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while controller.enemies().is_empty() {
+            controller.tick(&monitor).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "live enemy sample did not arrive"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(controller.enemies().as_slice(), ["Soraka"]);
+        assert_eq!(controller.status().level, None);
+
+        monitor.review_publish(Context::idle(Phase::PostGame));
+        controller.tick(&monitor).unwrap();
+        assert!(controller.enemies().is_empty());
+        assert!(controller.level_reader.as_ref().unwrap().state().is_none());
+    }
+
+    #[test]
+    fn fresh_loading_session_exposes_only_the_confirmed_local_champion() {
+        let monitor = Monitor::review();
+        let context = |queue, champion| {
+            let flow = format!(
+                r#"{{"phase":"GameStart","gameData":{{"queue":{{"id":{queue}}},"teamOne":[{{"summonerId":8,"championId":82}},{{"summonerId":7,"championId":{champion}}}],"teamTwo":[]}}}}"#
+            );
+            fuze_lcu::context::parse(Phase::Loading, flow.as_bytes(), br#"{"summonerId":7}"#)
+                .unwrap()
+        };
+        monitor.review_publish(context(2400, 43));
+        assert_eq!(monitor.playing_champion(), Some(43));
+        assert_eq!(context(2400, 43).observed_game_id(), None);
+        monitor.latest.lock().unwrap().updated = Instant::now() - Duration::from_secs(9);
+        assert_eq!(monitor.playing_champion(), None);
+        monitor.review_publish(context(2400, 0));
+        assert_eq!(monitor.playing_champion(), None);
+        monitor.review_publish(context(0, 43));
+        assert_eq!(monitor.playing_champion(), None);
+    }
+
     #[test]
     fn suspended_closed_window_survives_reconfiguration_only_for_the_same_game_and_hero() {
         let config = Config {
@@ -1116,6 +1250,12 @@ mod tests {
         gate.screen_closed();
         let closed = gate.closed_window().unwrap();
         let mut controller = Controller::new(config.clone());
+        controller.update_enemies(vec!["Sona".into(), "Soraka".into()]);
+        let enemies = controller.enemies();
+        controller.update_enemies(Vec::new());
+        controller.update_enemies(vec!["Soraka".into()]);
+        controller.clear_pipeline();
+        assert!(Arc::ptr_eq(&enemies, &controller.enemies()));
         controller.last_error = Some("worker-recovered-use-next-frame");
         controller.last_worker_cause = Some("worker-inference-failed");
         controller.retry.fail(0);
@@ -1139,6 +1279,7 @@ mod tests {
         let picked = Arc::new(vec![(1004, "已选符文".into())]);
         controller.pick_resume = Some((context(8, 1), picked.clone()));
         controller.suspend();
+        assert!(controller.enemies().is_empty());
         assert_eq!(controller.status().error, None);
         assert_eq!(controller.status().worker_cause, None);
         controller.reconfigure(config);
@@ -1195,32 +1336,43 @@ mod tests {
     fn bench_grab_retries_errors_and_acceptance_until_observed_success_or_cancel() {
         use fuze_lcu::{bench::Attempt, Error};
         let task = BenchGrab::new();
-        for _ in 0..80 {
-            for response in [
-                Ok(Attempt::Retry),
-                Err(Error::Transport),
-                Err(Error::Discovery),
-                Err(Error::Unauthorized),
-                Err(Error::NotFound),
-                Err(Error::HttpStatus),
-                Err(Error::InvalidPhase),
-            ] {
-                assert_eq!(
-                    task.apply_result(response),
-                    Some(Duration::from_millis(125))
-                );
-                assert_eq!(task.outcome(), GrabOutcome::Running);
-                assert!(task.active.load(Ordering::Acquire));
-            }
-        }
-        for _ in 0..40 {
+        // Normal retry stays fast at 125ms.
+        assert_eq!(
+            task.apply_result(Ok(Attempt::Retry)),
+            Some(Duration::from_millis(125))
+        );
+        // Consecutive transport errors back off exponentially and cap at 1000ms.
+        for (err, expected_ms) in [
+            (Error::Transport, 125),
+            (Error::Discovery, 250),
+            (Error::Unauthorized, 500),
+            (Error::NotFound, 1000),
+            (Error::HttpStatus, 1000),
+            (Error::InvalidPhase, 1000),
+        ] {
             assert_eq!(
-                task.apply_result(Ok(Attempt::Accepted)),
-                Some(Duration::from_millis(125))
+                task.apply_result(Err(err)),
+                Some(Duration::from_millis(expected_ms))
             );
-            assert_eq!(task.outcome(), GrabOutcome::Requested);
+            assert_eq!(task.outcome(), GrabOutcome::Running);
             assert!(task.active.load(Ordering::Acquire));
         }
+        // A clean retry resets the backoff streak.
+        assert_eq!(
+            task.apply_result(Ok(Attempt::Retry)),
+            Some(Duration::from_millis(125))
+        );
+        // Accepted transitions to Requested and arms read-only confirmation polls.
+        assert_eq!(
+            task.apply_result(Ok(Attempt::Accepted)),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(task.outcome(), GrabOutcome::Requested);
+        assert!(task.active.load(Ordering::Acquire));
+        for _ in 0..BENCH_CONFIRM_POLLS {
+            assert!(task.read_only_confirm());
+        }
+        assert!(!task.read_only_confirm());
         assert_eq!(task.apply_result(Ok(Attempt::Acquired)), None);
         assert_eq!(task.outcome(), GrabOutcome::Acquired);
         assert_eq!(task.apply_result(Ok(Attempt::Retry)), None);

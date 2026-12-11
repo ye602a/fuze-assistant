@@ -7,6 +7,13 @@ fn run() -> Result<(), &'static str> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() {
         let exe = std::env::current_exe().map_err(|_| "config-path")?;
+        let slint_exe = exe.with_file_name("FUZE.exe");
+        if slint_exe.is_file() {
+            std::process::Command::new(&slint_exe)
+                .spawn()
+                .map_err(|_| "desktop-launch")?;
+            return Ok(());
+        }
         args = vec![
             "--desktop".into(),
             exe.with_file_name("preview.json")

@@ -5,6 +5,119 @@ use std::{cmp::Ordering, collections::BTreeMap};
 /// Product conservatism, separate from the 200-game display annotation.
 pub const MIN_COMPARISON_SAMPLES: u64 = 500;
 pub const MIN_DIFFERENCE: f64 = 0.02;
+/// Empirical Bayes pseudo-count for smoothing small-sample win rates toward prior.
+pub const PRIOR_GAMES: f64 = 100.0;
+/// Minimum sample for tier, reroll and advisory-only evidence.
+pub const MIN_STATISTICAL_SAMPLES: u64 = 200;
+/// Minimum shrunk win-rate advantage for an unmatched confirmed combo.
+pub const MIN_SINGLE_COMBO_MARGIN: f64 = 0.03;
+
+/// Empirical Bayes (Beta-Binomial) shrunk win rate toward `prior`.
+/// Smoothly pulls small-sample rates toward the baseline without inventing wins.
+pub fn shrunk_rate(rate: Rate, prior: f64) -> Option<f64> {
+    if !valid_rate(rate) || !prior.is_finite() || !(0.0..=1.0).contains(&prior) {
+        return None;
+    }
+    let n = rate.games? as f64;
+    Some((rate.value * n + prior * PRIOR_GAMES) / (n + PRIOR_GAMES))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    S,
+    A,
+    B,
+    C,
+}
+impl Tier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::S => "S",
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+        }
+    }
+    /// Map a validated score or baseline delta to a tier. Use [evaluate_tiers] for offers.
+    pub fn classify(score: Option<f64>, delta_points: Option<f64>) -> Option<Self> {
+        if let Some(s) = score.filter(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+            return Some(
+                if s >= 0.80 || delta_points.is_some_and(|d| d >= 3.5 && s >= 0.65) {
+                    Self::S
+                } else if s >= 0.55 || delta_points.is_some_and(|d| d >= 1.0 && s >= 0.40) {
+                    Self::A
+                } else if s >= 0.25 {
+                    Self::B
+                } else {
+                    Self::C
+                },
+            );
+        }
+        let d = delta_points?;
+        Some(if d >= 3.0 {
+            Self::S
+        } else if d >= 0.5 {
+            Self::A
+        } else if d >= -2.5 {
+            Self::B
+        } else {
+            Self::C
+        })
+    }
+}
+
+/// Evaluate tiers only for identified, distinct offers with enough games per rated card.
+pub fn evaluate_tiers<const N: usize>(
+    cards: &[Candidate; N],
+    delta_points: [Option<f64>; N],
+) -> [Option<Tier>; N] {
+    if !distinct_offer(cards) {
+        return [None; N];
+    }
+    std::array::from_fn(|i| {
+        cards[i].overall.filter(|rate| sample_eligible(*rate))?;
+        Tier::classify(
+            source_score(&cards[i]),
+            delta_points[i].filter(|d| d.is_finite()),
+        )
+    })
+}
+
+/// Suggest burning a reroll when every offered card is clearly weak relative to
+/// the champion's baseline and none unlocks a strong confirmed synergy.
+pub fn suggest_reroll<const N: usize>(cards: &[Candidate; N], hero_baseline: Option<f64>) -> bool {
+    if !distinct_offer(cards) {
+        return false;
+    }
+    let Some(baseline) = hero_baseline.filter(|b| b.is_finite() && (0.0..=1.0).contains(b)) else {
+        return false;
+    };
+    for c in cards {
+        // Never recommend rerolling if any card has a strong confirmed combo above baseline.
+        let has_strong_combo = c.current.iter().any(|row| {
+            prerequisite_key(row, c.id).is_some()
+                && row.rate.games.is_some_and(|n| n >= MIN_STATISTICAL_SAMPLES)
+                && shrunk_rate(row.rate, baseline).is_some_and(|s| s >= baseline + 0.01)
+        });
+        if has_strong_combo {
+            return false;
+        }
+        // Any high-ranking score vetoes a blanket reroll prompt.
+        if source_score(c).is_some_and(|s| s >= 0.45) {
+            return false;
+        }
+        let Some(overall) = c.overall.filter(|r| sample_eligible(*r)) else {
+            return false;
+        };
+        let Some(adj) = shrunk_rate(overall, baseline) else {
+            return false;
+        };
+        if adj > baseline - 0.025 {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Combination {
@@ -178,8 +291,18 @@ struct Edge {
 fn valid_rate(rate: Rate) -> bool {
     rate.value.is_finite()
         && (0.0..=1.0).contains(&rate.value)
-        && rate.games != Some(0)
-        && !rate.wins.is_some_and(|w| rate.games.is_some_and(|n| w > n))
+        && rate
+            .games
+            .is_some_and(|n| n > 0 && rate.wins.is_none_or(|w| w <= n))
+}
+fn sample_eligible(rate: Rate) -> bool {
+    valid_rate(rate) && rate.games.is_some_and(|n| n >= MIN_STATISTICAL_SAMPLES)
+}
+fn distinct_offer(cards: &[Candidate]) -> bool {
+    !cards.is_empty()
+        && cards.iter().enumerate().all(|(i, c)| {
+            candidate_id(c).is_some() && cards[..i].iter().all(|prior| prior.id != c.id)
+        })
 }
 fn supported(rate: Rate) -> bool {
     valid_rate(rate) && rate.games.is_some_and(|n| n >= MIN_COMPARISON_SAMPLES)
@@ -250,6 +373,41 @@ fn combination_order(
     (direction.zip(chosen.map(|c| c.0)), false)
 }
 
+/// An unmatched combo can flag an option, but the opponent's overall rate is
+/// drawn from a different population and cannot decide the pair.
+fn single_sided_combo_advice(
+    a_card: &Candidate,
+    b_card: &Candidate,
+    a_groups: &CombinationGroups,
+    b_groups: &CombinationGroups,
+) -> Option<Ordering> {
+    let best_single = |groups: &CombinationGroups, other: &CombinationGroups| {
+        groups
+            .iter()
+            .filter(|(key, _)| !other.contains_key(*key))
+            .flat_map(|(_, rates)| rates)
+            .copied()
+            .filter(|rate| sample_eligible(*rate))
+            .filter_map(|rate| shrunk_rate(rate, 0.50))
+            .max_by(f64::total_cmp)
+    };
+    let clears_margin = |combo: f64, own: &Candidate, other: &Candidate| {
+        let overall = |card: &Candidate| {
+            shrunk_rate(card.overall.filter(|rate| sample_eligible(*rate))?, 0.50)
+        };
+        overall(other).is_some_and(|rate| combo - rate >= MIN_SINGLE_COMBO_MARGIN)
+            && overall(own).is_none_or(|rate| combo - rate >= 0.01)
+    };
+    match (
+        best_single(a_groups, b_groups),
+        best_single(b_groups, a_groups),
+    ) {
+        (Some(combo), None) if clears_margin(combo, a_card, b_card) => Some(Ordering::Greater),
+        (None, Some(combo)) if clears_margin(combo, b_card, a_card) => Some(Ordering::Less),
+        _ => None,
+    }
+}
+
 fn stage_order(a: &Candidate, b: &Candidate) -> (Option<std::cmp::Ordering>, bool) {
     stage_contrast(a, b).map_or((None, false), |contrast| {
         (contrast.consistent_order(), contrast.is_reversal())
@@ -257,8 +415,11 @@ fn stage_order(a: &Candidate, b: &Candidate) -> (Option<std::cmp::Ordering>, boo
 }
 
 fn source_order(a: &Candidate, b: &Candidate) -> Option<Ordering> {
-    let order = source_score(a)?.total_cmp(&source_score(b)?);
-    (order != Ordering::Equal).then_some(order)
+    if let (Some(sa), Some(sb)) = (source_score(a), source_score(b)) {
+        let order = sa.total_cmp(&sb);
+        return (order != Ordering::Equal).then_some(order);
+    }
+    None
 }
 
 fn edge(i: usize, j: usize, order: Ordering, basis: Basis) -> Edge {
@@ -292,7 +453,7 @@ fn specificity(basis: &Basis) -> (u8, usize) {
     match basis {
         Basis::Overall => (0, 0),
         Basis::Stages => (1, 0),
-        Basis::Combo(ids) => (2, ids.len()),
+        Basis::Combo(ids) => (3, ids.len()),
     }
 }
 
@@ -350,8 +511,8 @@ pub fn decide<const N: usize>(cards: &[Candidate; N]) -> [Decision; N] {
             },
         }
     });
-    let complete = cards.iter().all(|c| candidate_id(c).is_some())
-        && (0..N).all(|i| (i + 1..N).all(|j| cards[i].id != cards[j].id));
+    let complete = distinct_offer(cards);
+    let mut conditional = [false; N];
     let mut edges = Vec::new();
     let mut source_edges = Vec::new();
     let mut conflict = false;
@@ -373,6 +534,13 @@ pub fn decide<const N: usize>(cards: &[Candidate; N]) -> [Decision; N] {
             }
             let (combo, contradicted) = combination_order(&groups[i], &groups[j]);
             conflict |= contradicted;
+            if complete && !contradicted && combo.is_none() {
+                match single_sided_combo_advice(&cards[i], &cards[j], &groups[i], &groups[j]) {
+                    Some(Ordering::Greater) => conditional[i] = true,
+                    Some(Ordering::Less) => conditional[j] = true,
+                    _ => (),
+                }
+            }
             let source = source_order(&cards[i], &cards[j]);
             if let Some(order) = source {
                 source_edges.push(edge(i, j, order, Basis::Overall));
@@ -392,7 +560,9 @@ pub fn decide<const N: usize>(cards: &[Candidate; N]) -> [Decision; N] {
         edges = source_edges;
     }
     let winner = (0..N).find(|i| {
-        complete && (0..N).all(|j| j == *i || edges.iter().any(|e| e.winner == *i && e.loser == j))
+        complete
+            && N > 1
+            && (0..N).all(|j| j == *i || edges.iter().any(|e| e.winner == *i && e.loser == j))
     });
     if let Some(winner) = winner {
         let explaining = edges
@@ -453,6 +623,14 @@ pub fn decide<const N: usize>(cards: &[Candidate; N]) -> [Decision; N] {
                 } else {
                     Reason::MissingEvidence
                 };
+            }
+        }
+    }
+    if !conflict {
+        for (decision, advisory) in out.iter_mut().zip(conditional) {
+            if advisory && decision.choice == Choice::Optional {
+                decision.choice = Choice::Conditional;
+                decision.reason = Reason::MissingEvidence;
             }
         }
     }
@@ -717,25 +895,113 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_different_combo_prerequisites_are_neutral() {
+    fn missing_or_different_combo_prerequisites_and_single_sided_strong_combos() {
+        // Different prerequisites on both sides remain neutral (no cherry-picking).
         let mut cards = cards();
         cards[0].current = vec![row(&[90], 0.4)];
         cards[1].current = vec![row(&[91], 0.9)];
         let result = decide(&cards);
         assert_eq!(preferred(&result), Some(1));
         no_negative(&result);
+
+        // Low-sample single-sided combo (< MIN_STATISTICAL_SAMPLES) does not override.
+        cards[0].current.clear();
         cards[1].current = vec![Combination {
             required: vec![90],
-            rate: rate(0.9, 499),
+            rate: rate(0.9, MIN_STATISTICAL_SAMPLES - 1),
         }];
         let result = decide(&cards);
         assert_eq!(preferred(&result), Some(1));
         no_negative(&result);
-        cards[0].current.clear();
-        cards[1].current[0].rate = rate(0.9, 10_000);
-        let result = decide(&cards);
-        assert_eq!(preferred(&result), Some(1));
+
+        // A strong one-sided combo can be advertised without changing the preferred card.
+        let mut readme_case = [
+            Candidate {
+                id: Some(1),
+                score: Some(0.62),
+                overall: Some(rate(0.52, 1088)),
+                current: vec![Combination {
+                    required: vec![90],
+                    rate: rate(0.62, 532),
+                }],
+                ..Default::default()
+            },
+            Candidate {
+                id: Some(2),
+                score: Some(0.72),
+                overall: Some(rate(0.53, 199)),
+                ..Default::default()
+            },
+            Candidate {
+                id: Some(3),
+                score: Some(0.82),
+                overall: Some(rate(0.54, 1088)),
+                ..Default::default()
+            },
+        ];
+        // Make both opponents eligible for the advisory comparison.
+        readme_case[1].overall = Some(rate(0.53, 300));
+        let result = decide(&readme_case);
+        assert_eq!(preferred(&result), Some(3));
+        assert_eq!(result[0].choice, Choice::Conditional);
         no_negative(&result);
+
+        // Only both sides' supported evidence under the same prerequisite can override.
+        readme_case[1].current = vec![row(&[90], 0.44)];
+        readme_case[2].current = vec![row(&[90], 0.45)];
+        assert_eq!(preferred(&decide(&readme_case)), Some(1));
+    }
+
+    #[test]
+    fn empirical_bayes_shrinkage_tier_and_reroll_suggestion() {
+        // Small sample shrinks strongly toward baseline; large sample stays close to observed rate.
+        let small = shrunk_rate(rate(0.70, 50), 0.50).unwrap();
+        let large = shrunk_rate(rate(0.70, 5000), 0.50).unwrap();
+        assert!(small > 0.55 && small < 0.58);
+        assert!(large > 0.69 && large < 0.70);
+
+        assert_eq!(Tier::classify(Some(0.85), Some(2.0)), Some(Tier::S));
+        assert_eq!(Tier::classify(Some(0.60), Some(0.0)), Some(Tier::A));
+        assert_eq!(Tier::classify(Some(0.30), Some(-1.0)), Some(Tier::B));
+        assert_eq!(Tier::classify(Some(0.10), Some(-4.0)), Some(Tier::C));
+
+        let weak = std::array::from_fn::<_, 3, _>(|i| Candidate {
+            id: Some(i as u32 + 1),
+            score: Some(0.20),
+            overall: Some(rate(0.49, 1000)),
+            ..Default::default()
+        });
+        assert!(suggest_reroll(&weak, Some(0.55)));
+        let mut with_strong_card = weak.clone();
+        with_strong_card[2].overall = Some(rate(0.56, 1000));
+        assert!(!suggest_reroll(&with_strong_card, Some(0.55)));
+        let mut with_strong_combo = weak;
+        with_strong_combo[0].current = vec![Combination {
+            required: vec![99],
+            rate: rate(0.61, 400),
+        }];
+        assert!(!suggest_reroll(&with_strong_combo, Some(0.55)));
+    }
+
+    #[test]
+    fn reroll_and_tier_require_known_samples_and_distinct_candidates() {
+        let mut cards = std::array::from_fn::<_, 3, _>(|i| Candidate {
+            id: Some(i as u32 + 1),
+            score: Some(0.20),
+            overall: Some(rate(0.40, 200)),
+            ..Default::default()
+        });
+        assert!(suggest_reroll(&cards, Some(0.55)));
+        assert_eq!(evaluate_tiers(&cards, [None; 3]), [Some(Tier::C); 3]);
+        for games in [None, Some(199)] {
+            cards[0].overall.as_mut().unwrap().games = games;
+            assert!(!suggest_reroll(&cards, Some(0.55)));
+            assert_eq!(evaluate_tiers(&cards, [Some(4.0); 3])[0], None);
+        }
+        cards[0].overall = Some(rate(0.40, 200));
+        cards[0].id = cards[1].id;
+        assert!(!suggest_reroll(&cards, Some(0.55)));
+        assert_eq!(evaluate_tiers(&cards, [None; 3]), [None; 3]);
     }
 
     #[test]

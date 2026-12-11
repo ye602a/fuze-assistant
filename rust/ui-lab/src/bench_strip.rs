@@ -20,6 +20,60 @@ use windows_sys::Win32::{
 };
 
 const STOP_KEY: i32 = 1;
+const PLACE_TIMER: usize = 1;
+
+fn timer_interval_ms(animating: bool) -> u32 {
+    if animating {
+        32
+    } else {
+        80
+    }
+}
+
+unsafe fn valid_client_window(hwnd: HWND) -> Option<(i32, i32, i32)> {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return None;
+    }
+    let mut rect: RECT = zeroed();
+    let mut origin: POINT = zeroed();
+    if GetClientRect(hwnd, &mut rect) == 0
+        || ClientToScreen(hwnd, &mut origin) == 0
+        || rect.right < 640
+        // Allow two extra client pixels for border or DPI rounding.
+        || (i64::from(rect.right) * 9 - i64::from(rect.bottom) * 16).abs()
+            > i64::from(rect.right) / 8 + 32
+    {
+        return None;
+    }
+    Some((origin.x, origin.y, rect.right))
+}
+
+unsafe fn find_ux_window(ux_pid: u32) -> HWND {
+    if ux_pid == 0 {
+        return null_mut();
+    }
+    struct Search {
+        target_pid: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let search = &mut *(lparam as *mut Search);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == search.target_pid && valid_client_window(hwnd).is_some() {
+            search.found = hwnd;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search {
+        target_pid: ux_pid,
+        found: null_mut(),
+    };
+    EnumWindows(Some(enum_cb), (&mut search as *mut Search) as LPARAM);
+    search.found
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -52,7 +106,8 @@ fn arrow_bounds(slots: [u32; 10], hero: u32, width: i32) -> Option<RECT> {
 fn bob(elapsed: Duration) -> i32 {
     (3.0 - 3.0 * (elapsed.as_secs_f64() * std::f64::consts::TAU / 0.9).cos()).round() as i32
 }
-unsafe fn draw_arrow(dc: HDC, bounds: RECT, width: i32, offset: i32) {
+unsafe fn draw_arrow(dc: HDC, paint: &PaintResources, bounds: RECT, offset: i32) {
+    let width = paint.width;
     let x = (bounds.left + bounds.right) / 2;
     let y = scaled(12 + offset, width);
     let points = [
@@ -68,15 +123,11 @@ unsafe fn draw_arrow(dc: HDC, bounds: RECT, width: i32, offset: i32) {
         x: x + scaled(dx.abs(), width) * dx.signum(),
         y: y + scaled(dy, width),
     });
-    let fill = CreateSolidBrush(0x0085a8c8);
-    let border = CreatePen(PS_SOLID, scaled(2, width).max(1), 0x00231a10);
-    let old_fill = SelectObject(dc, fill);
-    let old_border = SelectObject(dc, border);
+    let old_fill = SelectObject(dc, paint.gold);
+    let old_border = SelectObject(dc, paint.arrow_border);
     Polygon(dc, points.as_ptr(), points.len() as i32);
     SelectObject(dc, old_border);
     SelectObject(dc, old_fill);
-    DeleteObject(border);
-    DeleteObject(fill);
 }
 fn hint_rect(width: i32) -> RECT {
     RECT {
@@ -155,7 +206,9 @@ struct State {
     hint: Cell<&'static str>,
     hint_until: Cell<Option<Instant>>,
     motion: Cell<Option<Instant>>,
+    timer_fast: Cell<bool>,
     arrow_offset: Cell<i32>,
+    paint: RefCell<Option<PaintResources>>,
 }
 impl Strip {
     fn new(session: Rc<Session>, lobby: Lobby) -> Result<Self, &'static str> {
@@ -170,7 +223,9 @@ impl Strip {
             hint: Cell::new(""),
             hint_until: Cell::default(),
             motion: Cell::default(),
+            timer_fast: Cell::new(false),
             arrow_offset: Cell::new(0),
+            paint: RefCell::default(),
         });
         unsafe {
             let class = wide("FuzeBenchGrabStrip");
@@ -202,7 +257,7 @@ impl Strip {
             }
             let strip = Self { hwnd, state };
             if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_COLORKEY) == 0
-                || SetTimer(hwnd, 1, 32, None) == 0
+                || SetTimer(hwnd, PLACE_TIMER, timer_interval_ms(false), None) == 0
             {
                 return Err("无法跟随选人窗口");
             }
@@ -219,7 +274,7 @@ impl Strip {
                 self.state.pointer.set(Pointer::default());
                 InvalidateRect(self.hwnd, null(), 0);
             }
-            self.state.feedback(self.hwnd);
+            self.state.place(self.hwnd);
         }
     }
 }
@@ -232,6 +287,14 @@ impl Drop for Strip {
     }
 }
 impl State {
+    unsafe fn sync_timer(&self, hwnd: HWND) {
+        let animating = self.motion.get().is_some();
+        if animating != self.timer_fast.get()
+            && SetTimer(hwnd, PLACE_TIMER, timer_interval_ms(animating), None) != 0
+        {
+            self.timer_fast.set(animating);
+        }
+    }
     unsafe fn repaint(&self, hwnd: HWND) {
         InvalidateRect(hwnd, null(), 0);
         UpdateWindow(hwnd);
@@ -246,6 +309,7 @@ impl State {
         }
         self.pointer.set(Pointer::default());
         self.motion.set(None);
+        self.sync_timer(hwnd);
         self.arrow_offset.set(0);
         self.hint.set("");
         self.hint_until.set(None);
@@ -315,6 +379,7 @@ impl State {
                 && animate != 0
             {
                 self.motion.set(Some(Instant::now()));
+                self.sync_timer(hwnd);
             }
             self.repaint(hwnd);
         } else {
@@ -323,33 +388,45 @@ impl State {
         }
     }
     unsafe fn place(&self, hwnd: HWND) {
+        // Retry a timer change if the previous SetTimer call failed.
+        self.sync_timer(hwnd);
+        let ux_pid = self.lobby.get().ux_pid;
         let fg = GetForegroundWindow();
-        if fg != self.foreground.replace(fg) {
-            let mut pid = 0;
-            GetWindowThreadProcessId(fg, &mut pid);
-            self.anchor
-                .set(if pid != 0 && pid == self.lobby.get().ux_pid {
-                    fg
-                } else {
-                    null_mut()
-                });
+        let mut fg_pid = 0;
+        if !fg.is_null() {
+            GetWindowThreadProcessId(fg, &mut fg_pid);
         }
-        let mut rect: RECT = zeroed();
-        let mut origin: POINT = zeroed();
-        if self.anchor.get().is_null()
-            || GetClientRect(fg, &mut rect) == 0
-            || ClientToScreen(fg, &mut origin) == 0
-            || IsIconic(fg) != 0
-            || rect.right < 640
-            || (rect.right * 9 - rect.bottom * 16).abs() > rect.right / 8
-        {
+        let own_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+        let target_anchor = if fg_pid != 0 && fg_pid == ux_pid {
+            fg
+        } else if fg_pid == own_pid {
+            // Keep the grab strip visible when FUZE's own Champ Select window holds focus,
+            // only reusing the cached anchor if it still belongs to the active UX process.
+            let existing = self.anchor.get();
+            let mut existing_pid = 0;
+            if !existing.is_null() {
+                GetWindowThreadProcessId(existing, &mut existing_pid);
+            }
+            if existing_pid != 0
+                && existing_pid == ux_pid
+                && valid_client_window(existing).is_some()
+            {
+                existing
+            } else {
+                find_ux_window(ux_pid)
+            }
+        } else {
+            null_mut()
+        };
+        self.foreground.set(fg);
+        self.anchor.set(target_anchor);
+        let Some(pos) = valid_client_window(target_anchor) else {
             if self.geometry.take().is_some() {
                 // Window visibility does not cancel the player's target. F9 remains registered.
                 ShowWindow(hwnd, SW_HIDE);
             }
             return;
-        }
-        let pos = (origin.x, origin.y, rect.right);
+        };
         if self.geometry.replace(Some(pos)) != Some(pos) {
             SetWindowPos(
                 hwnd,
@@ -367,7 +444,7 @@ impl State {
             let offset = bob(start.elapsed());
             if self.arrow_offset.replace(offset) != offset {
                 if let Some((hero, _)) = self.active.borrow().as_ref() {
-                    if let Some(bounds) = arrow_bounds(self.lobby.get().slots, *hero, rect.right) {
+                    if let Some(bounds) = arrow_bounds(self.lobby.get().slots, *hero, pos.2) {
                         InvalidateRect(hwnd, &bounds, 0);
                     }
                 }
@@ -388,7 +465,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         return DefWindowProcW(hwnd, msg, w, l);
     };
     match msg {
-        WM_TIMER => {
+        WM_TIMER if w == PLACE_TIMER => {
             s.place(hwnd);
             0
         }
@@ -445,8 +522,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 s.repaint(hwnd);
             }
             if let Some(id) = clicked {
-                if !s.anchor.get().is_null() && GetForegroundWindow() == s.anchor.get() {
-                    s.start(hwnd, id);
+                if !s.anchor.get().is_null() {
+                    let fg = GetForegroundWindow();
+                    let mut fg_pid = 0;
+                    if !fg.is_null() {
+                        GetWindowThreadProcessId(fg, &mut fg_pid);
+                    }
+                    let own_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+                    if fg == s.anchor.get() || fg_pid == own_pid {
+                        s.start(hwnd, id);
+                    }
                 }
             }
             0
@@ -461,18 +546,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let dc = BeginPaint(hwnd, &mut ps);
             FillRect(dc, &ps.rcPaint, GetStockObject(BLACK_BRUSH).cast());
             if let Some((_, _, width)) = s.geometry.get() {
+                let mut cached = s.paint.borrow_mut();
+                if cached.as_ref().is_some_and(|paint| paint.width != width) {
+                    *cached = None;
+                }
+                let paint = cached.get_or_insert_with(|| PaintResources::new(width));
                 let active = s.active.borrow().as_ref().map(|(hero, _)| *hero);
                 if let Some(bounds) =
                     active.and_then(|id| arrow_bounds(s.lobby.get().slots, id, width))
                 {
-                    draw_arrow(dc, bounds, width, s.arrow_offset.get());
+                    draw_arrow(dc, paint, bounds, s.arrow_offset.get());
                 }
                 let top = scaled(61, width);
                 if ps.rcPaint.bottom > top {
                     SetViewportOrgEx(dc, 0, top, null_mut());
                     draw(
                         dc,
-                        width,
+                        paint,
                         s.lobby.get().slots,
                         active,
                         s.hint.get(),
@@ -488,36 +578,67 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 
+struct PaintResources {
+    width: i32,
+    font: HFONT,
+    arrow_border: HPEN,
+    dark: HBRUSH,
+    gold: HBRUSH,
+    hover: HBRUSH,
+    pressed: HBRUSH,
+}
+impl PaintResources {
+    unsafe fn new(width: i32) -> Self {
+        Self {
+            width,
+            font: CreateFontW(
+                -scaled(12, width),
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                0,
+                0,
+                ANTIALIASED_QUALITY.into(),
+                0,
+                windows_sys::w!("Microsoft YaHei UI"),
+            ),
+            arrow_border: CreatePen(PS_SOLID, scaled(2, width).max(1), 0x00231a10),
+            dark: CreateSolidBrush(0x00231a10),
+            gold: CreateSolidBrush(0x0085a8c8),
+            hover: CreateSolidBrush(0x00514323),
+            pressed: CreateSolidBrush(0x00b1d4ed),
+        }
+    }
+}
+impl Drop for PaintResources {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.font);
+            DeleteObject(self.arrow_border);
+            DeleteObject(self.dark);
+            DeleteObject(self.gold);
+            DeleteObject(self.hover);
+            DeleteObject(self.pressed);
+        }
+    }
+}
+
 unsafe fn draw(
     dc: HDC,
-    width: i32,
+    paint: &PaintResources,
     slots: [u32; 10],
     active_hero: Option<u32>,
     hint: &str,
     pointer: Pointer,
 ) {
-    let font = CreateFontW(
-        -scaled(12, width),
-        0,
-        0,
-        0,
-        600,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.into(),
-        0,
-        0,
-        ANTIALIASED_QUALITY.into(),
-        0,
-        wide("Microsoft YaHei UI").as_ptr(),
-    );
-    let old = SelectObject(dc, font);
+    let width = paint.width;
+    let old = SelectObject(dc, paint.font);
     SetBkMode(dc, TRANSPARENT as i32);
-    let dark = CreateSolidBrush(0x00231a10);
-    let gold = CreateSolidBrush(0x0085a8c8);
-    let hover = CreateSolidBrush(0x00514323);
-    let pressed = CreateSolidBrush(0x00b1d4ed);
     for (slot, hero) in slots.into_iter().enumerate().filter(|(_, h)| *h != 0) {
         let mut r = button(slot, width);
         let active = active_hero == Some(hero);
@@ -526,16 +647,16 @@ unsafe fn draw(
             dc,
             &r,
             if down {
-                pressed
+                paint.pressed
             } else if active {
-                gold
+                paint.gold
             } else if pointer.hover == Some(hero) {
-                hover
+                paint.hover
             } else {
-                dark
+                paint.dark
             },
         );
-        FrameRect(dc, &r, gold);
+        FrameRect(dc, &r, paint.gold);
         SetTextColor(
             dc,
             if active || down {
@@ -544,10 +665,14 @@ unsafe fn draw(
                 0x00bbdafa
             },
         );
-        let label = wide(if active { "停" } else { "抢" });
+        let label = if active {
+            windows_sys::w!("停")
+        } else {
+            windows_sys::w!("抢")
+        };
         DrawTextW(
             dc,
-            label.as_ptr(),
+            label,
             -1,
             &mut r,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
@@ -555,7 +680,7 @@ unsafe fn draw(
     }
     if !hint.is_empty() {
         let mut r = hint_rect(width);
-        FillRect(dc, &r, dark);
+        FillRect(dc, &r, paint.dark);
         SetTextColor(dc, 0x00bbdafa);
         DrawTextW(
             dc,
@@ -566,16 +691,16 @@ unsafe fn draw(
         );
     }
     SelectObject(dc, old);
-    DeleteObject(font);
-    DeleteObject(dark);
-    DeleteObject(gold);
-    DeleteObject(hover);
-    DeleteObject(pressed);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timer_runs_fast_only_for_animation() {
+        assert_eq!(timer_interval_ms(true), 32);
+        assert_eq!(timer_interval_ms(false), 80);
+    }
     #[test]
     fn arrow_tracks_target_id_and_portraits_remain_click_through() {
         let slots = [11, 22, 33, 0, 0, 0, 0, 0, 0, 0];
@@ -614,14 +739,15 @@ mod tests {
             assert!(!bitmap.is_null());
             let old = SelectObject(dc, bitmap);
             PatBlt(dc, 0, 0, 1280, 270, BLACKNESS);
+            let paint = PaintResources::new(1280);
             let slots = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
             for (row, (hero, offset)) in [(3, 0), (3, 6), (6, 0)].into_iter().enumerate() {
                 SetViewportOrgEx(dc, 0, row as i32 * 90, null_mut());
-                draw_arrow(dc, arrow_bounds(slots, hero, 1280).unwrap(), 1280, offset);
+                draw_arrow(dc, &paint, arrow_bounds(slots, hero, 1280).unwrap(), offset);
                 SetViewportOrgEx(dc, 0, row as i32 * 90 + 61, null_mut());
                 draw(
                     dc,
-                    1280,
+                    &paint,
                     slots,
                     Some(hero),
                     outcome_hint(GrabOutcome::Running),
@@ -694,6 +820,7 @@ mod tests {
             assert!(!bitmap.is_null());
             let old = SelectObject(dc, bitmap);
             PatBlt(dc, 0, 0, 1280, 240, BLACKNESS);
+            let paint = PaintResources::new(1280);
             let states = [
                 (None, "", Pointer::default()),
                 (
@@ -728,7 +855,7 @@ mod tests {
                 SetViewportOrgEx(dc, 0, row as i32 * 40, null_mut());
                 draw(
                     dc,
-                    1280,
+                    &paint,
                     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                     active,
                     hint,
@@ -785,9 +912,10 @@ mod tests {
             let previous = SelectObject(dc, bitmap);
             for width in [1024, 1280, 1600, 1920] {
                 PatBlt(dc, 0, 0, 1920, 40, BLACKNESS);
+                let paint = PaintResources::new(width);
                 draw(
                     dc,
-                    width,
+                    &paint,
                     [11, 0, 33, 0, 0, 0, 0, 0, 0, 44],
                     Some(33),
                     "正在抢取 · 按 F9 停止",

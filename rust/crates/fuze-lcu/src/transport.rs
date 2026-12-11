@@ -3,6 +3,9 @@
 use super::{basic, parse_phase, status, wipe, Credentials, Endpoint, Error, Result};
 use fuze_runtime::session::Phase;
 use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::HashSet,
     ffi::c_void,
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -222,7 +225,10 @@ impl ReadOnlyClient {
             let flow = self
                 .history_value(pid, Endpoint::Gameflow)
                 .map_err(|_| Error::InvalidPhase)?;
-            if flow["phase"] != "ChampSelect" || flow["gameData"]["queue"]["id"] != 2400 {
+            let supported_queue = flow["gameData"]["queue"]["id"]
+                .as_u64()
+                .is_some_and(crate::context::is_supported_queue);
+            if flow["phase"] != "ChampSelect" || !supported_queue {
                 return Ok((0, None, None));
             }
             flow["gameData"]["gameId"].as_u64().unwrap_or(0)
@@ -289,6 +295,29 @@ impl ReadOnlyClient {
         wipe(&mut flow);
         result
     }
+    /// Lightweight ChampSelect refresh triggered by champ-select WebSocket events.
+    /// Fetches only `/lol-champ-select/v1/session` (plus subset picks if active).
+    pub fn refresh_champ_select(
+        &self,
+        current_pid: u32,
+        previous: &crate::context::Context,
+    ) -> Result<crate::context::Context> {
+        let (_, mut player) = self.request(current_pid, Endpoint::ChampSelect)?;
+        let result = previous.update_champ_select(&player);
+        wipe(&mut player);
+        let mut context = result?;
+        if let Some(selection) = context.selection.as_mut().filter(|s| s.choices.is_some()) {
+            if let Ok((code, mut body)) = self.request(current_pid, Endpoint::SubsetChampions) {
+                selection.choices = Some(if code == 200 {
+                    crate::context::subset(&body).unwrap_or([0; 3])
+                } else {
+                    [0; 3]
+                });
+                wipe(&mut body);
+            }
+        }
+        Ok(context)
+    }
     pub fn new(credentials: Credentials) -> Result<Self> {
         unsafe {
             let session = Handle::new(WinHttpOpen(
@@ -316,10 +345,6 @@ impl ReadOnlyClient {
         let (status, body) = self.request(current_pid, Endpoint::Phase)?;
         parse_phase(status, &body)
     }
-    pub fn summoner_status(&self, current_pid: u32) -> Result<()> {
-        let (code, _) = self.request(current_pid, Endpoint::SummonerStatus)?;
-        status(code)
-    }
     fn request(&self, current_pid: u32, endpoint: Endpoint) -> Result<(u32, Vec<u8>)> {
         let limit = if matches!(endpoint, Endpoint::Phase) {
             128
@@ -328,14 +353,7 @@ impl ReadOnlyClient {
         } else {
             256 * 1024
         };
-        self.request_at(
-            current_pid,
-            endpoint.path(),
-            "GET",
-            &[],
-            limit,
-            matches!(endpoint, Endpoint::SummonerStatus),
-        )
+        self.request_at(current_pid, endpoint.path(), "GET", &[], limit, false)
     }
     // Private transport: only typed endpoint methods reach here.
     fn request_at(
@@ -444,21 +462,14 @@ impl ReadOnlyClient {
     }
 }
 
-/// Live Client Data uses a separate fixed loopback endpoint, never LCU credentials.
-/// Only a level survives parsing; no identities are materialized or returned.
-pub fn active_player_level() -> Result<u8> {
-    let mut body = live_probe(1)?;
-    let result = parse_active_player_level(&body);
-    wipe(&mut body);
-    result
-}
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveState {
     pub level: u8,
     pub dead: Option<bool>,
+    pub enemies: Vec<String>,
 }
 /// Read-only Live Client Data. Identities are borrowed only to match the active
-/// player in-process; only level/dead leave this function, and response buffers wipe.
+/// player in-process. Level, death state and enemy champion names are retained.
 pub fn active_player_state() -> Result<LiveState> {
     let mut active = live_probe(1)?;
     let level = parse_active_player_level(&active);
@@ -467,14 +478,26 @@ pub fn active_player_state() -> Result<LiveState> {
     } else {
         None
     };
-    let dead = players.as_ref().and_then(|p| parse_active_dead(&active, p));
+    let (dead, enemies) = players
+        .as_deref()
+        .map(|p| parse_live_details(&active, p))
+        .unwrap_or_default();
     wipe(&mut active);
     if let Some(p) = &mut players {
         wipe(p);
     }
-    level.map(|level| LiveState { level, dead })
+    level.map(|level| LiveState {
+        level,
+        dead,
+        enemies,
+    })
 }
+#[cfg(test)]
 fn parse_active_dead(active: &[u8], players: &[u8]) -> Option<bool> {
+    parse_live_details(active, players).0
+}
+
+fn parse_live_details(active: &[u8], players: &[u8]) -> (Option<bool>, Vec<String>) {
     #[derive(serde::Deserialize)]
     struct Active<'a> {
         #[serde(rename = "riotId", borrow)]
@@ -485,23 +508,82 @@ fn parse_active_dead(active: &[u8], players: &[u8]) -> Option<bool> {
         #[serde(rename = "riotId", borrow)]
         id: &'a str,
         #[serde(rename = "isDead")]
-        dead: bool,
+        dead: Option<bool>,
+        #[serde(default, borrow)]
+        team: &'a str,
+        #[serde(rename = "rawChampionName", borrow)]
+        raw_champion: Option<Cow<'a, str>>,
+        #[serde(rename = "championName", borrow)]
+        champion: Option<Cow<'a, str>>,
     }
-    if active.len() > 65536 || players.len() > 256 * 1024 {
-        return None;
-    }
-    let a: Active = serde_json::from_slice(active).ok()?;
-    if a.id.is_empty() {
-        return None;
-    }
-    let p: Vec<Player> = serde_json::from_slice(players).ok()?;
-    if p.len() > 64 {
-        return None;
-    }
-    let mut matches = p.iter().filter(|p| p.id == a.id);
-    let dead = matches.next()?.dead;
-    matches.next().is_none().then_some(dead)
+    let parsed = || {
+        if active.len() > 65536 || players.len() > 256 * 1024 {
+            return None;
+        }
+        let a: Active = serde_json::from_slice(active).ok()?;
+        if a.id.is_empty() {
+            return None;
+        }
+        let players: Vec<Player> = serde_json::from_slice(players).ok()?;
+        if players.len() > 64 {
+            return None;
+        }
+        let mut matches = players.iter().filter(|p| p.id == a.id);
+        let local = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let mut enemies = Vec::new();
+        if matches!(local.team, "ORDER" | "CHAOS") {
+            let mut seen = HashSet::new();
+            for enemy in players
+                .iter()
+                .filter(|p| !p.team.is_empty() && p.team != local.team)
+            {
+                let Some(name) = enemy
+                    .raw_champion
+                    .as_deref()
+                    .and_then(clean_champion_name)
+                    .or_else(|| enemy.champion.as_deref().and_then(clean_champion_name))
+                else {
+                    continue;
+                };
+                if seen.insert(name.to_lowercase()) {
+                    enemies.push(name);
+                    if enemies.len() == 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        Some((local.dead, enemies))
+    };
+    parsed().unwrap_or_default()
 }
+
+fn clean_champion_name(raw: &str) -> Option<String> {
+    const PREFIX: &str = "game_character_displayname_";
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    let name = if clean
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+    {
+        clean[PREFIX.len()..].trim()
+    } else {
+        clean
+    };
+    (!name.is_empty()).then(|| name.chars().take(64).collect())
+}
+struct LiveClient {
+    connection: Handle,
+    _session: Handle,
+}
+
+thread_local! {
+    static LIVE_CLIENT: RefCell<Option<LiveClient>> = const { RefCell::new(None) };
+}
+
 pub(crate) fn live_probe(index: usize) -> Result<Vec<u8>> {
     let (path, limit) = match index {
         0 => ("/swagger/v3/openapi.json", 2 * 1024 * 1024),
@@ -510,89 +592,122 @@ pub(crate) fn live_probe(index: usize) -> Result<Vec<u8>> {
         3 => ("/liveclientdata/playerlist", 256 * 1024),
         _ => return Err(Error::AuthInput),
     };
-    struct Body(Vec<u8>);
-    impl Drop for Body {
-        fn drop(&mut self) {
-            wipe(&mut self.0);
+    LIVE_CLIENT.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(LiveClient::new()?);
+        }
+        let result = cached.as_ref().unwrap().probe(path, limit);
+        if matches!(result, Err(Error::Transport)) {
+            // Drop a failed pool so the next probe can connect to a restarted live client.
+            *cached = None;
+        }
+        result
+    })
+}
+
+impl LiveClient {
+    fn new() -> Result<Self> {
+        unsafe {
+            let session = Handle::new(WinHttpOpen(
+                wide("Fuze-level-local").as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                null(),
+                null(),
+                0,
+            ))?;
+            ok(WinHttpSetTimeouts(session.0, 300, 300, 300, 300))?;
+            let connection = Handle::new(WinHttpConnect(
+                session.0,
+                wide("127.0.0.1").as_ptr(),
+                2999,
+                0,
+            ))?;
+            Ok(Self {
+                connection,
+                _session: session,
+            })
         }
     }
-    unsafe {
-        let session = Handle::new(WinHttpOpen(
-            wide("Fuze-level-local").as_ptr(),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
-            null(),
-            null(),
-            0,
-        ))?;
-        ok(WinHttpSetTimeouts(session.0, 300, 300, 300, 300))?;
-        let connection = Handle::new(WinHttpConnect(
-            session.0,
-            wide("127.0.0.1").as_ptr(),
-            2999,
-            0,
-        ))?;
-        let request = Handle::new(WinHttpOpenRequest(
-            connection.0,
-            wide("GET").as_ptr(),
-            wide(path).as_ptr(),
-            null(),
-            null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        option(
-            &request,
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-        )?;
-        option(
-            &request,
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
-        )?;
-        option(
-            &request,
-            WINHTTP_OPTION_SECURITY_FLAGS,
-            SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
-        )?;
-        ok(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
-        ok(WinHttpReceiveResponse(request.0, null_mut()))?;
-        let mut code = 0u32;
-        let mut size = 4u32;
-        ok(WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut code as *mut u32).cast(),
-            &mut size,
-            null_mut(),
-        ))?;
-        if code != 200 {
-            return Err(Error::HttpStatus);
-        }
-        let started = Instant::now();
-        let mut body = Body(Vec::with_capacity(4096));
-        for _ in 0..(limit / 4096 + 1) {
-            if started.elapsed() > Duration::from_millis(900) {
-                return Err(Error::Transport);
+
+    fn probe(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        const READ_BYTES: usize = 4096;
+        struct Body(Vec<u8>);
+        impl Drop for Body {
+            fn drop(&mut self) {
+                wipe(&mut self.0);
             }
-            let mut buffer = Body(vec![0; 4096]);
-            let mut read = 0;
-            ok(WinHttpReadData(
-                request.0,
-                buffer.0.as_mut_ptr().cast(),
-                4096,
-                &mut read,
+        }
+        struct Scratch([u8; READ_BYTES]);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                wipe(&mut self.0);
+            }
+        }
+        unsafe {
+            let request = Handle::new(WinHttpOpenRequest(
+                self.connection.0,
+                wide("GET").as_ptr(),
+                wide(path).as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
             ))?;
-            if read == 0 {
-                return Ok(std::mem::take(&mut body.0));
+            option(
+                &request,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+            )?;
+            option(
+                &request,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
+            )?;
+            option(
+                &request,
+                WINHTTP_OPTION_SECURITY_FLAGS,
+                SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
+            )?;
+            ok(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
+            ok(WinHttpReceiveResponse(request.0, null_mut()))?;
+            let mut code = 0u32;
+            let mut size = 4u32;
+            ok(WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut code as *mut u32).cast(),
+                &mut size,
+                null_mut(),
+            ))?;
+            if code != 200 {
+                return Err(Error::HttpStatus);
             }
-            if body.0.len() + read as usize > limit {
-                return Err(Error::ResponseLimit);
+            let started = Instant::now();
+            let mut body = Body(Vec::with_capacity(READ_BYTES));
+            let mut buffer = Scratch([0; READ_BYTES]);
+            for _ in 0..(limit / READ_BYTES + 1) {
+                if started.elapsed() > Duration::from_millis(900) {
+                    return Err(Error::Transport);
+                }
+                let mut read = 0;
+                ok(WinHttpReadData(
+                    request.0,
+                    buffer.0.as_mut_ptr().cast(),
+                    READ_BYTES as u32,
+                    &mut read,
+                ))?;
+                if read == 0 {
+                    return Ok(std::mem::take(&mut body.0));
+                }
+                if body.0.len() + read as usize > limit {
+                    return Err(Error::ResponseLimit);
+                }
+                body.0.extend_from_slice(&buffer.0[..read as usize]);
             }
-            body.0.extend_from_slice(&buffer.0[..read as usize]);
+            Err(Error::ResponseLimit)
         }
-        Err(Error::ResponseLimit)
     }
 }
 
@@ -627,6 +742,72 @@ mod level_tests {
         );
         assert_eq!(parse_active_dead(a,br##"[{"riotId":"fixture#one","isDead":true},{"riotId":"fixture#one","isDead":false}]"##),None);
         assert_eq!(parse_active_dead(br##"{"level":8}"##, b"[]"), None);
+    }
+    #[test]
+    fn enemy_names_are_sanitized_deduplicated_and_exclude_the_active_team() {
+        let active = br##"{"riotId":"local#private","level":8}"##;
+        let players = serde_json::to_vec(&serde_json::json!([
+            {"riotId":"local#private","team":"CHAOS","isDead":true,"rawChampionName":"Ezreal"},
+            {"riotId":"ally#private","team":"CHAOS","rawChampionName":"Ahri"},
+            {"riotId":"neutral#private","team":"","rawChampionName":"Sion"},
+            {"riotId":"one#private","team":"ORDER","rawChampionName":"GAME_CHARACTER_DISPLAYNAME_So\nra\tka","championName":"索拉卡"},
+            {"riotId":"two#private","team":"ORDER","rawChampionName":"soraka"},
+            {"riotId":"three#private","team":"ORDER","championName":"  蒙多医生  "},
+            {"riotId":"four#private","team":"ORDER","rawChampionName":"game_character_displayname_","championName":"Kaisa"},
+            {"riotId":"five#private","team":"ORDER","championName":"甲".repeat(65)},
+            {"riotId":"six#private","team":"ORDER","rawChampionName":"Zac"},
+            {"riotId":"seven#private","team":"ORDER","rawChampionName":"Vladimir"}
+        ])).unwrap();
+        let (dead, enemies) = parse_live_details(active, &players);
+        assert_eq!(dead, Some(true));
+        assert_eq!(
+            enemies,
+            [
+                "Soraka".into(),
+                "蒙多医生".into(),
+                "Kaisa".into(),
+                "甲".repeat(64),
+                "Zac".into()
+            ]
+        );
+    }
+
+    #[test]
+    fn enemy_team_requires_one_exact_active_riot_id_and_a_known_side() {
+        let active = br##"{"riotId":"local#one"}"##;
+        for players in [
+            br##"[{"riotId":"LOCAL#one","team":"ORDER","isDead":false},{"riotId":"enemy#one","team":"CHAOS","rawChampionName":"Soraka"}]"##.as_slice(),
+            br##"[{"riotId":"local#one","team":"ORDER","isDead":false},{"riotId":"local#one","team":"CHAOS","isDead":true},{"riotId":"enemy#one","team":"CHAOS","rawChampionName":"Soraka"}]"##,
+        ] {
+            assert_eq!(parse_live_details(active, players), (None, vec![]));
+        }
+        for team in ["", "UNKNOWN"] {
+            let players = serde_json::to_vec(&serde_json::json!([
+                {"riotId":"local#one","team":team,"isDead":false},
+                {"riotId":"enemy#one","team":"CHAOS","rawChampionName":"Soraka"}
+            ]))
+            .unwrap();
+            assert_eq!(parse_live_details(active, &players), (Some(false), vec![]));
+        }
+    }
+
+    #[test]
+    fn identity_fields_never_become_enemy_names() {
+        let (dead, enemies) = parse_live_details(
+            br##"{"riotId":"local#secret","summonerName":"local-secret"}"##,
+            br##"[
+                {"riotId":"local#secret","summonerName":"local-secret","team":"ORDER","isDead":false},
+                {"riotId":"enemy#secret","summonerName":"enemy-secret","team":"CHAOS"},
+                {"riotId":"second#secret","summonerName":"second-secret","team":"CHAOS","championName":"Soraka"}
+            ]"##,
+        );
+        assert_eq!(enemies, ["Soraka"]);
+        let state = LiveState {
+            level: 8,
+            dead,
+            enemies,
+        };
+        assert!(!format!("{state:?}").contains("secret"));
     }
     #[test]
     fn only_integer_level_survives_untrusted_response() {

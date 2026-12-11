@@ -282,6 +282,7 @@ mod tests {
                 ),
             ]),
             catalog: Default::default(),
+            mechanisms: None,
             current_augments: false,
         }
     }

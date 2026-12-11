@@ -42,6 +42,14 @@ const vcRuntime=makeRuntimeContract({policyBytes:runtimePolicyBytes,evidence:run
 const args=await prepare()
 await copy(args[1],'resources/inference.onnx')
 await copy(args[2],'resources/dictionary.json')
+if(process.env.FUZE_BUNDLE_VISION==='1') {
+ const visionFiles=['manifest.json','augment_icon_encoder_fp32.onnx','icon_embeddings.json','unique_map.json']
+ for(const vf of visionFiles) {
+  const src=path.join(root,'resources/vision',vf)
+  await stat(src)
+  await copy(src,`resources/vision/${vf}`)
+ }
+}
 const versions={}
 for(const locale of ['zh-CN']) {
  const pointer=locale==='zh-CN'?'current.json':`current.${locale}.json`
@@ -54,7 +62,7 @@ for(const locale of ['zh-CN']) {
  const selected=new Set(['manifest.json','augments.json','champions.json','items.json','champion-shards/index.json'])
  for(const entry of manifest.files) {
   const file=entry.path || entry.logicalPath
-  if(typeof file==='string' && /^champion-shards\/[a-zA-Z0-9_-]+\.json$/.test(file))selected.add(file)
+  if(typeof file==='string' && (/^champion-shards\/[a-zA-Z0-9_-]+\.json$/.test(file) || file==='mechanisms.json'))selected.add(file)
  }
  await copy(path.join(root,base,pointer),`${base}/${pointer}`)
  for(const file of selected)await copy(path.join(root,prefix,file),`${prefix}/${file}`)
@@ -84,6 +92,8 @@ if(child.status!==0||!result?.bundle_ready||result.game_access!==false||!result.
  throw new Error(`Isolated bundle self-check failed: ${category}`)
 }
 if(frontend==='slint') {
+ const launchCheck=spawnSync(path.join(dir,'FUZE.exe'),['--check-launch',dir],{cwd:path.dirname(dir),env:process.env,windowsHide:true,timeout:30000,encoding:'utf8',maxBuffer:65536})
+ if(launchCheck.status!==0)throw new Error('Relocated launch preflight failed: '+(launchCheck.stderr||launchCheck.stdout||'').trim())
  const smoke=spawnSync(path.join(dir,'FUZE.exe'),['--desktop-smoke',path.join(dir,'preview.json')],{cwd:path.dirname(dir),env:process.env,windowsHide:true,timeout:60000,encoding:'utf8',maxBuffer:65536})
  if(smoke.status!==0)throw new Error('Relocated Slint smoke failed')
 }

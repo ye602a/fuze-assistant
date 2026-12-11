@@ -8,16 +8,21 @@ use std::{
     sync::Arc,
 };
 pub mod aramkit;
+pub mod build_synergy;
 pub mod champion_detail;
 pub mod combination_routes;
 pub mod contextual_advice;
 pub mod current_augments;
 pub mod decision_evidence;
 pub mod detail_cache;
+pub mod enemy_comp;
 pub mod item_sets;
 pub mod mechanism_reference;
 pub mod recognition;
 pub mod recommendations;
+pub mod reroll_ev;
+pub mod signature_augments;
+pub mod team_comp;
 pub mod tencent;
 #[cfg(test)]
 mod history_scope_tests {
@@ -73,6 +78,7 @@ pub struct Prepared {
     scope: Scope,
     documents: BTreeMap<String, Value>,
     catalog: HashMap<String, u32>,
+    mechanisms: Option<Arc<mechanism_reference::Rules>>,
     current_augments: bool,
 }
 impl Prepared {
@@ -112,6 +118,9 @@ impl Prepared {
     }
     pub fn catalog(&self) -> &HashMap<String, u32> {
         &self.catalog
+    }
+    pub fn mechanisms(&self) -> Option<&Arc<mechanism_reference::Rules>> {
+        self.mechanisms.as_ref()
     }
 }
 #[derive(Default)]
@@ -179,7 +188,7 @@ fn version(value: &str) -> Result<Vec<u64>> {
     }
     Ok(parts)
 }
-fn read(root: &Path, relative: &str, limit: u64) -> Result<(Value, u64)> {
+fn read_bytes(root: &Path, relative: &str, limit: u64) -> Result<Vec<u8>> {
     safe_path(relative)?;
     let mut file = root.to_path_buf();
     for part in relative.split('/') {
@@ -209,6 +218,10 @@ fn read(root: &Path, relative: &str, limit: u64) -> Result<(Value, u64)> {
     if bytes.is_empty() || bytes.len() as u64 > limit {
         return Err("data-size");
     }
+    Ok(bytes)
+}
+fn read(root: &Path, relative: &str, limit: u64) -> Result<(Value, u64)> {
+    let bytes = read_bytes(root, relative, limit)?;
     let value = serde_json::from_slice(&bytes).map_err(|_| "data-json")?;
     Ok((value, bytes.len() as u64))
 }
@@ -378,6 +391,12 @@ fn load(
             .get("augments.json")
             .ok_or("data-augments-missing")?,
     )?;
+    // Optional hot-patchable mechanism rules sidecar (`mechanisms.json`).
+    // Missing or malformed sidecar falls back cleanly to built-in rules.
+    let mechanisms = read_bytes(root, &format!("{prefix}/mechanisms.json"), 256 * 1024)
+        .ok()
+        .and_then(|bytes| mechanism_reference::from_json(&bytes).ok())
+        .map(Arc::new);
     documents.insert("manifest.json".into(), manifest);
     Ok(Prepared {
         locale,
@@ -386,6 +405,7 @@ fn load(
         scope,
         documents,
         catalog,
+        mechanisms,
         current_augments: false,
     })
 }
@@ -492,5 +512,57 @@ mod display_version_tests {
             super::display_version("zh-CN@16.21.5-augments16.21", None),
             "16.21"
         );
+    }
+
+    #[test]
+    fn optional_mechanisms_sidecar_overrides_or_falls_back_cleanly() {
+        let dir = std::env::temp_dir().join(format!("fuze-data-mech-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ver_dir = dir.join("versions").join("zh-CN").join("16.23");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        std::fs::write(
+            dir.join("current.json"),
+            r#"{"schemaVersion":3,"locale":"zh-CN","dataVersion":"16.23"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ver_dir.join("manifest.json"),
+            r#"{"locale":"zh-CN","dataVersion":"16.23","files":{"augments.json":{}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ver_dir.join("augments.json"),
+            r#"{"data":[{"id":1004,"name":"回归基本功"},{"id":1152,"name":"钢化你心"}]}"#,
+        )
+        .unwrap();
+        let root = vec![super::Root {
+            path: dir.clone(),
+            source: super::Source::Bundled,
+        }];
+        // Without sidecar: mechanisms is None (falls back to built-in).
+        let base =
+            super::prepare_version(&root, super::Locale::ZhCn, super::Scope::Ocr, None).unwrap();
+        assert!(base.mechanisms().is_none());
+        // With valid sidecar: overrides cue cleanly.
+        std::fs::write(
+            ver_dir.join("mechanisms.json"),
+            r#"{"cues":[{"augment_id":1152,"heading":"热更任务","summary":"热更摘要"}]}"#,
+        )
+        .unwrap();
+        let patched =
+            super::prepare_version(&root, super::Locale::ZhCn, super::Scope::Ocr, None).unwrap();
+        let notice = patched
+            .mechanisms()
+            .unwrap()
+            .active_notice(1152, &[], None)
+            .unwrap();
+        assert_eq!(notice.heading, "热更任务");
+        assert_eq!(notice.summary, "热更摘要");
+        // Malformed sidecar does not break data preparation.
+        std::fs::write(ver_dir.join("mechanisms.json"), b"{bad").unwrap();
+        let fallback =
+            super::prepare_version(&root, super::Locale::ZhCn, super::Scope::Ocr, None).unwrap();
+        assert!(fallback.mechanisms().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
