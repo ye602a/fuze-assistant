@@ -19,7 +19,7 @@ impl Reader {
     pub fn start() -> Result<Self, &'static str> {
         Self::with_source(Box::new(|| fuze_lcu::transport::active_player_state().ok()))
     }
-    fn with_source(
+    pub(super) fn with_source(
         read: Box<dyn Fn() -> Option<fuze_lcu::transport::LiveState> + Send>,
     ) -> Result<Self, &'static str> {
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
@@ -79,7 +79,7 @@ impl Reader {
             .0
             .lock()
             .ok()
-            .and_then(|s| s.sample)
+            .and_then(|s| s.sample.clone())
             .filter(|(_, at)| at.elapsed() < Duration::from_secs(10))
     }
 }
@@ -110,12 +110,14 @@ mod tests {
                 release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 Some(fuze_lcu::transport::LiveState {
                     level: 3,
-                    dead: None,
+                    enemies: vec!["OldEnemy".into()],
+                    ..Default::default()
                 })
             } else {
                 Some(fuze_lcu::transport::LiveState {
                     level: 7,
-                    dead: None,
+                    enemies: vec!["NewEnemy".into()],
+                    ..Default::default()
                 })
             }
         }))
@@ -131,12 +133,13 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(reader.sample().map(|s| s.0), Some(7));
+        assert_eq!(reader.state().unwrap().0.enemies, ["NewEnemy"]);
         reader.enable(false);
         assert!(reader.sample().is_none());
         reader.shared.0.lock().unwrap().sample = Some((
             fuze_lcu::transport::LiveState {
                 level: 7,
-                dead: None,
+                ..Default::default()
             },
             Instant::now() - Duration::from_secs(11),
         ));

@@ -67,6 +67,7 @@ pub struct Comparison {
     pub decisions: CardSlots<Decision>,
     pub tiers: CardSlots<Option<contextual_advice::Tier>>,
     pub suggest_reroll: bool,
+    pub reroll_advice: Option<fuze_data::reroll_ev::RerollAdvice>,
     pub reasons: CardSlots<String>,
     pub stage_summary: CardSlots<String>,
     pub history: CardSlots<HistoryDisplay>,
@@ -80,6 +81,8 @@ pub struct Comparison {
     pub footer: String,
     pub mechanisms: CardSlots<Option<fuze_data::mechanism_reference::Notice>>,
     pub signatures: CardSlots<Option<fuze_data::signature_augments::SignatureTag>>,
+    pub matchup_cues: CardSlots<Option<String>>,
+    pub enemy_summary: String,
     pub build_pivots: CardSlots<Option<String>>,
     pub combos: CardSlots<fuze_worker_host::augment_combos::Reference>,
     /// Other champions' observed routes are display-only and never become hero evidence.
@@ -103,6 +106,7 @@ impl Comparison {
             decisions: layout.empty_slots(),
             tiers: layout.empty_slots(),
             suggest_reroll: false,
+            reroll_advice: None,
             reasons: layout.empty_slots(),
             stage_summary: layout.empty_slots(),
             history: layout.empty_slots(),
@@ -113,6 +117,8 @@ impl Comparison {
             footer: String::new(),
             mechanisms: layout.empty_slots(),
             signatures: layout.empty_slots(),
+            matchup_cues: layout.empty_slots(),
+            enemy_summary: String::new(),
             build_pivots: layout.empty_slots(),
             combos: layout.empty_slots(),
             cross_hero: layout.empty_slots(),
@@ -635,6 +641,9 @@ struct Rendered {
     snapshot: Option<Arc<Snapshot>>,
     routes: Option<Arc<fuze_data::combination_routes::Index>>,
     signatures: Arc<HashMap<u32, fuze_data::signature_augments::SignatureTag>>,
+    pool: Arc<fuze_data::reroll_ev::ChampionPool>,
+    enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
+    enemies: Arc<Vec<String>>,
     stale: bool,
     usable: bool,
     view: Arc<Comparison>,
@@ -663,6 +672,9 @@ pub struct Reference {
     names: Arc<HashMap<u32, String>>,
     icons: Arc<HashMap<u32, String>>,
     signatures: Arc<HashMap<u32, fuze_data::signature_augments::SignatureTag>>,
+    pool: Arc<fuze_data::reroll_ev::ChampionPool>,
+    enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
+    enemies: Arc<Vec<String>>,
     rendered: Option<Rendered>,
 }
 impl Reference {
@@ -720,13 +732,20 @@ impl Reference {
             names: Default::default(),
             icons: Default::default(),
             signatures: Default::default(),
+            pool: Default::default(),
+            enemy_index: Default::default(),
+            enemies: Default::default(),
             rendered: None,
         }
     }
     pub fn update(&mut self, status: &Status) {
-        if *self.owned != *status.pipeline.picked || self.patch != status.recognition.reference {
+        if *self.owned != *status.pipeline.picked
+            || self.patch != status.recognition.reference
+            || *self.enemies != *status.enemies
+        {
             self.owned = status.pipeline.picked.clone();
             self.patch = status.recognition.reference.clone();
+            self.enemies = status.enemies.clone();
             self.rendered = None;
         }
         let prepare = status.mode == 1
@@ -775,6 +794,7 @@ impl Reference {
             self.names = Default::default();
             self.icons = Default::default();
             self.signatures = Default::default();
+            self.pool = Default::default();
             self.rendered = None;
         }
         let Some(context) = &self.context else { return };
@@ -800,6 +820,16 @@ impl Reference {
             }
             if !same_arc(Some(&self.signatures), Some(&reply.signatures)) {
                 self.signatures = reply.signatures.clone();
+                self.rendered = None;
+            }
+            if !same_arc(Some(&self.pool), Some(&reply.pool)) {
+                self.pool = reply.pool.clone();
+                self.rendered = None;
+            }
+            if !reply.enemy_index.is_empty()
+                && !same_arc(Some(&self.enemy_index), Some(&reply.enemy_index))
+            {
+                self.enemy_index = reply.enemy_index.clone();
                 self.rendered = None;
             }
             if let Some(s) = reply.snapshot.filter(|s| s.usable(context.champion, at)) {
@@ -888,6 +918,9 @@ impl Reference {
                 && same_arc(r.history.as_ref(), frame.history.as_ref())
                 && same_arc(r.routes.as_ref(), self.routes.as_ref())
                 && same_arc(Some(&r.signatures), Some(&self.signatures))
+                && same_arc(Some(&r.pool), Some(&self.pool))
+                && same_arc(Some(&r.enemy_index), Some(&self.enemy_index))
+                && same_arc(Some(&r.enemies), Some(&self.enemies))
                 && r.cards
                     .iter()
                     .zip(&frame.cards)
@@ -1031,9 +1064,36 @@ impl Reference {
                 has_same_batch_rate && view.history[i].delta_points.is_some()
             });
         view.suggest_reroll = if reroll_eligible {
-            match &candidates {
-                CardSlots::Three(cards) => contextual_advice::suggest_reroll(cards, hero_baseline),
-                CardSlots::Four(cards) => contextual_advice::suggest_reroll(cards, hero_baseline),
+            let offered: Vec<u32> = ids.iter().copied().flatten().collect();
+            let owned_ids: Vec<u32> = self.owned.iter().map(|(id, _)| *id).collect();
+            let has_strong_combo = candidates.iter().any(|c| {
+                c.current.iter().any(|row| {
+                    row.rate
+                        .games
+                        .is_some_and(|n| n >= contextual_advice::MIN_STATISTICAL_SAMPLES)
+                        && hero_baseline.is_some_and(|b| {
+                            contextual_advice::shrunk_rate(row.rate, b)
+                                .is_some_and(|s| s >= b + 0.01)
+                        })
+                })
+            });
+            view.reroll_advice = fuze_data::reroll_ev::evaluate(
+                &self.pool,
+                &offered,
+                &owned_ids,
+                &self.signatures,
+                has_strong_combo,
+            );
+            match &view.reroll_advice {
+                Some(advice) => advice.should_reroll,
+                None => match &candidates {
+                    CardSlots::Three(cards) => {
+                        contextual_advice::suggest_reroll(cards, hero_baseline)
+                    }
+                    CardSlots::Four(cards) => {
+                        contextual_advice::suggest_reroll(cards, hero_baseline)
+                    }
+                },
             }
         } else {
             false
@@ -1058,6 +1118,10 @@ impl Reference {
                 .copied()
                 .collect::<std::collections::HashSet<u32>>()
         });
+        let enemy_profile = fuze_data::enemy_comp::analyze(&self.enemies, &self.enemy_index);
+        if let Some(profile) = &enemy_profile {
+            view.enemy_summary = profile.summary.clone();
+        }
         let mut withheld = false;
         for i in 0..ids.len() {
             let Some(e) = evidence[i].as_ref() else {
@@ -1078,6 +1142,10 @@ impl Reference {
             view.signatures[i] = ids[i]
                 .filter(|id| fuze_contract::skill_choice::get(*id).is_none())
                 .and_then(|id| self.signatures.get(&id).cloned());
+            if let (Some(profile), Some(card)) = (&enemy_profile, frame.cards[i].as_ref()) {
+                view.matchup_cues[i] =
+                    fuze_data::enemy_comp::card_matchup_cue(&card.name, &card.description, profile);
+            }
             view.build_pivots[i] = frame.cards[i].as_ref().and_then(|card| {
                 fuze_data::build_synergy::card_direction(&card.name, &card.description)
                     .map(|dir| format!("出装方向 · {dir}"))
@@ -1183,6 +1251,9 @@ impl Reference {
             if let Some(sig) = &view.signatures[i] {
                 view.details[i].push_str(&format!("\n\n✦ {}\n{}", sig.badge, sig.callout));
             }
+            if let Some(cue) = &view.matchup_cues[i] {
+                view.details[i].push_str(&format!("\n\n对局克制\n{cue}"));
+            }
             if let Some(notice) = &view.mechanisms[i] {
                 view.details[i].push_str(&format!("\n\n{}\n{}", notice.heading, notice.detail));
             }
@@ -1238,6 +1309,9 @@ impl Reference {
             snapshot: self.snapshot.clone(),
             routes: self.routes.clone(),
             signatures: self.signatures.clone(),
+            pool: self.pool.clone(),
+            enemy_index: self.enemy_index.clone(),
+            enemies: self.enemies.clone(),
             stale,
             usable,
             view: view.clone(),
@@ -1814,6 +1888,113 @@ mod tests {
             .contains("心之钢"));
         assert_eq!(view.signatures[1].as_ref().unwrap().badge, "伪彩质变");
         assert!(view.signatures[0].is_none());
+    }
+
+    #[test]
+    fn v09_reroll_ev_and_enemy_matchup_cues_flow_to_comparison() {
+        let (mut reference, _, at) = contextual_fixture();
+        reference.context.as_mut().unwrap().dataset = "zh-CN@16.23.1".into();
+        reference.patch = "16.23.1".into();
+        let make_card = |id: u32, wr: f64| fuze_data::reroll_ev::PoolCard {
+            id,
+            rarity: 2,
+            rate: Rate {
+                value: wr,
+                games: Some(1500),
+                wins: None,
+            },
+        };
+        let mut pool_cards = vec![
+            make_card(101, 0.44),
+            make_card(102, 0.45),
+            make_card(103, 0.46),
+        ];
+        for id in 200..215 {
+            pool_cards.push(make_card(id, 0.56));
+        }
+        reference.pool = Arc::new(fuze_data::reroll_ev::ChampionPool {
+            baseline: 0.52,
+            cards: pool_cards,
+        });
+        reference.enemy_index = Arc::new(fuze_data::enemy_comp::ChampionIndex::from_entries([
+            fuze_data::enemy_comp::ChampionMeta {
+                id: 14,
+                alias: "Sion".into(),
+                name: "赛恩".into(),
+                roles: vec!["Tank".into(), "Fighter".into()],
+            },
+            fuze_data::enemy_comp::ChampionMeta {
+                id: 36,
+                alias: "DrMundo".into(),
+                name: "蒙多医生".into(),
+                roles: vec!["Fighter".into(), "Tank".into()],
+            },
+            fuze_data::enemy_comp::ChampionMeta {
+                id: 16,
+                alias: "Soraka".into(),
+                name: "索拉卡".into(),
+                roles: vec!["Support".into(), "Mage".into()],
+            },
+        ]));
+        reference.enemies = Arc::new(vec!["Sion".into(), "DrMundo".into(), "Soraka".into()]);
+        let mut frame = frame([Some(101), Some(102), Some(103)], "zh-CN@16.23.1");
+        frame.history = Some(Arc::new(HistoryContext {
+            champion: 145,
+            dataset: "zh-CN@16.23.1".into(),
+            baseline: Some(HeroReference {
+                champion: 145,
+                rate: Rate {
+                    value: 0.52,
+                    games: Some(10000),
+                    wins: None,
+                },
+                scope: Default::default(),
+            }),
+            by_augment: [101, 102, 103]
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    (
+                        id,
+                        AugmentHistory {
+                            rate: Some(Rate {
+                                value: 0.44 + i as f64 * 0.01,
+                                games: Some(1500),
+                                wins: None,
+                            }),
+                            comparison: Some(decision_evidence::History {
+                                delta: -0.08 + i as f64 * 0.01,
+                                relation: decision_evidence::Relation::Lower,
+                                interval: None,
+                                low_sample: false,
+                            }),
+                            scope: Default::default(),
+                        },
+                    )
+                })
+                .collect(),
+        }));
+        frame.cards[0] = Some(Arc::new(fuze_data::champion_detail::Augment {
+            id: 101,
+            name: "巨人杀手".into(),
+            description: "对高生命值目标造成额外伤害".into(),
+            icon: String::new(),
+            rarity: Some(2),
+            win: Some(0.44),
+            pick: Some(0.05),
+            tier: Some(3),
+            provenance: String::new(),
+            evidence: Default::default(),
+        }));
+        let view = reference.cards_at(&frame, at);
+        assert!(view.suggest_reroll);
+        let advice = view.reroll_advice.as_ref().expect("exact reroll EV");
+        assert!(advice.ev_gain_points > 5.0);
+        assert!(advice.label.contains("建议重随"));
+        assert!(view.enemy_summary.contains("敌方多坦"));
+        assert!(view.matchup_cues[0]
+            .as_deref()
+            .is_some_and(|c| c.contains("克制多坦")));
     }
 
     #[test]

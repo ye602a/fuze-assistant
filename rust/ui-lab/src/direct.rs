@@ -606,12 +606,32 @@ impl Scene {
             WIDTH + (self.cards.len() as u32 - 3) * 250
         }
     }
+    fn crown_handle_note(&self) -> (String, u32) {
+        if self.reference.suggest_reroll {
+            let label = self
+                .reference
+                .reroll_advice
+                .as_ref()
+                .filter(|a| !a.label.is_empty())
+                .map(|a| a.label.clone())
+                .unwrap_or_else(|| "· 建议重随本轮".into());
+            (label, CORAL)
+        } else if !self.reference.enemy_summary.is_empty() {
+            (format!("· {}", self.reference.enemy_summary), 0x7cebe0)
+        } else if !self.caption.is_empty() {
+            (self.caption.clone(), MUTED)
+        } else {
+            ("· 拖动微调".into(), MUTED)
+        }
+    }
     fn crown_handle_bounds(&self) -> (f32, f32) {
-        let w = if self.reference.suggest_reroll {
-            210.
+        let (note, _) = self.crown_handle_note();
+        let chars = note.chars().count();
+        let w = if self.reference.suggest_reroll || !self.reference.enemy_summary.is_empty() {
+            (102. + chars as f32 * 10.2).clamp(186., 312.)
         } else if self.caption.is_empty() {
             152.
-        } else if self.caption.chars().count() <= 8 {
+        } else if chars <= 8 {
             158.
         } else {
             240.
@@ -1154,24 +1174,14 @@ impl Surface {
             GOLD_BRIGHT,
             0.95,
         );
-        let handle_note = if scene.reference.suggest_reroll {
-            "· 建议重随本轮"
-        } else if !scene.caption.is_empty() {
-            scene.caption.as_str()
-        } else {
-            "· 拖动微调"
-        };
+        let (handle_note, handle_color) = scene.crown_handle_note();
         self.draw_text_fmt(
             target,
             &scene.crown_formats.handle_zh,
-            handle_note,
+            &handle_note,
             rect(hx + 66., hy + 4., hw - 98., 15.),
-            if scene.reference.suggest_reroll {
-                CORAL
-            } else {
-                MUTED
-            },
-            0.92,
+            handle_color,
+            0.94,
         );
         self.brush.SetColor(&color_a(LINE, 0.9));
         target.DrawLine(
@@ -1725,6 +1735,8 @@ impl Surface {
                     } else {
                         (sig_accent, tag.callout.clone(), None)
                     }
+                } else if let Some(cue) = &scene.reference.matchup_cues[i] {
+                    (0x4df2e4, cue.clone(), None)
                 } else if let Some(notice) = &scene.reference.mechanisms[i] {
                     (GOLD_BRIGHT, format!("{} · {}", notice.heading, notice.summary), None)
                 } else if let Some(pivot) = &scene.reference.build_pivots[i] {
@@ -5322,6 +5334,8 @@ mod skill_tests {
             badge: "伪彩质变".into(),
             callout: "选率18× · 金阶质变核心".into(),
         });
+        reference.enemy_summary = "敌方多坦 · 多回血(补重伤)".into();
+        reference.matchup_cues[0] = Some("克制多坦 · 切坦收益大增".into());
         overlay.window.state.scene.cards = cards.into();
         overlay.window.state.scene.reference = std::sync::Arc::new(reference);
         overlay.window.state.scene.caption = "16.23".into();

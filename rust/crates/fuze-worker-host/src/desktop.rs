@@ -101,6 +101,7 @@ pub struct Status {
     pub preferences: crate::preferences::Preferences,
     pub selection: Option<crate::champ_select::View>,
     pub playing: Option<crate::champ_select::View>,
+    pub enemies: Arc<Vec<String>>,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -127,6 +128,7 @@ impl Default for Status {
             preferences: Default::default(),
             selection: None,
             playing: None,
+            enemies: Arc::default(),
         }
     }
 }
@@ -245,6 +247,7 @@ struct StatusEvents {
     connection: Option<Connection>,
     overlay: Option<Arc<crate::overlay_frame::Frame>>,
     selection: Option<crate::champ_select::View>,
+    enemies: Arc<Vec<String>>,
 }
 
 impl StatusEvents {
@@ -259,11 +262,17 @@ impl StatusEvents {
             _ => true,
         };
         let selection_changed = self.selection != status.selection;
-        if !overlay_changed && !selection_changed && self.connection == status.connection {
+        let enemies_changed = self.enemies != status.enemies;
+        if !overlay_changed
+            && !selection_changed
+            && !enemies_changed
+            && self.connection == status.connection
+        {
             return;
         }
         self.connection = status.connection;
         self.overlay.clone_from(&status.pipeline.overlay);
+        self.enemies.clone_from(&status.enemies);
         if selection_changed {
             self.selection.clone_from(&status.selection);
         }
@@ -573,6 +582,7 @@ fn engine(
                 if let Ok(mut status) = shared.status.lock() {
                     status.pipeline = controller.status();
                     status.selection = None;
+                    status.enemies = controller.enemies();
                     status_events.published(status);
                 }
                 background.allow_activation();
@@ -642,6 +652,7 @@ fn engine(
                 status.pipeline = controller.status();
                 status.selection = None;
                 status.playing = None;
+                status.enemies = controller.enemies();
                 status_events.published(status);
             }
         } else if desired == EXPORT {
@@ -658,6 +669,7 @@ fn engine(
                     .and_then(crate::record_export::save)
             };
             if let Ok(mut s) = shared.status.lock() {
+                s.enemies = controller.enemies();
                 s.notice = Some(if result.is_ok() {
                     "匿名导出已保存到本机。"
                 } else {
@@ -684,6 +696,7 @@ fn engine(
             controller.suspend();
             if let Ok(mut s) = shared.status.lock() {
                 s.mode = desired;
+                s.enemies = controller.enemies();
             }
             let manual = (!preferences.manual_directory.is_empty())
                 .then(|| std::path::Path::new(&preferences.manual_directory));
@@ -883,6 +896,7 @@ fn engine(
                 if reconfigured {
                     s.selection = None;
                     s.playing = None;
+                    s.enemies = controller.enemies();
                     s.pipeline = PipelineStatus::default();
                     s.connection = None;
                     s.verified_time = None;
@@ -967,6 +981,7 @@ fn engine(
                     s.connection = m.state();
                     s.verified_time = m.verified_age().map(crate::resources::clock_ago);
                     s.pipeline = controller.status();
+                    s.enemies = controller.enemies();
                     s.selection = champions.selection();
                     champions.refresh_playing(&mut s.playing, m.playing_champion());
                     // Only change interface language after that locale's catalogue is ready.
@@ -1018,6 +1033,7 @@ fn engine(
     if let Ok(mut s) = shared.status.lock() {
         s.done = true;
         s.mode = EXIT;
+        s.enemies = controller.enemies();
     }
 }
 fn wide(s: &str) -> Vec<u16> {
