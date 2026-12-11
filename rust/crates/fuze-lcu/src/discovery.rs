@@ -522,7 +522,7 @@ impl AutoClient {
         }
         if self.dirty {
             self.retry
-                .refresh_at(now.max(self.last_read.saturating_add(100)));
+                .refresh_at(now.max(self.last_read.saturating_add(25)));
         }
         if !self.retry.due(self.now_ms()) {
             return self.retry.state();
@@ -556,20 +556,20 @@ impl AutoClient {
             let now = self.now_ms();
             let c = self.connection.as_mut().ok_or(Error::Discovery)?;
             let mut context = c.client.context(c.pid)?;
-            if let Some(lobby) = context.bench_lobby.as_mut() {
+            if context.phase == fuze_runtime::session::Phase::ChampSelect && c.ux_pid.is_none() {
                 // Lockfile auth can belong to LeagueClient.exe; its UX child owns the window.
-                if c.ux_pid.is_none() {
-                    c.ux_pid = crate::process_watch::observations(false)
-                        .ok()
-                        .and_then(|rows| {
-                            let mut matches = rows.iter().filter(|row| {
-                                row.kind == crate::directory_auth::Kind::Ux
-                                    && (row.pid == c.pid || row.parent == c.pid)
-                            });
-                            let pid = matches.next()?.pid;
-                            matches.next().is_none().then_some(pid)
+                c.ux_pid = crate::process_watch::observations(false)
+                    .ok()
+                    .and_then(|rows| {
+                        let mut matches = rows.iter().filter(|row| {
+                            row.kind == crate::directory_auth::Kind::Ux
+                                && (row.pid == c.pid || row.parent == c.pid)
                         });
-                }
+                        let pid = matches.next()?.pid;
+                        matches.next().is_none().then_some(pid)
+                    });
+            }
+            if let Some(lobby) = context.bench_lobby.as_mut() {
                 lobby.ux_pid = c.ux_pid.unwrap_or(0);
             }
             if c.socket.is_none() && now >= c.socket_retry {
@@ -598,7 +598,15 @@ impl AutoClient {
         self.retry.finish(result, self.now_ms());
         self.last_read = self.now_ms();
         if self.event_observed() && matches!(self.retry.state(), State::Connected(_)) {
-            self.retry.refresh_at(self.last_read.saturating_add(5000));
+            let cap = if matches!(
+                self.retry.state(),
+                State::Connected(fuze_runtime::session::Phase::ChampSelect)
+            ) {
+                1000
+            } else {
+                5000
+            };
+            self.retry.refresh_at(self.last_read.saturating_add(cap));
         }
         self.retry.state()
     }

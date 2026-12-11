@@ -81,9 +81,12 @@ fn relevant(bytes: &[u8]) -> Result<Option<Invalidation>> {
         return Ok(None);
     }
     Ok(v[2]["uri"].as_str().and_then(|uri| {
-        SUBSCRIPTIONS
-            .iter()
-            .find_map(|&(path, _, kind)| (uri == path).then_some(kind))
+        SUBSCRIPTIONS.iter().find_map(|&(path, _, kind)| {
+            (uri == path
+                || (path == "/lol-champ-select/v1/session"
+                    && uri.starts_with("/lol-champ-select/v1/session/")))
+            .then_some(kind)
+        })
     }))
 }
 #[cfg(test)]

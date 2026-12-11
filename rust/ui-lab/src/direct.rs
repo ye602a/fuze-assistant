@@ -87,12 +87,14 @@ const DETAIL_HEIGHT: u32 = 210;
 // Frameless per-card crown geometry in 1080p logical game-UI pixels.
 const CROWN_W_3: u32 = 1054;
 const CROWN_W_4: u32 = 1448;
-const CROWN_H: u32 = 158;
+const CROWN_H: u32 = 170;
 const CROWN_CARD_W: f32 = 320.;
 const CROWN_CARD_Y: f32 = 44.;
-const CROWN_CARD_H: f32 = 100.;
+const CROWN_CARD_H: f32 = 112.;
 const CROWN_HANDLE_Y: f32 = 4.;
 const CROWN_HANDLE_H: f32 = 22.;
+const CROWN_ANIM_TIMER: usize = 74;
+const CROWN_ANIM_MS: f32 = 380.;
 // Riot-native Hextech petrol-obsidian + brushed gold + official teal palette.
 const BG: u32 = 0x071419;
 const PANEL: u32 = 0x0b1c23;
@@ -216,6 +218,50 @@ fn color_a(rgb: u32, a: f32) -> D2D1_COLOR_F {
         a,
     }
 }
+fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0., 1.);
+    let ch = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 255) as f32;
+        let cb = ((b >> shift) & 255) as f32;
+        (ca + (cb - ca) * t).round().clamp(0., 255.) as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+fn parse_percent_rate(text: &str) -> Option<f64> {
+    let trimmed = text.trim().strip_suffix('%')?;
+    let pct: f64 = trimmed.parse().ok()?;
+    (pct.is_finite() && (0.0..=100.0).contains(&pct)).then_some(pct / 100.0)
+}
+#[derive(Clone, Copy, Debug)]
+struct SlotAnim {
+    started: Instant,
+    prev_win: Option<f64>,
+    is_reroll_swap: bool,
+}
+unsafe fn linear_gradient_h(
+    target: &ID2D1RenderTarget,
+    left_x: f32,
+    right_x: f32,
+    stops: &[(f32, u32, f32)],
+) -> Result<ID2D1LinearGradientBrush> {
+    let raw: Vec<D2D1_GRADIENT_STOP> = stops
+        .iter()
+        .map(|&(position, rgb, alpha)| D2D1_GRADIENT_STOP {
+            position,
+            color: color_a(rgb, alpha),
+        })
+        .collect();
+    let collection =
+        target.CreateGradientStopCollection(&raw, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    target.CreateLinearGradientBrush(
+        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: windows_numerics::Vector2 { X: left_x, Y: 0. },
+            endPoint: windows_numerics::Vector2 { X: right_x, Y: 0. },
+        },
+        None,
+        &collection,
+    )
+}
 unsafe fn chamfered_path(
     factory: &ID2D1Factory,
     area: D2D_RECT_F,
@@ -328,6 +374,7 @@ unsafe fn linear_gradient_v(
 struct CrownFormats {
     tier_letter: IDWriteTextFormat,
     tier_letter_compact: IDWriteTextFormat,
+    card_title: IDWriteTextFormat,
     win_rate: IDWriteTextFormat,
     delta: IDWriteTextFormat,
     brand: IDWriteTextFormat,
@@ -424,6 +471,8 @@ struct Scene {
     detail: Option<IDWriteTextLayout>,
     scroll: f32,
     max_scroll: f32,
+    slot_anims: [Option<SlotAnim>; 4],
+    anim_override: Option<f32>,
 }
 impl Scene {
     fn new() -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -493,10 +542,11 @@ impl Scene {
             let crown_formats = CrownFormats {
                 tier_letter,
                 tier_letter_compact,
+                card_title: make_cjk(13.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
                 win_rate: make_latin(21.5, DWRITE_FONT_WEIGHT_BOLD)?,
                 delta: make_latin(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 brand: make_latin(10.5, DWRITE_FONT_WEIGHT_BOLD)?,
-                verdict: make_cjk(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                verdict: make_cjk(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
                 meta: make_cjk(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
                 sub_strip: make_cjk(11., DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
                 handle_zh: make_cjk(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
@@ -592,8 +642,40 @@ impl Scene {
                 detail: None,
                 scroll: 0.,
                 max_scroll: 0.,
+                slot_anims: [None; 4],
+                anim_override: None,
             })
         }
+    }
+    fn slot_anim_state(&self, index: usize) -> Option<(f32, Option<f64>, bool)> {
+        let anim = self.slot_anims.get(index).copied().flatten()?;
+        let t = self
+            .anim_override
+            .unwrap_or_else(|| anim.started.elapsed().as_secs_f32() * 1000. / CROWN_ANIM_MS);
+        if t >= 1.0 {
+            None
+        } else {
+            Some((t.clamp(0.0, 1.0), anim.prev_win, anim.is_reroll_swap))
+        }
+    }
+    fn has_active_anim(&self) -> bool {
+        (0..self.slot_anims.len()).any(|i| self.slot_anim_state(i).is_some())
+    }
+    fn prune_finished_anims(&mut self) -> bool {
+        let mut any_active = false;
+        for slot in &mut self.slot_anims {
+            if let Some(anim) = *slot {
+                let t = self
+                    .anim_override
+                    .unwrap_or_else(|| anim.started.elapsed().as_secs_f32() * 1000. / CROWN_ANIM_MS);
+                if t >= 1.0 {
+                    *slot = None;
+                } else {
+                    any_active = true;
+                }
+            }
+        }
+        any_active
     }
     fn width(&self) -> u32 {
         if self.crown_mode {
@@ -1327,14 +1409,51 @@ impl Surface {
             let is_gem = sig.is_some_and(|s| s.hidden_gem);
             let is_reroll = choice == Some(Choice::NotAdvised)
                 || (scene.reference.suggest_reroll && !best);
+            // Unified 380ms reroll / card-swap transition curves (t in 0..1; settled = 1.0).
+            let anim = scene.slot_anim_state(i);
+            let (anim_t, anim_prev_win, anim_is_swap) = anim
+                .map(|(t, pw, sw)| (t, pw, sw))
+                .unwrap_or((1.0, None, false));
+            let animating = anim.is_some();
+            let ease = 1.0 - (1.0 - anim_t).powi(3);
+            let flash = if animating {
+                (std::f32::consts::PI * anim_t).sin()
+            } else {
+                0.0
+            };
+            let crest_scale = if animating {
+                let pop = 1.0 + 0.14 * flash * (1.0 - anim_t * 0.4);
+                (0.58 + 0.42 * ease) * pop
+            } else {
+                1.0
+            };
+            let title_slide_y = if animating { (1.0 - ease) * 8.0 } else { 0.0 };
+            let strip_slide_y = if animating { (1.0 - ease) * 5.0 } else { 0.0 };
+            let text_alpha = if animating { 0.25 + 0.75 * ease } else { 1.0 };
+            let energy_tint = if best || (sig.is_some() && !is_gem) {
+                GOLD_BRIGHT
+            } else if is_reroll {
+                CORAL
+            } else {
+                0x6bf0e5
+            };
 
-            // Soft outer aura for preferred card or hero-signature God-Roll card
-            if best || sig.is_some() {
-                let aura_color = if best || !is_gem { GOLD_BRIGHT } else { CYAN };
-                let aura_levels: [(f32, f32, f32); 3] = if best {
-                    [(5.5, 0.08, 2.2), (3.2, 0.16, 1.8), (1.4, 0.28, 1.5)]
+            // Soft outer aura for preferred card, hero-signature God-Roll, or active reroll flash
+            if best || sig.is_some() || flash > 0.04 {
+                let aura_color = if best || (sig.is_some() && !is_gem) {
+                    GOLD_BRIGHT
+                } else if flash > 0.04 && sig.is_none() {
+                    energy_tint
                 } else {
-                    [(4.2, 0.06, 1.8), (2.4, 0.13, 1.5), (1.1, 0.22, 1.3)]
+                    CYAN
+                };
+                let boost = flash * 0.24;
+                let aura_levels: [(f32, f32, f32); 3] = if best {
+                    [(5.5, 0.08 + boost * 0.5, 2.2), (3.2, 0.16 + boost * 0.7, 1.8), (1.4, 0.28 + boost, 1.5)]
+                } else if sig.is_some() {
+                    [(4.2, 0.06 + boost * 0.5, 1.8), (2.4, 0.13 + boost * 0.7, 1.5), (1.1, 0.22 + boost, 1.3)]
+                } else {
+                    [(4.5, boost * 0.4, 1.8), (2.5, boost * 0.7, 1.5), (1.0, boost, 1.3)]
                 };
                 for (expand, alpha, stroke) in aura_levels {
                     if let Ok(aura) = chamfered_path(
@@ -1342,7 +1461,7 @@ impl Surface {
                         rect(x - expand, y - expand, w + expand * 2., h + expand * 2.),
                         9. + expand * 0.6,
                     ) {
-                        self.brush.SetColor(&color_a(aura_color, alpha));
+                        self.brush.SetColor(&color_a(aura_color, alpha.min(0.85)));
                         target.DrawGeometry(&aura, &self.brush, stroke, None);
                     }
                 }
@@ -1419,6 +1538,28 @@ impl Surface {
                     self.brush.SetColor(&color_a(BG, 0.95));
                     target.FillGeometry(&body, &self.brush, None);
                 }
+                // Horizontal Hextech energy sweep sheen across the crown when a card switches!
+                if flash > 0.03 {
+                    let sweep_w = 56.;
+                    let sx = x - sweep_w * 0.4 + (w + sweep_w * 0.4) * ease;
+                    if let Ok(sheen) = linear_gradient_h(
+                        target,
+                        sx,
+                        sx + sweep_w,
+                        &[
+                            (0.0, energy_tint, 0.0),
+                            (0.5, energy_tint, flash * 0.24),
+                            (1.0, energy_tint, 0.0),
+                        ],
+                    ) {
+                        target.PushAxisAlignedClip(
+                            &rect(x + 3., y + 3., w - 6., h - 6.),
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                        target.FillRectangle(&rect(sx, y + 3., sweep_w, h - 6.), &sheen);
+                        target.PopAxisAlignedClip();
+                    }
+                }
                 if let Ok(bevel) = linear_gradient_v(target, y, y + h, border_stops) {
                     target.DrawGeometry(
                         &body,
@@ -1433,26 +1574,44 @@ impl Surface {
                         None,
                     );
                 }
+                if flash > 0.03 {
+                    self.brush.SetColor(&color_a(energy_tint, flash * 0.68));
+                    target.DrawGeometry(&body, &self.brush, 2.1, None);
+                }
             }
             // Recessed inner filigree line
             if let Ok(inner) =
                 chamfered_path(&scene.factory, rect(x + 4., y + 4., w - 8., h - 8.), 6.5)
             {
+                let inner_rgb = if flash > 0.05 {
+                    lerp_rgb(
+                        if best || (sig.is_some() && !is_gem) {
+                            GOLD
+                        } else if is_gem || is_combo {
+                            CYAN
+                        } else {
+                            GOLD_ANTIQUE
+                        },
+                        energy_tint,
+                        flash * 0.85,
+                    )
+                } else if best || (sig.is_some() && !is_gem) {
+                    GOLD
+                } else if is_gem || is_combo {
+                    CYAN
+                } else {
+                    GOLD_ANTIQUE
+                };
                 self.brush.SetColor(&color_a(
-                    if best || (sig.is_some() && !is_gem) {
-                        GOLD
-                    } else if is_gem || is_combo {
-                        CYAN
-                    } else {
-                        GOLD_ANTIQUE
-                    },
-                    if best {
+                    inner_rgb,
+                    (if best {
                         0.42
                     } else if sig.is_some() {
                         0.36
                     } else {
                         0.24
-                    },
+                    } + flash * 0.42)
+                        .min(0.95),
                 ));
                 target.DrawGeometry(&inner, &self.brush, 0.85, None);
             }
@@ -1488,7 +1647,9 @@ impl Surface {
                     1.6,
                     None,
                 );
-                if let Ok(jewel) = diamond_path(&scene.factory, mid_x, y, if best { 4.8 } else { 4.2 }) {
+                if let Ok(jewel) =
+                    diamond_path(&scene.factory, mid_x, y, if best { 4.8 } else { 4.2 })
+                {
                     self.brush.SetColor(&color(jewel_color));
                     target.FillGeometry(&jewel, &self.brush, None);
                     self.brush.SetColor(&color(jewel_rim));
@@ -1513,58 +1674,135 @@ impl Surface {
                 }
             }
 
-            // Signature Breaking-Out Diamond Tier Crest (crisp r=17.5 metallic diamond + 38px Black letter breaking past diagonal rims)
+            // Signature Breaking-Out Diamond Tier Crest (with pop-in re-emergence & shockwave ring on reroll!)
+            let crest_cx = x + 33.;
+            let crest_cy = y + 36.;
             let skill = card.id.and_then(fuze_contract::skill_choice::get);
-            if let Some(choice_info) = skill {
-                self.draw_diamond_tier(
-                    scene,
-                    target,
-                    x + 32.,
-                    y + 31.,
-                    17.5,
-                    choice_info.key,
-                    0x4df2e4,
-                    0x071e20,
-                    0x7cebe0,
-                    0x1ca89c,
-                    false,
-                    false,
-                );
-            } else if let Some(tier) = scene.reference.tiers.get(i).copied().flatten() {
-                let (letter, fg, fill, b_top, b_bot) = tier_diamond_palette(tier);
-                self.draw_diamond_tier(
-                    scene,
-                    target,
-                    x + 32.,
-                    y + 31.,
-                    17.5,
-                    letter,
-                    fg,
-                    fill,
-                    b_top,
-                    b_bot,
-                    false,
-                    matches!(tier, fuze_data::contextual_advice::Tier::S),
-                );
-            } else {
-                let letter = if best { "S" } else { "—" };
-                self.draw_diamond_tier(
-                    scene,
-                    target,
-                    x + 32.,
-                    y + 31.,
-                    17.5,
-                    letter,
-                    if best { GOLD_BRIGHT } else { MUTED },
-                    0x0e1b21,
-                    if best { GOLD_BRIGHT } else { 0x6c828c },
-                    if best { GOLD } else { 0x354852 },
-                    false,
-                    best,
-                );
+            let (crest_letter, crest_fg, crest_fill, crest_top, crest_bot, crest_glow) =
+                if let Some(choice_info) = skill {
+                    (
+                        choice_info.key,
+                        0x4df2e4,
+                        0x071e20,
+                        0x7cebe0,
+                        0x1ca89c,
+                        false,
+                    )
+                } else if let Some(tier) = scene.reference.tiers.get(i).copied().flatten() {
+                    let (letter, fg, fill, b_top, b_bot) = tier_diamond_palette(tier);
+                    (
+                        letter,
+                        fg,
+                        fill,
+                        b_top,
+                        b_bot,
+                        matches!(tier, fuze_data::contextual_advice::Tier::S),
+                    )
+                } else {
+                    (
+                        if best { "S" } else { "—" },
+                        if best { GOLD_BRIGHT } else { MUTED },
+                        0x0e1b21,
+                        if best { GOLD_BRIGHT } else { 0x6c828c },
+                        if best { GOLD } else { 0x354852 },
+                        best,
+                    )
+                };
+            if animating {
+                // Expanding diamond shockwave halo behind crest
+                let ring_r = 17.5 + 14.5 * ease;
+                let ring_a = (1.0 - ease) * 0.72;
+                if ring_a > 0.02 {
+                    if let Ok(ring) = diamond_path(&scene.factory, crest_cx, crest_cy, ring_r) {
+                        self.brush.SetColor(&color_a(crest_top, ring_a));
+                        target.DrawGeometry(&ring, &self.brush, 1.8 * (1.0 - ease * 0.5), None);
+                    }
+                }
+                // Apply crisp scale matrix centered on (crest_cx, crest_cy) so both diamond AND breaking-out letter pop together!
+                let s_total = scale * crest_scale;
+                target.SetTransform(&windows_numerics::Matrix3x2 {
+                    M11: s_total,
+                    M12: 0.,
+                    M21: 0.,
+                    M22: s_total,
+                    M31: crest_cx * scale * (1.0 - crest_scale),
+                    M32: crest_cy * scale * (1.0 - crest_scale),
+                });
+            }
+            self.draw_diamond_tier(
+                scene,
+                target,
+                crest_cx,
+                crest_cy,
+                17.5,
+                crest_letter,
+                crest_fg,
+                crest_fill,
+                crest_top,
+                crest_bot,
+                false,
+                crest_glow || flash > 0.25,
+            );
+            if animating {
+                // Restore base viewport scale matrix
+                target.SetTransform(&windows_numerics::Matrix3x2 {
+                    M11: scale,
+                    M12: 0.,
+                    M21: 0.,
+                    M22: scale,
+                    M31: 0.,
+                    M32: 0.,
+                });
             }
 
-            // Upper Telemetry Row: Win Rate + Delta + Track Bar | Right Verdict + Sanity Name
+            // ROW 1: Prominent Current Augment Identity Name (left) + Verdict (right)
+            let (verdict_text, verdict_color) = if skill.is_some() {
+                ("技能强化", CYAN)
+            } else if sig.is_some() && is_combo {
+                ("✦ 天胡成型", GOLD_BRIGHT)
+            } else if is_gem {
+                ("✦ 伪彩质变", 0x4df2e4)
+            } else if sig.is_some() {
+                ("✦ 本命爽局", GOLD_BRIGHT)
+            } else if best && is_combo {
+                ("连携优选", GOLD_BRIGHT)
+            } else if best {
+                ("本轮优选", GOLD_BRIGHT)
+            } else if choice == Some(Choice::Conditional) {
+                ("留意搭配", CYAN)
+            } else if is_reroll {
+                ("↻ 建议重随", CORAL)
+            } else {
+                ("备选可留", MUTED)
+            };
+            let title_base_color = if best || sig.is_some() {
+                GOLD_BRIGHT
+            } else {
+                TEXT
+            };
+            let title_color = if anim_is_swap && flash > 0.05 {
+                lerp_rgb(title_base_color, energy_tint, flash * 0.75)
+            } else {
+                title_base_color
+            };
+            self.draw_text_fmt(
+                target,
+                &scene.crown_formats.card_title,
+                &card.title,
+                rect(x + 60., y + 9. + title_slide_y, 152., 20.),
+                title_color,
+                text_alpha,
+            );
+            self.draw_text_fmt(
+                target,
+                &scene.crown_formats.verdict,
+                verdict_text,
+                rect(x + 212., y + 10. + title_slide_y, w - 224., 19.),
+                verdict_color,
+                text_alpha,
+            );
+
+            // ROW 2: Rolling Win Rate + Delta + Track Bar | Right Compact Sample Count
             let history = &scene.reference.history[i];
             let (win_fg, delta_fg, bar_fg) = win_rate_colors(history.delta_points, best);
             if let Some(choice_info) = skill {
@@ -1572,31 +1810,30 @@ impl Surface {
                     target,
                     &scene.crown_formats.sub_strip,
                     &format!("强化 {} 技能", choice_info.key),
-                    rect(x + 58., y + 14., 126., 22.),
+                    rect(x + 60., y + 36. + title_slide_y * 0.6, 150., 20.),
                     CYAN,
-                    1.,
-                );
-                self.draw_text_fmt(
-                    target,
-                    &scene.crown_formats.handle_zh,
-                    &card.title,
-                    rect(x + 58., y + 34., 126., 18.),
-                    TEXT,
-                    0.92,
+                    text_alpha,
                 );
             } else {
-                let win_text = history
+                let target_rate = history
                     .rate
-                    .map(|r| format!("{:.1}%", r.value * 100.))
-                    .filter(|s| !s.is_empty())
+                    .map(|r| r.value)
+                    .or_else(|| parse_percent_rate(&card.win));
+                let display_rate = match (animating, anim_prev_win, target_rate) {
+                    (true, Some(prev), Some(curr)) => Some(prev + (curr - prev) * f64::from(ease)),
+                    _ => target_rate,
+                };
+                let win_text = display_rate
+                    .map(|r| format!("{:.1}%", r * 100.))
                     .unwrap_or_else(|| card.win.clone());
+                let win_y = y + 30. + if anim_prev_win.is_none() { title_slide_y * 0.7 } else { 0.0 };
                 self.draw_text_fmt(
                     target,
                     &scene.crown_formats.win_rate,
                     &win_text,
-                    rect(x + 58., y + 10., 84., 28.),
+                    rect(x + 60., win_y, 84., 28.),
                     win_fg,
-                    1.,
+                    if anim_prev_win.is_some() { 1.0 } else { text_alpha },
                 );
                 // Measure exact win-rate width so delta never collides
                 let win_w = (|| -> Result<f32> {
@@ -1619,20 +1856,40 @@ impl Surface {
                         target,
                         &scene.crown_formats.delta,
                         &delta_str,
-                        rect(x + 58. + win_w + 5., y + 17., 56., 18.),
+                        rect(x + 60. + win_w + 5., win_y + 7., 58., 18.),
                         delta_fg,
-                        0.98,
+                        text_alpha * 0.98,
+                    );
+                }
+                if let Some(n) = history.rate.and_then(|r| r.games) {
+                    let sample_short = if n < 200 {
+                        format!("{}*", sample_count(n))
+                    } else {
+                        sample_count(n)
+                    };
+                    self.draw_text_fmt(
+                        target,
+                        &scene.crown_formats.meta,
+                        &sample_short,
+                        rect(x + 230., y + 39., w - 242., 16.),
+                        MUTED,
+                        text_alpha * 0.88,
                     );
                 }
                 // Sleek metallic win-rate track + hero-average diamond baseline marker
-                let bar_x = x + 59.;
-                let bar_y = y + 42.;
-                let bar_w = 125.;
+                let bar_x = x + 61.;
+                let bar_y = y + 59.;
+                let bar_w = 164.;
                 self.rounded(target, rect(bar_x, bar_y, bar_w, 3.), 1.5, 0x12262e, None);
-                if let Some(rate) = history.rate.filter(|r| r.value > 0.) {
+                if let Some(rate_val) = display_rate.filter(|r| *r > 0.) {
+                    let fill_ratio = if anim_prev_win.is_none() && animating {
+                        win_bar_ratio(rate_val) * ease
+                    } else {
+                        win_bar_ratio(rate_val)
+                    };
                     self.rounded(
                         target,
-                        rect(bar_x, bar_y, bar_w * win_bar_ratio(rate.value), 3.),
+                        rect(bar_x, bar_y, (bar_w * fill_ratio).max(2.), 3.),
                         1.5,
                         bar_fg,
                         None,
@@ -1647,66 +1904,16 @@ impl Surface {
                 }
             }
 
-            // Right Verdict & Sanity Name + Sample (guaranteed >=12px gap from delta)
-            let (verdict_text, verdict_color) = if skill.is_some() {
-                ("技能强化", CYAN)
-            } else if sig.is_some() && is_combo {
-                ("✦ 天胡成型", GOLD_BRIGHT)
-            } else if is_gem {
-                ("✦ 伪彩质变", 0x4df2e4)
-            } else if sig.is_some() {
-                ("✦ 本命爽局", GOLD_BRIGHT)
-            } else if best && is_combo {
-                ("连携优选", GOLD_BRIGHT)
-            } else if best {
-                ("本轮优选", GOLD_BRIGHT)
-            } else if choice == Some(Choice::Conditional) {
-                ("留意搭配", CYAN)
-            } else if is_reroll {
-                ("↻ 建议重随", CORAL)
-            } else {
-                ("备选可留", MUTED)
-            };
-            self.draw_text_fmt(
-                target,
-                &scene.crown_formats.verdict,
-                verdict_text,
-                rect(x + 190., y + 12., w - 202., 19.),
-                verdict_color,
-                1.,
-            );
-            let sample_short = history
-                .rate
-                .and_then(|r| r.games)
-                .map(|n| {
-                    if n < 200 {
-                        format!("{}*", sample_count(n))
-                    } else {
-                        sample_count(n)
-                    }
-                });
-            let meta_line = match sample_short {
-                Some(s) => format!("{} · {s}", card.title),
-                None => card.title.clone(),
-            };
-            self.draw_text_fmt(
-                target,
-                &scene.crown_formats.meta,
-                &meta_line,
-                rect(x + 188., y + 32., w - 200., 16.),
-                MUTED,
-                0.92,
-            );
-
-            // Lower Recessed Tactical Signal Strip
-            let strip_rect = rect(x + 12., y + 60., w - 24., 28.);
+            // ROW 3: Lower Recessed Tactical Signal Strip
+            let strip_y = y + 71.;
+            let strip_rect = rect(x + 12., strip_y, w - 24., 28.);
             if let Ok(strip_path) = chamfered_path(&scene.factory, strip_rect, 4.) {
                 self.brush.SetColor(&color_a(0x050e12, 0.84));
                 target.FillGeometry(&strip_path, &self.brush, None);
                 self.brush.SetColor(&color_a(
                     if best {
                         0x4e3e20
-                    } else if is_combo {
+                    } else if is_combo || is_gem {
                         0x1b4c4c
                     } else {
                         0x1b323b
@@ -1768,8 +1975,8 @@ impl Surface {
                     }
                 };
 
-            if let Ok(dot) = diamond_path(&scene.factory, x + 22., y + 74., 3.2) {
-                self.brush.SetColor(&color(strip_accent));
+            if let Ok(dot) = diamond_path(&scene.factory, x + 22., strip_y + 14., 3.2) {
+                self.brush.SetColor(&color_a(strip_accent, text_alpha));
                 target.FillGeometry(&dot, &self.brush, None);
             }
             let text_w = if strip_rate.is_some() {
@@ -1781,7 +1988,7 @@ impl Surface {
                 target,
                 &scene.crown_formats.sub_strip,
                 &strip_text,
-                rect(x + 30., y + 66., text_w, 17.),
+                rect(x + 30., strip_y + 6. + strip_slide_y, text_w, 17.),
                 if current_route.is_some() {
                     TEXT
                 } else if strip_accent == MUTED || strip_accent == QUIET {
@@ -1789,16 +1996,16 @@ impl Surface {
                 } else {
                     strip_accent
                 },
-                0.96,
+                text_alpha * 0.96,
             );
             if let Some(rate_txt) = strip_rate {
                 self.draw_text_fmt(
                     target,
                     &scene.crown_formats.delta,
                     &rate_txt,
-                    rect(x + w - 62., y + 65., 46., 18.),
+                    rect(x + w - 62., strip_y + 5. + strip_slide_y, 46., 18.),
                     CYAN,
-                    1.,
+                    text_alpha,
                 );
             }
         }
@@ -3476,6 +3683,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             }
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == CROWN_ANIM_TIMER => {
+            let (still_active, crown_mode) = {
+                let s = &mut *pointer;
+                (s.scene.prune_finished_anims(), s.scene.crown_mode)
+            };
+            if !still_active || !crown_mode {
+                KillTimer(Some(hwnd), CROWN_ANIM_TIMER).ok();
+            }
+            if crown_mode {
+                let _ = (&mut *pointer).draw_layered(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == 73 => {
             let hide = {
                 let s = &*pointer;
@@ -3487,6 +3707,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             };
             if let Some(handle) = hide {
                 KillTimer(Some(hwnd), 73).ok();
+                KillTimer(Some(hwnd), CROWN_ANIM_TIMER).ok();
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 if let Some(h) = handle {
                     let _ = ShowWindow(h, SW_HIDE);
@@ -4017,6 +4238,8 @@ impl HostOverlay {
             unsafe {
                 size_to_content(self.window.hwnd, &self.window.state, false);
                 KillTimer(Some(self.window.hwnd), 73).ok();
+                KillTimer(Some(self.window.hwnd), CROWN_ANIM_TIMER).ok();
+                self.window.state.scene.slot_anims = [None; 4];
                 self.window.state.show_all(self.window.hwnd, false);
             }
             return Ok(true);
@@ -4136,6 +4359,29 @@ impl HostOverlay {
                     c.id.filter(|_| !c.icon.is_empty())
                         .map(|id| (id, c.icon.clone()))
                 }));
+                let mut anim_started = false;
+                if scene.crown_mode {
+                    let now = Instant::now();
+                    for i in 0..cards.len().min(4) {
+                        let new_id = cards[i].id;
+                        let prev_card = scene.cards.get(i);
+                        let prev_id = prev_card.and_then(|c| c.id);
+                        if new_id.is_some() && new_id != prev_id {
+                            let prev_win = scene
+                                .reference
+                                .history
+                                .get(i)
+                                .and_then(|h| h.rate.map(|r| r.value))
+                                .or_else(|| prev_card.and_then(|c| parse_percent_rate(&c.win)));
+                            scene.slot_anims[i] = Some(SlotAnim {
+                                started: now,
+                                prev_win,
+                                is_reroll_swap: prev_id.is_some(),
+                            });
+                            anim_started = true;
+                        }
+                    }
+                }
                 scene.cards = cards;
                 scene.caption = caption;
                 scene.select(scene.selected)?;
@@ -4152,6 +4398,9 @@ impl HostOverlay {
                 }
                 self.revisions += 1;
                 unsafe {
+                    if anim_started {
+                        let _ = SetTimer(Some(self.window.hwnd), CROWN_ANIM_TIMER, 16, None);
+                    }
                     self.window.state.repaint(self.window.hwnd);
                 }
             }
@@ -5349,6 +5598,23 @@ mod skill_tests {
         if let Some(path) = std::env::var_os("FUZE_CROWN_REVIEW") {
             img.save(Path::new(&path))?;
         }
+        // Also verify mid-reroll transition frame (slot 1 swapped from 47.7% -> 57.6% at t=0.45)
+        overlay.window.state.scene.slot_anims[1] = Some(SlotAnim {
+            started: Instant::now(),
+            prev_win: Some(0.477),
+            is_reroll_swap: true,
+        });
+        overlay.window.state.scene.anim_override = Some(0.45);
+        assert!(overlay.window.state.scene.has_active_anim());
+        let anim_img = overlay.pixels()?;
+        assert_eq!(anim_img.width(), CROWN_W_3);
+        assert_eq!(anim_img.height(), CROWN_H);
+        assert_ne!(anim_img.as_raw(), img.as_raw());
+        if let Some(path) = std::env::var_os("FUZE_CROWN_ANIM_REVIEW") {
+            anim_img.save(Path::new(&path))?;
+        }
+        overlay.window.state.scene.anim_override = None;
+        overlay.window.state.scene.slot_anims = [None; 4];
         unsafe {
             // Verify Crown Canvas uses WS_EX_LAYERED | WS_EX_TRANSPARENT for true cross-process click-through!
             let canvas_ex = GetWindowLongPtrW(overlay.window.hwnd, GWL_EXSTYLE) as u32;

@@ -10,10 +10,7 @@ pub struct Lobby {
 impl Lobby {
     pub(crate) fn parse(session: &Value, game: u64) -> Option<Self> {
         if session["benchEnabled"] != true
-            || matches!(
-                session["timer"]["phase"].as_str(),
-                Some("GAME_STARTING" | "PLANNING")
-            )
+            || matches!(session["timer"]["phase"].as_str(), Some("GAME_STARTING"))
         {
             return None;
         }
@@ -182,6 +179,13 @@ mod tests {
             Ok(Attempt::Accepted)
         );
         assert_eq!(sent, [22, 22]);
+
+        let mut planning = session.clone();
+        planning["timer"] = json!({"phase": "PLANNING"});
+        assert!(Lobby::parse(&planning, 81).is_some());
+        let mut starting = session.clone();
+        starting["timer"] = json!({"phase": "GAME_STARTING"});
+        assert!(Lobby::parse(&starting, 81).is_none());
 
         let stopped = |l| {
             assert_eq!(
