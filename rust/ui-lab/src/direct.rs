@@ -672,6 +672,10 @@ impl Scene {
             Some((t.clamp(0.0, 1.0), anim.prev_win, anim.is_reroll_swap))
         }
     }
+    #[cfg(test)]
+    fn has_active_anim(&self) -> bool {
+        (0..self.slot_anims.len()).any(|i| self.slot_anim_state(i).is_some())
+    }
     fn prune_finished_anims(&mut self) -> bool {
         let mut any_active = false;
         for slot in &mut self.slot_anims {
