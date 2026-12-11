@@ -13,6 +13,106 @@ import {
     QuickChip, SegmentBar, Panel, SectionTitle, Navigation, Scrollbar, NoticeBar
 } from "components.slint";
 
+component StageCard inherits Rectangle {
+    in property <bool> active: false;
+    in property <bool> known: true;
+    in property <bool> highlight: false;
+    in property <bool> compact: false;
+    in property <string> tier: "";
+    in property <string> status-tag: "就绪";
+    in property <string> eyebrow: "";
+    in property <string> title: "";
+    in property <string> meta: "";
+    in property <image> art;
+    in property <bool> has-art: true;
+    in property <image> emblem;
+
+    background: #08151b;
+    border-width: 1px;
+    border-color: root.highlight ? Theme.gold : root.active ? Theme.gold-dim : #4e3d20;
+    border-radius: 3px;
+    clip: true;
+
+    Rectangle {
+        x: 1px; y: 1px; width: parent.width - 2px; height: 111px;
+        background: root.highlight
+            ? @linear-gradient(180deg, #153138 0%, #0b1c22 100%)
+            : @linear-gradient(180deg, #11242b 0%, #09171d 100%);
+    }
+    Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: 2px;
+        background: root.highlight ? Theme.gold-bright : root.active ? Theme.gold : Theme.gold-deep;
+    }
+    if root.active && root.known && root.tier != "": TierDiamondCrest {
+        x: parent.width - 50px; y: 8px; size: 40px;
+        tier: root.tier;
+    }
+    if !(root.active && root.known && root.tier != ""): Rectangle {
+        x: parent.width - 54px; y: 10px; width: 44px; height: 20px; border-radius: 2px;
+        background: #08161ccc;
+        border-width: 1px;
+        border-color: root.active ? Theme.gold : #245c5a;
+        Label {
+            width: parent.width; height: parent.height;
+            text: root.status-tag;
+            color: root.active ? Theme.gold-bright : Theme.blue;
+            font-size: 10.5px; font-weight: 700; horizontal-alignment: center;
+        }
+    }
+    Rectangle {
+        x: (parent.width - 66px) / 2; y: 20px; width: 66px; height: 66px; border-radius: 33px;
+        background: #061015;
+        border-width: 1.5px;
+        border-color: root.highlight ? Theme.gold-bright : root.active && root.known ? Theme.gold : Theme.gold-dim;
+        clip: true;
+        if root.has-art: Image {
+            x: 5px; y: 5px; width: 56px; height: 56px;
+            source: root.art; image-fit: contain;
+            opacity: root.active && !root.known ? 0.25 : 0.96;
+        }
+        if !root.has-art: Image {
+            x: 19px; y: 19px; width: 28px; height: 28px;
+            source: @image-url("assets/hex-crest.svg");
+            colorize: root.known ? Theme.gold : Theme.muted;
+            opacity: root.known ? 0.85 : 0.35;
+            image-fit: contain;
+        }
+    }
+    Rectangle {
+        x: 1px; y: 112px; width: parent.width - 2px; height: 1px;
+        background: root.highlight ? #c89b3c88 : Theme.gold-deep;
+    }
+    Rectangle {
+        x: (parent.width - 28px) / 2; y: 98px; width: 28px; height: 28px; border-radius: 14px;
+        background: #09161c;
+        border-width: 1.5px;
+        border-color: root.highlight ? Theme.gold-bright : Theme.gold;
+        Image {
+            x: 6px; y: 6px; width: 16px; height: 16px;
+            source: root.emblem;
+            colorize: root.highlight ? Theme.gold-bright : Theme.gold;
+            image-fit: contain;
+        }
+    }
+    Label {
+        x: 10px; y: 133px; width: parent.width - 20px; height: 16px;
+        text: root.eyebrow;
+        color: root.highlight ? Theme.blue : Theme.gold;
+        font-size: 11px; font-weight: 600; letter-spacing: 0.8px; horizontal-alignment: center;
+    }
+    Label {
+        x: 10px; y: 154px; width: parent.width - 20px; height: 26px;
+        text: root.title;
+        color: Theme.gold-bright;
+        font-size: root.compact ? 16px : 18px; font-weight: 700; letter-spacing: 0.6px; horizontal-alignment: center;
+    }
+    Label {
+        x: 10px; y: 186px; width: parent.width - 20px; height: 18px;
+        text: root.meta;
+        color: Theme.muted; font-size: 11px; letter-spacing: 0.3px; horizontal-alignment: center;
+    }
+}
+
 export component Workbench inherits Window {
     title: HostState.offline ? "符择 · 离线预览" : "符择 · 海克斯大乱斗助手";
     icon: @image-url("../../../public/fuze.png");
@@ -105,6 +205,7 @@ export component Workbench inherits Window {
     private property <string> ocr-val: HostState.connected ? HostState.ocr-value : root.paused ? "已暂停" : root.health == 0 ? "已就绪" : "运行中";
     private property <color> ocr-tone: HostState.connected ? (HostState.ocr-tone == 3 ? Theme.red : HostState.ocr-tone == 2 ? Theme.yellow : HostState.ocr-tone == 1 ? Theme.green : Theme.blue) : root.paused ? Theme.yellow : root.health == 0 ? Theme.blue : Theme.green;
     private property <string> data-ver: HostState.connected ? HostState.data-version : "16.23";
+    private property <string> data-patch: HostState.connected ? HostState.data-patch : "16.23";
     private property <bool> pref-overlay: HostState.connected && HostState.preferences.length > 2 ? HostState.preferences[2].checked : root.preview-overlay;
     private property <bool> pref-champ: HostState.connected && HostState.preferences.length > 4 ? HostState.preferences[4].checked : root.preview-champ;
     private property <bool> pref-auto-items: HostState.connected && HostState.preferences.length > 8 ? HostState.preferences[8].checked : root.preview-auto-items;
@@ -328,7 +429,7 @@ export component Workbench inherits Window {
                                     Image { x: 14px; y: 17px; width: 18px; height: 18px; source: @image-url("assets/data.svg"); colorize: Theme.gold; }
                                     Label { x: 40px; y: 6px; width: 78px; height: 16px; text: "数据版本"; color: Theme.muted; font-size: 11px; letter-spacing: 0.8px; }
                                     Rectangle { x: 40px; y: 31px; width: 6px; height: 6px; border-radius: 3px; background: HostState.connected && HostState.data-mismatch ? Theme.yellow : Theme.green; }
-                                    NumLabel { x: 51px; y: 23px; width: 70px; height: 22px; text: root.data-ver; color: Theme.gold-bright; font-size: 16px; font-weight: 700; }
+                                    NumLabel { x: 51px; y: 23px; width: 70px; height: 22px; text: root.data-patch; color: Theme.gold-bright; font-size: 16px; font-weight: 700; }
                                 }
                             }
                         }
@@ -386,14 +487,35 @@ export component Workbench inherits Window {
                                 }
                             }
 
-                            // 3-Column Hextech Cards (TFT-Hextech-Helper horizon diamond emblem + strict 3-line non-wrapping stack!)
-                            HorizontalLayout {
+                            // Live Production Stage: iterates real HostState.slots (supports 3-card & 4-card Maestro natively!)
+                            if root.has-cards && HostState.connected && HostState.slots.length > 0: HorizontalLayout {
+                                height: 222px; spacing: HostState.slots.length > 3 ? 10px : 14px;
+                                for slot[index] in HostState.slots: StageCard {
+                                    opacity: UiMotion.reveal(page-entrance.progress, 1);
+                                    active: true;
+                                    known: slot.known;
+                                    highlight: slot.known && slot.preferred;
+                                    compact: HostState.slots.length > 3;
+                                    tier: slot.tier;
+                                    status-tag: slot.known ? "已识" : "待补";
+                                    art: slot.icon;
+                                    has-art: slot.has-icon;
+                                    emblem: slot.preferred ? @image-url("assets/spark.svg") : @image-url("assets/bolt.svg");
+                                    eyebrow: slot.known ? (slot.hint != "" ? slot.hint : "已识别") : "等待清晰画面";
+                                    title: slot.known ? slot.name : "待识别";
+                                    meta: slot.known && slot.preferred ? "本轮优选 · 浮窗同步高亮" : slot.known ? ("卡位 0" + (index + 1) + " · 浮窗同步显示") : "卡位 0" + (index + 1) + " · 识别中";
+                                }
+                            }
+
+                            // Idle / Offline Preview 3-Column Hextech Showcase
+                            if !(root.has-cards && HostState.connected && HostState.slots.length > 0): HorizontalLayout {
                                 height: 222px; spacing: 14px;
                                 for card[index] in [
                                     {
                                         sample-eyebrow: "T1 梯队 · 胜率领先",
                                         sample-name: "裁决使",
                                         sample-meta: "左侧卡位 · 浮窗同步高亮",
+                                        sample-tier: "S",
                                         idle-eyebrow: "阶段 01",
                                         idle-title: "选人辅助",
                                         idle-meta: "阵容参考 · 一键出装",
@@ -404,6 +526,7 @@ export component Workbench inherits Window {
                                         sample-eyebrow: "T2 梯队 · 稳定备选",
                                         sample-name: "超凡邪恶",
                                         sample-meta: "中间卡位 · 浮窗同步显示",
+                                        sample-tier: "A",
                                         idle-eyebrow: "阶段 02",
                                         idle-title: "引擎预热",
                                         idle-meta: "窗口锁定 · 零感待命",
@@ -414,110 +537,27 @@ export component Workbench inherits Window {
                                         sample-eyebrow: "T2 梯队 · 稳定备选",
                                         sample-name: "神射法师",
                                         sample-meta: "右侧卡位 · 浮窗同步显示",
+                                        sample-tier: "B",
                                         idle-eyebrow: "阶段 03",
                                         idle-title: "三卡决策",
                                         idle-meta: "梯队对比 · 连携提示",
                                         art: @image-url("assets/courageofthecolossus_large.png"),
                                         emblem: @image-url("assets/spark.svg")
                                     }
-                                ]: card-tile := Rectangle {
-                                    private property <bool> known: HostState.connected
-                                        ? (index < HostState.slots.length ? HostState.slots[index].known : false)
-                                        : !(root.health == 2 && index == 1);
-                                    private property <bool> highlight: root.has-cards && index == 0 && card-tile.known;
+                                ]: StageCard {
+                                    private property <bool> sample-known: !(root.health == 2 && index == 1);
                                     opacity: UiMotion.reveal(page-entrance.progress, 1);
-                                    background: #08151b;
-                                    border-width: 1px;
-                                    border-color: card-tile.highlight ? Theme.gold : root.has-cards ? Theme.gold-dim : #4e3d20;
-                                    border-radius: 3px;
-                                    clip: true;
-
-                                    // Top artwork backdrop (0..112px) — Riot petrol-obsidian sheen
-                                    Rectangle {
-                                        x: 1px; y: 1px; width: parent.width - 2px; height: 111px;
-                                        background: card-tile.highlight
-                                            ? @linear-gradient(180deg, #153138 0%, #0b1c22 100%)
-                                            : @linear-gradient(180deg, #11242b 0%, #09171d 100%);
-                                    }
-                                    // Top 2px metallic accent bar
-                                    Rectangle {
-                                        x: 0px; y: 0px; width: parent.width; height: 2px;
-                                        background: card-tile.highlight ? Theme.gold-bright : root.has-cards ? Theme.gold : Theme.gold-deep;
-                                    }
-                                    // Signature Breaking-Out Diamond Tier Crest when active, or crisp ready badge when idle
-                                    if root.has-cards && card-tile.known: TierDiamondCrest {
-                                        x: parent.width - 50px; y: 8px; size: 40px;
-                                        tier: index == 0 ? "S" : index == 1 ? "A" : "B";
-                                    }
-                                    if !root.has-cards || !card-tile.known: Rectangle {
-                                        x: parent.width - 54px; y: 10px; width: 44px; height: 20px; border-radius: 2px;
-                                        background: #08161ccc;
-                                        border-width: 1px;
-                                        border-color: root.has-cards ? Theme.gold : #245c5a;
-                                        Label {
-                                            width: parent.width; height: parent.height;
-                                            text: root.has-cards ? "待补" : "就绪";
-                                            color: root.has-cards ? Theme.gold-bright : Theme.blue;
-                                            font-size: 10.5px; font-weight: 700; horizontal-alignment: center;
-                                        }
-                                    }
-                                    // Center augment artwork medallion
-                                    Rectangle {
-                                        x: (parent.width - 66px) / 2; y: 20px; width: 66px; height: 66px; border-radius: 33px;
-                                        background: #061015;
-                                        border-width: 1.5px;
-                                        border-color: card-tile.highlight ? Theme.gold-bright : root.has-cards && card-tile.known ? Theme.gold : Theme.gold-dim;
-                                        clip: true;
-                                        Image {
-                                            x: 5px; y: 5px; width: 56px; height: 56px;
-                                            source: card.art; image-fit: contain;
-                                            opacity: root.has-cards && !card-tile.known ? 0.25 : 0.96;
-                                        }
-                                    }
-
-                                    // Horizon seam divider + iconic centered crest medallion straddling the seam!
-                                    Rectangle {
-                                        x: 1px; y: 112px; width: parent.width - 2px; height: 1px;
-                                        background: card-tile.highlight ? #c89b3c88 : Theme.gold-deep;
-                                    }
-                                    Rectangle {
-                                        x: (parent.width - 28px) / 2; y: 98px; width: 28px; height: 28px; border-radius: 14px;
-                                        background: #09161c;
-                                        border-width: 1.5px;
-                                        border-color: card-tile.highlight ? Theme.gold-bright : Theme.gold;
-                                        Image {
-                                            x: 6px; y: 6px; width: 16px; height: 16px;
-                                            source: card.emblem;
-                                            colorize: card-tile.highlight ? Theme.gold-bright : Theme.gold;
-                                            image-fit: contain;
-                                        }
-                                    }
-
-                                    // Strict 3-line centered typographic stack (ZERO awkward line wraps!)
-                                    // Line 1: Eyebrow (11px gold/cyan)
-                                    Label {
-                                        x: 12px; y: 133px; width: parent.width - 24px; height: 16px;
-                                        text: root.has-cards
-                                            ? (card-tile.known ? (HostState.connected && index < HostState.slots.length && HostState.slots[index].hint != "" ? HostState.slots[index].hint : card.sample-eyebrow) : "等待清晰画面")
-                                            : card.idle-eyebrow;
-                                        color: card-tile.highlight ? Theme.blue : Theme.gold;
-                                        font-size: 11px; font-weight: 600; letter-spacing: 1px; horizontal-alignment: center;
-                                    }
-                                    // Line 2: Primary Title (18px Bold ivory)
-                                    Label {
-                                        x: 12px; y: 154px; width: parent.width - 24px; height: 26px;
-                                        text: root.has-cards
-                                            ? (card-tile.known ? (HostState.connected && index < HostState.slots.length ? HostState.slots[index].name : card.sample-name) : "待识别")
-                                            : card.idle-title;
-                                        color: Theme.gold-bright;
-                                        font-size: 18px; font-weight: 700; letter-spacing: 1px; horizontal-alignment: center;
-                                    }
-                                    // Line 3: Single-line Meta (11px muted)
-                                    Label {
-                                        x: 12px; y: 186px; width: parent.width - 24px; height: 18px;
-                                        text: root.has-cards ? card.sample-meta : card.idle-meta;
-                                        color: Theme.muted; font-size: 11px; letter-spacing: 0.4px; horizontal-alignment: center;
-                                    }
+                                    active: root.has-cards;
+                                    known: self.sample-known;
+                                    highlight: root.has-cards && index == 0 && self.sample-known;
+                                    tier: root.has-cards && self.sample-known ? card.sample-tier : "";
+                                    status-tag: root.has-cards ? "待补" : "就绪";
+                                    art: card.art;
+                                    has-art: true;
+                                    emblem: card.emblem;
+                                    eyebrow: root.has-cards ? (self.sample-known ? card.sample-eyebrow : "等待清晰画面") : card.idle-eyebrow;
+                                    title: root.has-cards ? (self.sample-known ? card.sample-name : "待识别") : card.idle-title;
+                                    meta: root.has-cards ? card.sample-meta : card.idle-meta;
                                 }
                             }
 

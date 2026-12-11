@@ -11,6 +11,7 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
     },
     thread,
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -51,28 +52,63 @@ impl Geometry {
     }
 }
 type Pending = HashMap<PathBuf, (Geometry, Arc<AtomicBool>)>;
-type Writer = (Mutex<Pending>, Condvar);
+#[derive(Default)]
+struct WriteQueue {
+    pending: Pending,
+    queued: u64,
+    completed: u64,
+    failed_batch: u64,
+}
+
+type Writer = (Mutex<WriteQueue>, Condvar);
+static WRITER: OnceLock<Option<Arc<Writer>>> = OnceLock::new();
+
+/// Wait for geometry queued before this call, including the batch already on disk IO.
+/// Returns false if the wait times out or a batch in that interval fails to save.
+pub fn flush_pending(timeout: Duration) -> bool {
+    let Some(writer) = WRITER.get() else {
+        return true;
+    };
+    let Some(writer) = writer else { return false };
+    let (lock, wake) = &**writer;
+    let Ok(state) = lock.lock() else { return false };
+    let (before, target) = (state.completed, state.queued);
+    wake.wait_timeout_while(state, timeout, |state| state.completed < target)
+        .is_ok_and(|(state, _)| {
+            state.completed >= target && (before == target || state.failed_batch <= before)
+        })
+}
 
 fn writer() -> Option<Arc<Writer>> {
-    static WRITER: OnceLock<Option<Arc<Writer>>> = OnceLock::new();
     WRITER
         .get_or_init(|| {
-            let shared = Arc::new((Mutex::new(Pending::new()), Condvar::new()));
+            let shared = Arc::new((Mutex::new(WriteQueue::default()), Condvar::new()));
             let worker = shared.clone();
             thread::Builder::new()
                 .name("fuze-window-save".into())
                 .spawn(move || {
                     let (lock, wake) = &*worker;
                     loop {
-                        let Ok(pending) = lock.lock() else { break };
-                        let Ok(mut pending) = wake.wait_while(pending, |p| p.is_empty()) else {
+                        let Ok(state) = lock.lock() else { break };
+                        let Ok(mut state) = wake.wait_while(state, |s| s.pending.is_empty()) else {
                             break;
                         };
-                        let writes = take(&mut *pending);
-                        drop(pending);
+                        let generation = state.queued;
+                        let writes = take(&mut state.pending);
+                        drop(state);
+
+                        let mut any_failed = false;
                         for (path, (geometry, failed)) in writes {
-                            failed.store(save(&path, geometry).is_err(), Ordering::Release);
+                            let write_failed = save(&path, geometry).is_err();
+                            failed.store(write_failed, Ordering::Release);
+                            any_failed |= write_failed;
                         }
+                        let Ok(mut state) = lock.lock() else { break };
+                        state.completed = generation;
+                        if any_failed {
+                            state.failed_batch = generation;
+                        }
+                        wake.notify_all();
                     }
                 })
                 .ok()?;
@@ -181,14 +217,17 @@ impl Memory {
             return;
         }
         let (lock, wake) = &**writer;
-        let Ok(mut pending) = lock.lock() else {
+        let Ok(mut state) = lock.lock() else {
             self.failed.store(true, Ordering::Release);
             return;
         };
         // The process-wide queue owns the write even after the window is dropped.
-        pending.insert(path.clone(), (next, self.failed.clone()));
+        state
+            .pending
+            .insert(path.clone(), (next, self.failed.clone()));
+        state.queued += 1;
         self.last = Some(next);
-        wake.notify_one();
+        wake.notify_all();
     }
 }
 unsafe fn read_window(hwnd: HWND) -> Option<Geometry> {
@@ -225,18 +264,11 @@ mod tests {
     use std::{
         fs,
         path::Path,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     #[test]
     fn windows_share_a_writer_and_keep_independent_save_results() {
-        fn wait_until(mut ready: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !ready() {
-                assert!(Instant::now() < deadline, "window save did not complete");
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
         fn read(path: &Path) -> Option<Geometry> {
             serde_json::from_slice(&fs::read(path).ok()?).ok()
         }
@@ -270,7 +302,9 @@ mod tests {
         };
         first.queue(Some(initial));
         second.queue(Some(initial));
-        wait_until(|| second.failed() && read(&first_path) == Some(initial));
+        let _ = flush_pending(Duration::from_secs(5));
+        assert!(second.failed());
+        assert_eq!(read(&first_path), Some(initial));
         assert!(!first.failed());
 
         fs::remove_file(&blocked).unwrap();
@@ -278,7 +312,9 @@ mod tests {
         let moved = Geometry { x: 100, ..initial };
         first.queue(Some(moved));
         drop(first);
-        wait_until(|| !second.failed() && read(&first_path) == Some(moved));
+        assert!(flush_pending(Duration::from_secs(5)));
+        assert_eq!(read(&first_path), Some(moved));
+        assert!(!second.failed());
         assert_eq!(Memory::from_path(Some(second_path)).initial, Some(initial));
         fs::remove_dir_all(root).unwrap();
     }

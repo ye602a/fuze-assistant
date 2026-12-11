@@ -492,6 +492,9 @@ pub fn launch_current(bundled: &Path) -> Result<()> {
     }
     let directory = application_directory(bundled)?;
     let _lock = lock(&directory)?;
+    if crate::in_place_update::recovery_pending(&directory) {
+        return Err("update-recovery-required");
+    }
     finalize_player_layout(&directory)?;
     start(&directory)
 }
@@ -573,11 +576,14 @@ pub(crate) fn launch_with(
     Ok(())
 }
 fn start(directory: &Path) -> Result<()> {
-    start_mode(directory, false)
+    start_mode(directory, false, false)
 }
 /// Runs the real native window hidden, with live monitoring disabled, and waits for clean exit.
 pub(crate) fn start_smoke(directory: &Path) -> Result<()> {
-    start_mode(directory, true)
+    start_mode(directory, true, false)
+}
+pub(crate) fn start_updated(directory: &Path) -> Result<()> {
+    start_mode(directory, false, true)
 }
 pub fn finalize_player_layout(directory: &Path) -> Result<()> {
     let build: serde_json::Value = serde_json::from_slice(&update_channel::bounded(
@@ -597,13 +603,16 @@ pub fn finalize_player_layout(directory: &Path) -> Result<()> {
         }
         fs::rename(legacy, formal).map_err(|_| "update-file-in-use")?;
     }
+    remove_obsolete_player_files(directory);
+    Ok(())
+}
+pub(crate) fn remove_obsolete_player_files(directory: &Path) {
     for name in include_str!("../../../obsolete-player-files.txt").lines() {
         let path = directory.join(name);
         if path.exists() && crate::local_setup::regular(&path).is_ok() {
             let _ = fs::remove_file(path);
         }
     }
-    Ok(())
 }
 pub fn desktop_program(directory: &Path) -> Result<PathBuf> {
     let build: serde_json::Value = serde_json::from_slice(&update_channel::bounded(
@@ -629,8 +638,10 @@ pub fn desktop_program(directory: &Path) -> Result<PathBuf> {
     }
     Ok(path)
 }
-fn start_mode(directory: &Path, smoke: bool) -> Result<()> {
-    supply_runtime(directory)?;
+fn start_mode(directory: &Path, smoke: bool, require_healthy: bool) -> Result<()> {
+    if !require_healthy {
+        supply_runtime(directory)?;
+    }
     crate::runtime_prerequisites::check_launch(directory)?;
     let program = desktop_program(directory)?;
     // Slint can perform one bounded graphics recovery before committing readiness.
@@ -685,7 +696,7 @@ fn start_mode(directory: &Path, smoke: bool) -> Result<()> {
                 line.trim() == "FUZE_DESKTOP_HEALTHY_2"
             } else {
                 // Existing preview packages predate the two-step health protocol.
-                line.trim() == "FUZE_DESKTOP_READY_1"
+                !require_healthy && line.trim() == "FUZE_DESKTOP_READY_1"
             }
         };
         let _ = tx.send(if ready {

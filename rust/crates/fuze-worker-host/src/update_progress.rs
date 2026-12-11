@@ -425,12 +425,15 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
                                     _ => "具体原因见下方错误代码。",
                                 },
                                 match error {
-                                    "install-close-preview-first" if STAGE.load(Ordering::Acquire) == 6 => "文件已更新，但仍有 FUZE 进程，暂时无法启动新版。请退出托盘中的 FUZE，再从原快捷方式启动。",
                                     "update-file-in-use" | "install-close-preview-first" => "程序文件仍被占用，无法完成更新。请关闭占用该安装目录的程序后重试。",
                                     "update-parent-timeout" => "等待 FUZE 退出超时，尚未替换文件。请稍后重试。",
                                     "update-window-not-ready" => "更新窗口未能显示到前台，FUZE 保持运行。请重新点击更新。",
-                                    "install-launch" | "install-launch-readiness" | "install-launch-cancelled" => "文件已更新，但新版未能启动。请从原快捷方式启动 FUZE。",
+                                    "install-launch" | "install-launch-readiness" | "install-launch-cancelled" => "新版未通过启动确认，程序文件已恢复到上一版。请从原快捷方式启动 FUZE。",
+                                    "update-restore-file" => "部分文件恢复失败。备份已保留，请退出占用文件的进程后，从原快捷方式重试恢复。",
+                                    "update-commit-cleanup" => "新版已通过启动确认。部分清理未完成，下次启动会重试。",
+                                    "update-recovery-journal" => "无法读取或写入更新恢复记录。请保留安装目录并重试。",
                                     "update-release-changed" => "线上版本已变化，请在 FUZE 中重新检查更新。",
+                                    _ if STAGE.load(Ordering::Acquire) == 6 => "新版启动失败，程序文件已恢复到上一版。请从原快捷方式启动 FUZE。",
                                     _ if STAGE.load(Ordering::Acquire) < 4 => "程序文件未替换，可以关闭窗口后重试。",
                                     _ => "请重新下载安装包覆盖修复，不要启动未完成的程序。",
                                 }
@@ -441,7 +444,12 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
                         let stage = STAGE.load(Ordering::Acquire);
                         let (done, total, current, recent) =
                             FILES.lock().map(|f| f.clone()).unwrap_or_default();
-                        let detail = failure_detail(error, stage, done, total, &current, &recent);
+                        let mut detail =
+                            failure_detail(error, stage, done, total, &current, &recent);
+                        if let Some(recovery) = crate::in_place_update::recovery_detail() {
+                            detail.push_str("\r\n");
+                            detail.push_str(&recovery);
+                        }
                         SetWindowTextW(GetDlgItem(hwnd, 4), wide(&detail).as_ptr());
                         SetWindowTextW(GetDlgItem(hwnd, 2), wide("关闭").as_ptr());
                         windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -584,7 +592,7 @@ mod tests {
         ERROR_SHOWN.store(false, Ordering::Release);
         STAGE.store(6, Ordering::Release);
         fn blocked_restart() -> crate::Result<()> {
-            Err("install-close-preview-first")
+            Err("install-launch-readiness")
         }
         let observer = std::thread::spawn(|| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -603,10 +611,10 @@ mod tests {
             CANCEL.store(true, Ordering::Release);
             (visible, message)
         });
-        assert_eq!(run(blocked_restart), Err("install-close-preview-first"));
+        assert_eq!(run(blocked_restart), Err("install-launch-readiness"));
         let (visible, message) = observer.join().unwrap();
         assert!(visible);
-        assert!(message.contains("文件已更新"), "{message}");
+        assert!(message.contains("程序文件已恢复到上一版"), "{message}");
         assert!(!message.contains("尚未替换"));
         OWNER.store(0, Ordering::Release);
         assert_eq!(present_for_handoff(), Err("update-window-not-ready"));

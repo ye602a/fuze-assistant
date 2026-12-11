@@ -361,8 +361,31 @@ struct Connected {
     process: Watch,
     pid: u32,
     client: ReadOnlyClient,
-    locale: Option<crate::locale::Locale>,
+    locale: LocaleCache,
     root: PathBuf,
+}
+#[derive(Default)]
+struct LocaleCache {
+    value: Option<crate::locale::Locale>,
+    refresh_at: u64,
+}
+
+impl LocaleCache {
+    fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
+    fn refresh(
+        &mut self,
+        now: u64,
+        polling: bool,
+        read: impl FnOnce() -> Option<crate::locale::Locale>,
+    ) {
+        if now >= self.refresh_at && (self.value.is_none() || polling) {
+            self.value = read();
+            self.refresh_at = now.saturating_add(if self.value.is_some() { 30_000 } else { 5_000 });
+        }
+    }
 }
 /// Own this on a dedicated control/IO thread. `poll` is synchronous, bounded per WinHTTP
 /// operation, not hard-cancellable. Caller schedules `wake_at`; no UI/OCR thread invocation.
@@ -448,7 +471,7 @@ impl AutoClient {
         self.verified_at
     }
     pub fn locale(&self) -> Option<crate::locale::Locale> {
-        self.connection.as_ref().and_then(|c| c.locale)
+        self.connection.as_ref().and_then(|c| c.locale.value)
     }
     pub fn event_observed(&self) -> bool {
         self.connection
@@ -483,12 +506,14 @@ impl AutoClient {
             if let Some(socket) = &mut connection.socket {
                 let events = socket.poll();
                 if socket.take_locale_changed() {
-                    connection.locale = None;
+                    connection.locale.invalidate();
+                    self.dirty = true;
                 }
                 match events {
                     Ok(dirty) => self.dirty |= dirty,
                     Err(_) => {
                         connection.socket = None;
+                        connection.locale.invalidate();
                         connection.socket_retry = now.saturating_add(30000);
                         self.dirty = true;
                     }
@@ -524,7 +549,7 @@ impl AutoClient {
                     process: c.process,
                     pid: c.pid,
                     client: ReadOnlyClient::new(c.credentials)?,
-                    locale: None,
+                    locale: LocaleCache::default(),
                     root: c.root,
                 });
             }
@@ -547,18 +572,24 @@ impl AutoClient {
                 }
                 lobby.ux_pid = c.ux_pid.unwrap_or(0);
             }
-            if c.locale.is_none() {
-                c.locale = c.client.locale(c.pid).ok();
+            if c.socket.is_none() && now >= c.socket_retry {
+                c.socket = c.client.websocket().ok();
+                c.socket_retry = now.saturating_add(30_000);
+                if c.socket.is_some() {
+                    c.locale.invalidate();
+                }
             }
+            let polling = !c
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.event_observed);
+            c.locale
+                .refresh(now, polling, || c.client.locale(c.pid).ok());
             if !c.process.alive() {
                 return Err(Error::Discovery);
             }
             self.context = Some(context);
             self.verified_at = Some(Instant::now());
-            if c.socket.is_none() && now >= c.socket_retry {
-                c.socket = c.client.websocket().ok();
-                c.socket_retry = now.saturating_add(30000);
-            }
             Ok(Some(context.phase))
         })();
         if result.is_err() {
@@ -570,5 +601,27 @@ impl AutoClient {
             self.retry.refresh_at(self.last_read.saturating_add(5000));
         }
         self.retry.state()
+    }
+}
+
+#[cfg(test)]
+mod locale_cache_tests {
+    use super::*;
+    use crate::locale::Locale;
+
+    #[test]
+    fn polling_refreshes_infrequently_and_socket_transitions_invalidate_immediately() {
+        let mut locale = LocaleCache::default();
+        locale.refresh(0, true, || Some(Locale::ZhCn));
+        locale.refresh(29_999, true, || panic!("refreshed too soon"));
+        assert_eq!(locale.value, Some(Locale::ZhCn));
+        locale.refresh(30_000, true, || Some(Locale::EnUs));
+        assert_eq!(locale.value, Some(Locale::EnUs));
+        locale.refresh(60_000, false, || panic!("healthy socket uses its events"));
+        locale.invalidate(); // Socket disconnected.
+        locale.refresh(60_001, true, || Some(Locale::ZhCn));
+        locale.invalidate(); // Socket reconnected.
+        locale.refresh(60_002, false, || Some(Locale::ZhTw));
+        assert_eq!(locale.value, Some(Locale::ZhTw));
     }
 }

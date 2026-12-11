@@ -2,7 +2,7 @@
 #[cfg(windows)]
 fn run() -> Result<(), &'static str> {
     use fuze_worker_host::{
-        managed_install as install,
+        in_place_update as update, managed_install as install,
         update_channel::{self, Session},
         update_credential,
     };
@@ -58,7 +58,9 @@ fn run() -> Result<(), &'static str> {
     }
     let action = args.first().map(String::as_str).unwrap_or("--launch");
     let update_worker = matches!(action, "--update-directory" | "--update-directory-private");
-    if (update_worker && args.len() != 2) || (!update_worker && args.len() > 1) {
+    let recovery_worker = action == "--recover-directory";
+    let directory_worker = update_worker || recovery_worker;
+    if (directory_worker && args.len() != 2) || (!directory_worker && args.len() > 1) {
         return Err("update-arguments");
     }
     if matches!(action, "--update" | "--update-private") {
@@ -72,7 +74,7 @@ fn run() -> Result<(), &'static str> {
         message("私有频道令牌已删除。公开频道无需令牌。", false);
         return Ok(());
     }
-    let bundled = if update_worker {
+    let bundled = if directory_worker {
         std::path::PathBuf::from(&args[1])
     } else {
         std::env::current_exe()
@@ -82,10 +84,35 @@ fn run() -> Result<(), &'static str> {
             .to_path_buf()
     };
     if action == "--launch" {
-        return install::launch_current(&bundled);
+        let directory = if update::recovery_pending(&bundled) {
+            bundled
+        } else {
+            install::application_directory(&bundled)?
+        };
+        if update::recovery_pending(&directory) {
+            let exe = std::env::current_exe().map_err(|_| "update-location")?;
+            return update::launch_recovery(&exe, &directory);
+        }
+        return install::launch_current(&directory);
+    }
+    if recovery_worker {
+        let root = fs::canonicalize(&bundled).map_err(|_| "update-location")?;
+        let helper = std::env::current_exe().map_err(|_| "update-location")?;
+        if helper.starts_with(&root) {
+            return Err("update-helper-location");
+        }
+        let lock = install::lock(&root)?;
+        if install::desktop_running() {
+            return Err("install-close-preview-first");
+        }
+        update::wait_for_installed_launcher(&root)?;
+        update::recover(&root)?;
+        drop(lock);
+        install::launch_current(&root)?;
+        let _ = update::finish_update(&root);
+        return Ok(());
     }
     let root = if update_worker {
-        install::bundled_version(&bundled)?;
         fs::canonicalize(&bundled).map_err(|_| "update-location")?
     } else {
         install::root()?
@@ -183,6 +210,14 @@ fn run() -> Result<(), &'static str> {
     }
     let parent = fuze_worker_host::update_handoff::Parent::from_environment(&root)?;
     let _lock = install::lock(&root)?;
+    if update::recovery_pending(&root) {
+        if install::desktop_running() {
+            return Err("install-close-preview-first");
+        }
+        update::wait_for_installed_launcher(&root)?;
+        update::recover(&root)?;
+    }
+    let current = install::bundled_version(&root)?;
     let session = if action == "--update-directory-private" {
         match Session::private() {
             Ok(session) => session,
@@ -203,7 +238,6 @@ fn run() -> Result<(), &'static str> {
     {
         return Err("update-release-changed");
     }
-    let current = install::bundled_version(&bundled)?;
     if current.sequence >= release.manifest.sequence
         || current.revision == release.manifest.revision
     {
@@ -359,21 +393,17 @@ fn run() -> Result<(), &'static str> {
         if install::desktop_running() {
             return Err("install-close-preview-first");
         }
-        fuze_worker_host::in_place_update::replace(&root, &extracted)?;
-        fuze_worker_host::update_progress::STAGE.store(6, std::sync::atomic::Ordering::Release);
-        Ok(())
+        update::apply(&root, &extracted, &stage)
     })();
-    // Delete only the exact freshly created staging directory under this isolated root.
-    if fs::canonicalize(&stage).ok().as_ref() == Some(&stage)
+    // Before a transaction starts, the stage belongs to this invocation. Once journaled,
+    // recovery owns it until the update has been committed or rolled back.
+    if !update::recovery_pending(&root)
+        && fs::canonicalize(&stage).ok().as_ref() == Some(&stage)
         && stage.parent() == Some(root.as_path())
     {
         let _ = fs::remove_dir_all(&stage);
     }
     result?;
-    // Keep the progress window alive until the new desktop reports healthy startup.
-    // Release the install lock before launch_current acquires it.
-    drop(_lock);
-    install::launch_current(&root)?;
     // Cleanup is secondary to a successful restart; never hide startup errors in a child.
     let _ = fuze_worker_host::in_place_update::finish_update(&root);
     Ok(())
@@ -429,6 +459,11 @@ fn main() {
             } else if error == "install-close-preview-first" {
                 message(
                     "FUZE 仍有进程正在运行，未能继续更新或启动。请退出托盘中的 FUZE 后重试。",
+                    false,
+                );
+            } else if let Some(detail) = fuze_worker_host::in_place_update::recovery_detail() {
+                message(
+                    &format!("更新恢复未完成（{error}）。退出 FUZE 后重试。\n{detail}"),
                     false,
                 );
             } else {

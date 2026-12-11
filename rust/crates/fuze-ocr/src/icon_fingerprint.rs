@@ -202,7 +202,9 @@ fn chroma_patches<const PIXEL_BYTES: usize>(
             let r = r_sums[row][col] as f32 / denom;
             let g = g_sums[row][col] as f32 / denom;
             let b = b_sums[row][col] as f32 / denom;
-            let y = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+            let y = (0.299 * r + 0.587 * g + 0.114 * b)
+                .round()
+                .clamp(0.0, 255.0) as u8;
             let cb = (128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b)
                 .round()
                 .clamp(0.0, 255.0) as u8;

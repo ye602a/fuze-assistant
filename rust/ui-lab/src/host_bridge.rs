@@ -608,17 +608,93 @@ pub fn attach_recovered(
                 state.set_data_compatibility(compatibility.into());
                 state.set_data_mismatch(mismatch);
                 state.set_data_version(next.data_label.clone().into());
+                let patch_token = next
+                    .data_label
+                    .split_whitespace()
+                    .find(|tok| {
+                        tok.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                            && tok.contains('.')
+                    })
+                    .unwrap_or("—");
+                state.set_data_patch(patch_token.into());
             }
             state.set_has_recent(
                 (offline || matches!(next.connection, Some(fuze_lcu::reconnect::State::Connected(fuze_runtime::session::Phase::InProgress))))
                     && next.pipeline.recent.as_ref().is_some_and(|slots| slots.iter().any(|slot| matches!(slot, fuze_contract::Slot::Known { .. })))
             );
-            if old.as_ref().is_none_or(|s| s.pipeline.recent != next.pipeline.recent || s.pipeline.recent_tiers != next.pipeline.recent_tiers) {
-                state.set_slots(Rc::new(VecModel::from((0..next.pipeline.recent.as_ref().map_or(3, |slots| slots.len())).map(|i| {
-                    let (name, hint, known) = match next.pipeline.recent.as_ref().map(|slots| &slots[i]) {
-                        Some(fuze_contract::Slot::Known { name, .. }) => (name.clone(), next.pipeline.recent_tiers[i].map(|v| format!("梯队 T{v}")).unwrap_or_default(), true),
-                        _ => (String::new(), String::new(), false),
-                    }; crate::SlotRow { name: name.into(), hint: hint.into(), known }
+            if old.as_ref().is_none_or(|s| {
+                s.pipeline.recent != next.pipeline.recent
+                    || s.pipeline.recent_tiers != next.pipeline.recent_tiers
+                    || s.pipeline.overlay != next.pipeline.overlay
+            }) {
+                let overlay_ref = next.pipeline.overlay.as_deref();
+                let slot_count = next.pipeline.recent.as_ref().map_or(3, |slots| slots.len());
+                // Identify the real best card (highest score, or lowest numeric tier T1<T2<T3)
+                // instead of hardcoding slot 0 as preferred.
+                let best_slot = (0..slot_count)
+                    .filter(|&i| {
+                        matches!(
+                            next.pipeline.recent.as_ref().map(|s| &s[i]),
+                            Some(fuze_contract::Slot::Known { .. })
+                        )
+                    })
+                    .max_by(|&a, &b| {
+                        let sa = overlay_ref
+                            .and_then(|f| f.scores.get(a).copied().flatten())
+                            .unwrap_or(-1.0);
+                        let sb = overlay_ref
+                            .and_then(|f| f.scores.get(b).copied().flatten())
+                            .unwrap_or(-1.0);
+                        sa.total_cmp(&sb).then_with(|| {
+                            let ta = next.pipeline.recent_tiers.get(a).copied().flatten().unwrap_or(99);
+                            let tb = next.pipeline.recent_tiers.get(b).copied().flatten().unwrap_or(99);
+                            tb.cmp(&ta)
+                        })
+                    });
+                state.set_slots(Rc::new(VecModel::from((0..slot_count).map(|i| {
+                    let (name, hint, tier, known) = match next.pipeline.recent.as_ref().map(|slots| &slots[i]) {
+                        Some(fuze_contract::Slot::Known { name, .. }) => {
+                            let t_num = next.pipeline.recent_tiers.get(i).copied().flatten();
+                            let tier_letter = match t_num {
+                                Some(1) => "S",
+                                Some(2) => "A",
+                                Some(3) => "B",
+                                Some(v) if v >= 4 => "C",
+                                _ => "",
+                            };
+                            let hint_txt = t_num
+                                .map(|v| format!("梯队 T{v}"))
+                                .unwrap_or_else(|| "已识别".into());
+                            (name.clone(), hint_txt, tier_letter.to_string(), true)
+                        }
+                        _ => (String::new(), String::new(), String::new(), false),
+                    };
+                    let icon_img = overlay_ref
+                        .and_then(|f| f.cards.get(i).and_then(|c| c.as_ref()))
+                        .filter(|c| !c.icon.is_empty())
+                        .and_then(|c| crate::public_art::bytes(&c.icon))
+                        .and_then(|bytes| image::load_from_memory(bytes).ok())
+                        .map(|img| {
+                            let rgba = img.into_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            slint::Image::from_rgba8(
+                                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                    rgba.as_raw(),
+                                    w,
+                                    h,
+                                ),
+                            )
+                        });
+                    let has_icon = icon_img.is_some();
+                    crate::SlotRow {
+                        name: name.into(),
+                        hint: hint.into(),
+                        tier: tier.into(),
+                        preferred: known && best_slot == Some(i),
+                        known,
+                        icon: icon_img.unwrap_or_default(),
+                        has_icon,
+                    }
                 }).collect::<Vec<_>>())).into());
             }
             if old.as_ref().is_none_or(|s| s.resources != next.resources || s.pipeline.analyses != next.pipeline.analyses || s.pipeline.analysis_ms != next.pipeline.analysis_ms) {

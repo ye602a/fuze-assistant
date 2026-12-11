@@ -361,15 +361,13 @@ fn runtime_issue(
             format_version(minimum)
         ));
     }
-    // The minimum is the supported baseline. A valid but older app-local VC14
-    // DLL can satisfy this policy via System32 without changing loader precedence.
-    if path != system_path
-        && inspect_version(&system_path).is_some_and(|v| meets_minimum(v, minimum))
-    {
-        return None;
-    }
+    let source = if path == system_path {
+        "系统"
+    } else {
+        "应用目录"
+    };
     Some(format!(
-        "{name} 版本 {} 低于要求 {}",
+        "{source}中的 {name} 版本 {} 低于要求 {}",
         format_version(actual),
         format_version(minimum)
     ))
@@ -459,42 +457,41 @@ mod tests {
     }
 
     #[test]
-    fn system_baseline_can_cover_an_old_vc14_dll_but_not_an_invalid_local_dll() {
-        let (root, _) = fixture();
+    fn outdated_app_local_runtime_fails_preflight_even_with_newer_system_dll() {
+        let (root, build) = fixture();
+        write(&root, &build);
         let system = root.join("system");
+        fs::create_dir(&system).unwrap();
         let name = "vcruntime140.dll";
         let local = root.join(name);
         let system_dll = system.join(name);
         let old = [14, 44, 35211, 0];
         let minimum = [14, 51, 36247, 0];
         fs::write(&local, b"local loader candidate").unwrap();
+        fs::write(&system_dll, b"system loader candidate").unwrap();
+        let inspect_version = |path: &Path| {
+            if path == local {
+                Some(old)
+            } else {
+                assert!(path.starts_with(&system));
+                Some(minimum)
+            }
+        };
+        let check = || {
+            inspect_bundle(&root, true, |name, minimum| {
+                runtime_issue(&root, &system, name, minimum, inspect_version).is_none()
+            })
+        };
 
+        assert_eq!(check(), Err("runtime-required"));
         assert_eq!(
-            runtime_issue(&root, &system, name, minimum, |path| {
-                assert_eq!(path, local.as_path());
-                None
-            }),
+            runtime_issue(&root, &system, name, minimum, inspect_version),
             Some(format!(
-                "应用目录中的 {name} 已损坏、不是 x64 或无法读取版本（要求 14.51.36247.0）"
+                "应用目录中的 {name} 版本 14.44.35211.0 低于要求 14.51.36247.0"
             ))
         );
-        assert_eq!(
-            runtime_issue(&root, &system, name, minimum, |path| {
-                Some(if path == local.as_path() {
-                    old
-                } else {
-                    assert_eq!(path, system_dll.as_path());
-                    minimum
-                })
-            }),
-            None
-        );
-        assert_eq!(
-            runtime_issue(&root, &system, name, minimum, |path| {
-                (path == local.as_path()).then_some(old)
-            }),
-            Some(format!("{name} 版本 14.44.35211.0 低于要求 14.51.36247.0"))
-        );
+        fs::remove_file(&local).unwrap();
+        assert_eq!(check(), Ok(true));
         fs::remove_dir_all(root).unwrap();
     }
 
