@@ -4,7 +4,7 @@ import {managedFiles,managedPath,previewPath,updateEntries} from '../../scripts/
 
 const entry = entryName => ({entryName,isDirectory:false,header:{size:8}})
 test('portable exact-build launchers stay in ZIP but never reach managed updates',()=>{
- const names=[...managedFiles,'resources/inference.onnx','resources/dictionary.json','resources/client-data/current.json','resources/client-data/versions/zh-TW/16.20.1/augments.json']
+ const names=[...managedFiles,'resources/inference.onnx','resources/dictionary.json','resources/vision/manifest.json','resources/vision/augment_icon_encoder_fp32.onnx','resources/vision/icon_embeddings.json','resources/vision/unique_map.json','resources/client-data/current.json','resources/client-data/versions/zh-TW/16.20.1/augments.json']
  const direct=['Start-this-build.cmd','Start-this-build.ps1','Install-local.ps1']
  for(const name of names)assert.equal(managedPath(name),true,name)
  for(const name of direct){assert.equal(previewPath(name),true);assert.equal(managedPath(name),false)}
@@ -13,7 +13,7 @@ test('portable exact-build launchers stay in ZIP but never reach managed updates
  assert.equal(new Set(managedFiles).size,managedFiles.length)
 })
 test('update selection rejects unknown files rather than silently shipping personal data',()=>{
- for(const name of ['preferences.json','observations-v2.json','logs/runtime.json','Start-this-build-extra.ps1','resources/client-data/../preferences.json','resources/client-data/CON.json','resources/client-data/x:stream.json','resources\\inference.onnx','/build.json','resources/client-data/x./data.json']) {
+ for(const name of ['preferences.json','observations-v2.json','logs/runtime.json','Start-this-build-extra.ps1','resources/client-data/../preferences.json','resources/client-data/CON.json','resources/client-data/x:stream.json','resources\\inference.onnx','/build.json','resources/client-data/x./data.json','resources/vision/evil.exe','resources/vision/../preferences.json']) {
   assert.equal(previewPath(name),false,name)
   assert.throws(()=>updateEntries([entry('build.json'),entry(name)]),/Invalid/)
  }

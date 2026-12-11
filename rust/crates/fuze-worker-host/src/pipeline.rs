@@ -370,6 +370,14 @@ impl Pipeline {
         Ok(())
     }
     pub fn recognize(&mut self, key: FrameKey, atlas: &Atlas<'_>) -> Result<Option<Delivery>> {
+        self.recognize_with_icons(key, atlas, None)
+    }
+    fn recognize_with_icons(
+        &mut self,
+        key: FrameKey,
+        atlas: &Atlas<'_>,
+        icons: Option<Vec<u8>>,
+    ) -> Result<Option<Delivery>> {
         if self.closed || self.cancel_if_requested()? {
             return Ok(None);
         }
@@ -377,12 +385,13 @@ impl Pipeline {
             return Ok(None);
         };
         let started = Instant::now();
-        let request = Request::from_atlas(
+        let request = Request::from_atlas_with_icons(
             Identity {
                 generation: ticket.generation,
                 sequence: ticket.sequence,
             },
             atlas,
+            icons,
         );
         let roi_bytes = request.pixels.len();
         if self.diagnostic_active {
@@ -491,6 +500,7 @@ impl Pipeline {
         &mut self,
         key: FrameKey,
         atlas: &Atlas<'_>,
+        icons: Option<Vec<u8>>,
         captured: u64,
         screen: Option<(u32, u32)>,
         evidence: Option<fuze_contract::selection_pixels::Evidence>,
@@ -503,12 +513,13 @@ impl Pipeline {
             return Ok(());
         };
         let started = Instant::now();
-        let request = Request::from_atlas(
+        let request = Request::from_atlas_with_icons(
             Identity {
                 generation: ticket.generation,
                 sequence: ticket.sequence,
             },
             atlas,
+            icons,
         );
         let roi_bytes = request.pixels.len();
         let identity = match self.worker.submit(request) {
@@ -714,7 +725,15 @@ impl Pipeline {
         self.diagnostic_ocr = None;
         let mut diagnostic_sample = None;
         let mut ready_at = None;
-        capture.pick_probe(self.picks.probe());
+        // Always capture the card icon strip on visible offers so the <2ms icon encoder
+        // can run even when pick-tracking root is unconfigured (zero overhead when hidden).
+        let probe = match self.picks.probe() {
+            fuze_capture::pick_pixels::PickProbe::Off => {
+                fuze_capture::pick_pixels::PickProbe::Offer
+            }
+            other => other,
+        };
+        capture.pick_probe(probe);
         let captured = crate::augment_picks::Recorder::timestamp();
         let result = (|| match capture
             .next(Duration::from_millis(100), self.screen_gate.active_layout())
@@ -820,8 +839,11 @@ impl Pipeline {
                 if let Some(sample) = &mut diagnostic_sample {
                     sample.metadata["stage"] = serde_json::json!("ocr");
                 }
+                let icons = (evidence == Some(fuze_contract::selection_pixels::Evidence::Visible))
+                    .then(|| pick_pixels.and_then(|p| p.card_icons_rgb64(atlas.layout)))
+                    .flatten();
                 if diagnostic_due {
-                    let delivery = self.recognize(key, &atlas)?;
+                    let delivery = self.recognize_with_icons(key, &atlas, icons)?;
                     if evidence == Some(fuze_contract::selection_pixels::Evidence::Visible) {
                         if let (Some(d), Some(pixels)) = (&delivery, capture.diagnostic_pixels()) {
                             // The raw snapshot identifies only freshly read slots. Never
@@ -858,6 +880,7 @@ impl Pipeline {
                     self.begin_async_recognize(
                         key,
                         &atlas,
+                        icons,
                         captured,
                         screen_size,
                         evidence,

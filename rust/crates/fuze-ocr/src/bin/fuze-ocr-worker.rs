@@ -44,6 +44,13 @@ fn run() -> fuze_ocr::Result<()> {
         Preference::parse(&args[4])?,
     )?;
     engine.warm_up()?;
+    // Optional <1MB 4090 icon encoder sibling bundle (`resources/vision/`).
+    // Missing or invalid bundle fails open cleanly to PaddleOCR title recognition.
+    let mut icon_encoder = PathBuf::from(&args[1])
+        .parent()
+        .map(|p| p.join("vision"))
+        .filter(|dir| dir.join("manifest.json").is_file())
+        .and_then(|dir| fuze_ocr::icon_encoder::IconEncoder::load(&dir).ok());
     let backend = |e: &ResilientRecognizer| {
         if e.status().active == Backend::Cpu {
             ActiveBackend::Cpu
@@ -77,8 +84,9 @@ fn run() -> fuze_ocr::Result<()> {
         } else {
             let cached = reuse.matching_slots(&request);
             let atlas = request.atlas()?;
+            let icons = request.icons.as_deref();
             let result = engine.run("gpu_inference_failed", |e| {
-                e.recognize_atlas_reusing(&atlas, cached.as_ref())
+                e.recognize_atlas_with_icons(&atlas, cached.as_ref(), icons, icon_encoder.as_mut())
             });
             if let Ok(result) = &result {
                 reuse.remember(request, result, cached.as_ref());

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 pub const MAX_PIXELS: usize = 4096 * 256 * 4;
 pub const MAX_REPLY: usize = 8192;
+pub const ICON_SLOT_BYTES: usize = 64 * 64 * 3;
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid-worker-protocol")
 }
@@ -19,35 +20,51 @@ pub struct Request {
     pub height: u32,
     pub layout: Layout,
     pub pixels: Vec<u8>,
+    pub icons: Option<Vec<u8>>,
 }
 impl Request {
     pub fn from_atlas(id: Identity, atlas: &Atlas<'_>) -> Self {
+        Self::from_atlas_with_icons(id, atlas, None)
+    }
+    pub fn from_atlas_with_icons(id: Identity, atlas: &Atlas<'_>, icons: Option<Vec<u8>>) -> Self {
         Self {
             id,
             width: atlas.title_width,
             height: atlas.title_height,
             layout: atlas.layout,
             pixels: atlas.bytes().to_vec(),
+            icons,
         }
     }
     pub fn atlas(&self) -> io::Result<Atlas<'_>> {
         if self.id.generation == 0 || self.id.sequence == 0 {
             return Err(invalid());
         }
+        if let Some(icons) = &self.icons {
+            if icons.len() != self.layout.count() * ICON_SLOT_BYTES {
+                return Err(invalid());
+            }
+        }
         Atlas::with_layout(&self.pixels, self.width, self.height, self.layout)
             .map_err(|_| invalid())
     }
     pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
         self.atlas()?;
-        out.write_all(match self.layout {
-            Layout::Three => b"FZA1",
-            Layout::Four => b"FZA4",
-        })?;
+        let magic = match (self.layout, self.icons.is_some()) {
+            (Layout::Three, false) => b"FZA1",
+            (Layout::Four, false) => b"FZA4",
+            (Layout::Three, true) => b"FZI3",
+            (Layout::Four, true) => b"FZI4",
+        };
+        out.write_all(magic)?;
         out.write_all(&self.id.generation.to_le_bytes())?;
         out.write_all(&self.id.sequence.to_le_bytes())?;
         out.write_all(&self.width.to_le_bytes())?;
         out.write_all(&self.height.to_le_bytes())?;
         out.write_all(&self.pixels)?;
+        if let Some(icons) = &self.icons {
+            out.write_all(icons)?;
+        }
         out.flush()
     }
     pub fn read(input: &mut impl Read) -> io::Result<Option<Self>> {
@@ -62,9 +79,11 @@ impl Request {
             }
         }
         input.read_exact(&mut header[1..])?;
-        let layout = match &header[..4] {
-            b"FZA1" => Layout::Three,
-            b"FZA4" => Layout::Four,
+        let (layout, has_icons) = match &header[..4] {
+            b"FZA1" => (Layout::Three, false),
+            b"FZA4" => (Layout::Four, false),
+            b"FZI3" => (Layout::Three, true),
+            b"FZI4" => (Layout::Four, true),
             _ => return Err(invalid()),
         };
         let id = Identity {
@@ -85,12 +104,20 @@ impl Request {
         }
         let mut pixels = vec![0; width as usize * height as usize * layout.count() * 4];
         input.read_exact(&mut pixels)?;
+        let icons = if has_icons {
+            let mut buf = vec![0; layout.count() * ICON_SLOT_BYTES];
+            input.read_exact(&mut buf)?;
+            Some(buf)
+        } else {
+            None
+        };
         Ok(Some(Self {
             id,
             width,
             height,
             layout,
             pixels,
+            icons,
         }))
     }
 }
@@ -195,6 +222,38 @@ pub fn read_reply(input: &mut impl Read) -> io::Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn icon_packets_roundtrip_and_reject_invalid_lengths() {
+        for (layout, magic) in [(Layout::Three, b"FZI3"), (Layout::Four, b"FZI4")] {
+            let pixels = vec![7u8; layout.count() * 4];
+            let atlas = Atlas::with_layout(&pixels, 1, 1, layout).unwrap();
+            let icons = vec![42u8; layout.count() * ICON_SLOT_BYTES];
+            let request = Request::from_atlas_with_icons(
+                Identity {
+                    generation: 2,
+                    sequence: 3,
+                },
+                &atlas,
+                Some(icons.clone()),
+            );
+            let mut message = Vec::new();
+            request.write(&mut message).unwrap();
+            assert_eq!(&message[..4], magic);
+            let returned = Request::read(&mut message.as_slice()).unwrap().unwrap();
+            assert_eq!(returned.layout, layout);
+            assert_eq!(returned.icons.as_deref(), Some(icons.as_slice()));
+            let bad = Request::from_atlas_with_icons(
+                Identity {
+                    generation: 2,
+                    sequence: 4,
+                },
+                &atlas,
+                Some(vec![1u8; 16]),
+            );
+            assert!(bad.atlas().is_err());
+            assert!(bad.write(&mut Vec::new()).is_err());
+        }
+    }
     #[test]
     fn fourth_title_crosses_the_worker_pipe_and_three_card_packets_keep_their_format() {
         for (layout, magic) in [(Layout::Three, b"FZA1"), (Layout::Four, b"FZA4")] {

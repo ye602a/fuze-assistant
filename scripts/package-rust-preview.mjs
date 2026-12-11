@@ -42,6 +42,11 @@ const vcRuntime=makeRuntimeContract({policyBytes:runtimePolicyBytes,evidence:run
 const args=await prepare()
 await copy(args[1],'resources/inference.onnx')
 await copy(args[2],'resources/dictionary.json')
+for(const vf of ['manifest.json','augment_icon_encoder_fp32.onnx','icon_embeddings.json','unique_map.json']) {
+ const src=path.join(root,'resources/vision',vf)
+ try { await stat(src) } catch { continue }
+ await copy(src,`resources/vision/${vf}`)
+}
 const versions={}
 for(const locale of ['zh-CN']) {
  const pointer=locale==='zh-CN'?'current.json':`current.${locale}.json`

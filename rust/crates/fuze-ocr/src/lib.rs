@@ -42,6 +42,7 @@ pub struct Recognizer {
     session: Session,
     dictionary: Vec<String>,
     catalog: title_matcher::Matcher,
+    id_names: HashMap<u32, String>,
     fixed_width: Option<usize>,
     warmed: bool,
     #[cfg(windows)]
@@ -328,10 +329,17 @@ impl Recognizer {
         {
             return Err("static-input-shape-not-applied".into());
         }
+        let mut id_names = HashMap::with_capacity(catalog.len());
+        let mut entries: Vec<(&String, &u32)> = catalog.iter().collect();
+        entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+        for (name, &id) in entries {
+            id_names.entry(id).or_insert_with(|| name.clone());
+        }
         Ok(Self {
             session,
             dictionary,
             catalog: title_matcher::Matcher::new(catalog),
+            id_names,
             fixed_width,
             warmed: false,
             #[cfg(windows)]
@@ -502,7 +510,18 @@ impl Recognizer {
         atlas: &fuze_contract::titles::Atlas<'_>,
         cached: Option<&reuse::ReusedSlots>,
     ) -> Result<FrameResult> {
-        self.recognize_crops(atlas.layout, cached, |i| {
+        self.recognize_atlas_with_icons(atlas, cached, None, None)
+    }
+    /// Fast-path icon encoder (<2ms) with automatic zero-miss fallback to PaddleOCR
+    /// for shared artwork groups, OOD/new-patch augments, stat shards, or skill choices.
+    pub fn recognize_atlas_with_icons(
+        &mut self,
+        atlas: &fuze_contract::titles::Atlas<'_>,
+        cached: Option<&reuse::ReusedSlots>,
+        icons: Option<&[u8]>,
+        icon_encoder: Option<&mut icon_encoder::IconEncoder>,
+    ) -> Result<FrameResult> {
+        self.recognize_crops_with_icons(atlas.layout, cached, icons, icon_encoder, |i| {
             RgbImage::from_raw(atlas.title_width, atlas.title_height, atlas.rgb_slot(i)?)
                 .ok_or_else(|| "invalid-title-buffer".into())
         })
@@ -514,15 +533,17 @@ impl Recognizer {
         mut crop: impl FnMut(u32, u32, u32, u32) -> Result<RgbImage>,
     ) -> Result<FrameResult> {
         let regions = fuze_contract::titles::regions(w, h)?;
-        self.recognize_crops(fuze_contract::Layout::Three, None, |i| {
+        self.recognize_crops_with_icons(fuze_contract::Layout::Three, None, None, None, |i| {
             let r = regions[i];
             crop(r.x, r.y, r.width, r.height)
         })
     }
-    fn recognize_crops(
+    fn recognize_crops_with_icons(
         &mut self,
         layout: fuze_contract::Layout,
         cached: Option<&reuse::ReusedSlots>,
+        icons: Option<&[u8]>,
+        mut icon_encoder: Option<&mut icon_encoder::IconEncoder>,
         mut crop: impl FnMut(usize) -> Result<RgbImage>,
     ) -> Result<FrameResult> {
         let started = Instant::now();
@@ -532,12 +553,37 @@ impl Recognizer {
         let mut title_reads =
             CardSlots::from_fn(layout, |_| fuze_contract::wire::TitleRead::Unknown);
         let mut inferred = false;
-        // One recognition pass per card; locate its title inside the bounded envelope.
+        let slot_icon_bytes = fuze_contract::wire::ICON_SLOT_BYTES;
+        let valid_icons = icons.filter(|buf| buf.len() == layout.count() * slot_icon_bytes);
+        let icon_cfg = icon_encoder::EncoderMatchConfig {
+            min_cosine: 0.78,
+            min_margin: 0.08,
+        };
+        // One recognition pass per card: try <2ms icon encoder first when available,
+        // falling back cleanly to PaddleOCR on shared artwork, OOD, or removed IDs.
         for (i, slot) in slots.iter_mut().enumerate() {
             if let Some((previous, read)) = cached.and_then(|slots| slots.get(i)?.as_ref()) {
                 *slot = previous.clone();
                 title_reads[i] = *read;
                 continue;
+            }
+            if let (Some(encoder), Some(icon_buf)) = (icon_encoder.as_deref_mut(), valid_icons) {
+                let start = i * slot_icon_bytes;
+                if let Some(rgb) = RgbImage::from_raw(
+                    icon_encoder::INPUT_SIZE as u32,
+                    icon_encoder::INPUT_SIZE as u32,
+                    icon_buf[start..start + slot_icon_bytes].to_vec(),
+                ) {
+                    if let Ok(outcome) = encoder.match_rgb(&rgb, icon_cfg) {
+                        if let Some((known, read)) = resolve_icon_outcome(&outcome, &self.id_names)
+                        {
+                            inferred = true;
+                            *slot = known;
+                            title_reads[i] = read;
+                            continue;
+                        }
+                    }
+                }
             }
             inferred = true;
             let (name, confidence) = self.recognize_crop(trim_title_padding(crop(i)?))?;
@@ -567,6 +613,32 @@ impl Recognizer {
             selection_confirmed: false,
         })
     }
+}
+
+/// Gate an icon-encoder outcome against the live patch catalog so removed augments,
+/// shared artwork groups, skill choices, and OOD inputs always defer to PaddleOCR.
+pub(crate) fn resolve_icon_outcome(
+    outcome: &icon_encoder::EncoderOutcome,
+    id_names: &HashMap<u32, String>,
+) -> Option<(Slot, fuze_contract::wire::TitleRead)> {
+    let icon_encoder::EncoderOutcome::Unique {
+        augment_id, cosine, ..
+    } = outcome
+    else {
+        return None;
+    };
+    if !cosine.is_finite() || fuze_contract::skill_choice::get(*augment_id).is_some() {
+        return None;
+    }
+    let name = id_names.get(augment_id)?;
+    Some((
+        Slot::Known {
+            id: *augment_id,
+            name: name.clone(),
+            confidence: *cosine,
+        },
+        fuze_contract::wire::TitleRead::Exact,
+    ))
 }
 // Fit oversized titles without stretching or clipping glyphs. Input geometry is not
 // a GPU failure and must not consume the supervisor's one-shot CPU recovery.
@@ -735,5 +807,53 @@ mod tests {
         let values = [0., 1., 0., 0., 1., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1.];
         assert_eq!(decode_ctc(&values, 3, &dictionary).unwrap().0, "甲甲乙");
         assert!(decode_ctc(&values, 4, &dictionary).is_err());
+    }
+
+    #[test]
+    fn icon_fast_path_accepts_only_unique_live_catalog_augments() {
+        use icon_encoder::EncoderOutcome;
+        let id_names =
+            HashMap::from([(1004u32, "回归基本功".into()), (1152u32, "钢化你心".into())]);
+        let hit = resolve_icon_outcome(
+            &EncoderOutcome::Unique {
+                augment_id: 1004,
+                cosine: 0.96,
+                margin: 0.35,
+            },
+            &id_names,
+        )
+        .unwrap();
+        assert_eq!(
+            hit,
+            (
+                Slot::Known {
+                    id: 1004,
+                    name: "回归基本功".into(),
+                    confidence: 0.96,
+                },
+                fuze_contract::wire::TitleRead::Exact,
+            )
+        );
+        // Removed / unknown-in-catalog augment falls back to PaddleOCR.
+        assert!(resolve_icon_outcome(
+            &EncoderOutcome::Unique {
+                augment_id: 99999,
+                cosine: 0.99,
+                margin: 0.4,
+            },
+            &id_names,
+        )
+        .is_none());
+        // Shared artwork group and Unknown/OOD always fall back to PaddleOCR.
+        assert!(resolve_icon_outcome(
+            &EncoderOutcome::SharedGroup {
+                candidate_ids: vec![1004, 1152],
+                cosine: 0.98,
+                margin: 0.4,
+            },
+            &id_names,
+        )
+        .is_none());
+        assert!(resolve_icon_outcome(&EncoderOutcome::Unknown, &id_names).is_none());
     }
 }

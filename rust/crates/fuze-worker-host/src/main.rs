@@ -87,6 +87,7 @@ fn lifecycle() -> Result<()> {
             height: 1,
             layout: fuze_contract::Layout::Three,
             pixels: vec![0; 12],
+            icons: None,
         };
         let result = child.run(req, Duration::from_millis(250));
         let expected = if mode == "ok" {
@@ -127,6 +128,7 @@ fn lifecycle() -> Result<()> {
         height: 1,
         layout: fuze_contract::Layout::Three,
         pixels: vec![0; 12],
+        icons: None,
     };
     for mode in ["recover", "crash", "startup-crash", "inference-error"] {
         let mut supervisor = Supervisor::start(

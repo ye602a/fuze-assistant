@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "device": "NVIDIA GeForce RTX 4090",
+  "num_icons": 161,
+  "unseen_eval_count": 37,
+  "input_shape": [
+    1,
+    3,
+    64,
+    64
+  ],
+  "embed_dim": 64,
+  "total_seconds": 353.9,
+  "zero_shot_unseen_vfx": {
+    "queries": 925,
+    "top1_acc": 82.054,
+    "gated_recall": 56.0,
+    "gated_false_accept_rate": 1.7297,
+    "mean_true_cosine": 0.9046,
+    "mean_margin": 0.1239
+  },
+  "production_severe_vfx": {
+    "queries": 3640,
+    "top1_acc": 88.654,
+    "gated_recall": 77.473,
+    "gated_false_accept_rate": 0.0,
+    "mean_true_cosine": 0.9926,
+    "mean_margin": 0.4187
+  },
+  "pixel_baseline_severe_vfx": {
+    "queries": 3640,
+    "top1_acc": 66.209,
+    "mean_margin": 0.0165
+  },
+  "export": {
+    "fp32_file": "augment_icon_encoder_fp32.onnx",
+    "fp32_bytes": 877800,
+    "fp32_sha256": "b3ffe227d8d603649e6ddf81b7f7c3625b4d54e467810058ad9d4fb6c587a5b1",
+    "fp16_file": "augment_icon_encoder_fp16.onnx",
+    "fp16_bytes": 447146,
+    "fp16_sha256": "2a36db6cf4d557b00668e2a08b95a1c4c1614374bc6b1c57fc2738d0c702ff77",
+    "ort_fp32_max_abs_diff": 3e-07,
+    "ort_cpu_2threads_ms_per_icon": 0.536
+  },
+  "covered_augment_ids": 240,
+  "shared_artwork_groups": 43,
+  "icon_embeddings_sha256": "a84e8a944120345153b833e1c3c3fc9c7235e30bb50e894753cdef84d477b10e",
+  "unique_map_sha256": "ecbe0ef05a3ecf9a31e8d4edce3776fdd772d5179889749661146559c3936029",
+  "open_set_ood_verification": {
+    "distinct_artworks": 161,
+    "max_inter_class_cosine": 0.7004,
+    "p95_inter_class_cosine": 0.5646,
+    "gate_072_006_ood_far_pct": 0.0
+  }
+}
