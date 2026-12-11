@@ -140,8 +140,8 @@ jobs:
         run: |
           cargo +1.90.0 build --release --locked --features gpu -j 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./target/release/fuze-ui-lab.exe --desktop-smoke artifacts/host-data/preview.json
-          exit $LASTEXITCODE
+          $smoke = Start-Process -FilePath ./target/release/fuze-ui-lab.exe -ArgumentList '--desktop-smoke', 'artifacts/host-data/preview.json' -Wait -PassThru
+          exit $smoke.ExitCode
       # Owned capture fixtures on disposable CI only; no player game, installer or release.
       - name: Synthetic UI screenshots for review
         if: always()
