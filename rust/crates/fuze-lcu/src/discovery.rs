@@ -392,7 +392,10 @@ impl LocaleCache {
 pub struct AutoClient {
     manual: Option<PathBuf>,
     dirty: bool,
+    dirty_full: bool,
+    dirty_champ_select: bool,
     last_read: u64,
+    last_full_read: u64,
     verified_at: Option<Instant>,
     connection: Option<Connected>,
     retry: Reconnect,
@@ -404,7 +407,10 @@ impl Default for AutoClient {
         Self {
             manual: None,
             dirty: false,
+            dirty_full: false,
+            dirty_champ_select: false,
             last_read: 0,
+            last_full_read: 0,
             verified_at: None,
             connection: None,
             retry: Reconnect::default(),
@@ -538,14 +544,26 @@ impl AutoClient {
                 if socket.take_locale_changed() {
                     connection.locale.invalidate();
                     self.dirty = true;
+                    self.dirty_full = true;
                 }
                 match events {
-                    Ok(dirty) => self.dirty |= dirty,
+                    Ok(dirty) => {
+                        if dirty {
+                            self.dirty = true;
+                            if socket.take_full_dirty() {
+                                self.dirty_full = true;
+                            }
+                            if socket.take_champ_select_dirty() {
+                                self.dirty_champ_select = true;
+                            }
+                        }
+                    }
                     Err(_) => {
                         connection.socket = None;
                         connection.locale.invalidate();
                         connection.socket_retry = now.saturating_add(30000);
                         self.dirty = true;
+                        self.dirty_full = true;
                     }
                 }
             }
@@ -557,9 +575,12 @@ impl AutoClient {
         if !self.retry.due(self.now_ms()) {
             return self.retry.state();
         }
-        self.context = None;
+        let previous_context = self.context.take();
         self.verified_at = None;
+        let champ_select_only = self.dirty_champ_select && !self.dirty_full;
         self.dirty = false;
+        self.dirty_full = false;
+        self.dirty_champ_select = false;
         let result = (|| {
             if let Some(c) = &self.connection {
                 // Without a retained handle, do not retain credentials across polls.
@@ -585,7 +606,27 @@ impl AutoClient {
             }
             let now = self.now_ms();
             let c = self.connection.as_mut().ok_or(Error::Discovery)?;
-            let mut context = c.client.context(c.pid)?;
+            let mut did_full_read = false;
+            let mut context = if champ_select_only
+                && now.saturating_sub(self.last_full_read) < 1000
+                && previous_context.is_some_and(|prev| {
+                    prev.phase == fuze_runtime::session::Phase::ChampSelect && prev.supported
+                }) {
+                let prev = previous_context.unwrap();
+                match c.client.refresh_champ_select(c.pid, &prev) {
+                    Ok(ctx) => ctx,
+                    Err(_) => {
+                        did_full_read = true;
+                        c.client.context(c.pid)?
+                    }
+                }
+            } else {
+                did_full_read = true;
+                c.client.context(c.pid)?
+            };
+            if did_full_read {
+                self.last_full_read = now;
+            }
             if context.phase == fuze_runtime::session::Phase::ChampSelect {
                 let ux_alive = c.ux_pid.is_some_and(|pid| unsafe {
                     let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);

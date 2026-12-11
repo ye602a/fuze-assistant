@@ -119,13 +119,24 @@ impl Reader {
     pub fn read(&mut self, active_layout: fuze_contract::Layout, pick: PickProbe) -> Result<()> {
         self.pick_regions = None;
         unsafe {
-            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut info: MONITORINFO = zeroed();
-            info.cbSize = size_of::<MONITORINFO>() as u32;
-            if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
-                return Err("capture-monitor".into());
-            }
-            let rect = info.rcMonitor;
+            let rect = if let Some((l, t, r, b)) =
+                crate::game_client_rect().or_else(crate::game_monitor_rect)
+            {
+                RECT {
+                    left: l,
+                    top: t,
+                    right: r,
+                    bottom: b,
+                }
+            } else {
+                let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                let mut info: MONITORINFO = zeroed();
+                info.cbSize = size_of::<MONITORINFO>() as u32;
+                if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return Err("capture-monitor".into());
+                }
+                info.rcMonitor
+            };
             self.screen = (
                 (rect.right - rect.left) as u32,
                 (rect.bottom - rect.top) as u32,

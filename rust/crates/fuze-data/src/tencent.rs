@@ -451,6 +451,7 @@ mod tests {
             version: "16.21.2".into(),
             source: crate::Source::Cache,
             scope: crate::Scope::Detail(1),
+            mechanisms: None,
             current_augments: false,
             catalog: Default::default(),
             documents: BTreeMap::from([

@@ -106,6 +106,7 @@ mod tests {
             version: version.into(),
             source: crate::Source::Cache,
             scope: Scope::Detail(1),
+            mechanisms: None,
             current_augments: false,
             catalog: HashMap::new(),
             documents: BTreeMap::from([(

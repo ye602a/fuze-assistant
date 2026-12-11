@@ -225,6 +225,7 @@ pub fn stage(ui: &crate::ChampionWindow, output: &Path) -> Result<(), Box<dyn st
         names: Arc::new([(1, "巨像的勇气".into()), (2, "尖端发明家".into())].into()),
         icons: Default::default(),
         signatures: Default::default(),
+        mechanisms: None,
         pool: Default::default(),
         enemy_index: Default::default(),
         cached: true,

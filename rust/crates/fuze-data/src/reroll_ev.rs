@@ -360,6 +360,7 @@ mod tests {
             ]
             .into(),
             catalog: HashMap::new(),
+            mechanisms: None,
             current_augments: false,
         };
         let actual = champion_pool(&data, 145);

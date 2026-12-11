@@ -218,6 +218,7 @@ mod tests {
             ]
             .into(),
             catalog: HashMap::new(),
+            mechanisms: None,
             current_augments: false,
         }
     }

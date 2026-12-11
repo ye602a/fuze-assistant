@@ -270,6 +270,7 @@ mod tests {
             scope: Scope::Full,
             documents: [("champions.json".into(), json!({"data":rows}))].into(),
             catalog: HashMap::new(),
+            mechanisms: None,
             current_augments: false,
         })
     }

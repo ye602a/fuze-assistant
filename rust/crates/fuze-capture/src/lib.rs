@@ -4,7 +4,7 @@ pub mod adapter;
 #[cfg(windows)]
 pub mod native;
 #[cfg(windows)]
-pub use native::game_monitor_rect;
+pub use native::{game_client_rect, game_monitor_rect};
 #[cfg(windows)]
 pub mod pick_pixels;
 #[cfg(windows)]

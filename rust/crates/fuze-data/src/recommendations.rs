@@ -277,6 +277,7 @@ mod ordering_tests {
                 json!({"champions":{"145":{"augments":augments}}}),
             )]),
             catalog: Default::default(),
+            mechanisms: None,
             current_augments: false,
         }
     }
