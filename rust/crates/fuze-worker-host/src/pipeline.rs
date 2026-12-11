@@ -549,7 +549,7 @@ impl Pipeline {
                 let pick_pixels = capture.pick_pixels();
                 // An immediate next offer, including a different layout or a
                 // champion skill choice, can share the frame that shows the new icon.
-                self.picks.frame(
+                let picked_now = self.picks.frame(
                     if black_absence { None } else { evidence },
                     pick_pixels,
                     captured,
@@ -565,6 +565,21 @@ impl Pipeline {
                     evidence
                 };
                 let now = self.now();
+                if picked_now
+                    && !matches!(
+                        evidence,
+                        Some(
+                            fuze_contract::selection_pixels::Evidence::Visible
+                                | fuze_contract::selection_pixels::Evidence::TitlesOnly
+                        )
+                    )
+                {
+                    self.screen_gate.close_now();
+                    self.clear_selection()?;
+                    self.session.screen_probe(false, true, now);
+                    self.capture_state = "waiting-selection";
+                    return Ok(None);
+                }
                 let screen = evidence.map(|e| (e, self.screen_gate.observe(e, now)));
                 if screen.as_ref().is_some_and(|(_, decision)| decision.closed) {
                     self.clear_selection()?;
@@ -769,7 +784,8 @@ mod tests {
                 let (decision, _) = session.level_schedule(at);
                 assert_eq!(decision.mode, mode);
                 let next = at + capture_delay(source, true, mode, decision.interval_ms).unwrap();
-                assert_eq!(next.max(session.wake_at(at).unwrap()), at + 250);
+                let expected_step = if mode == Mode::Selection { 120 } else { 250 };
+                assert_eq!(next.max(session.wake_at(at).unwrap()), at + expected_step);
                 assert_eq!(
                     capture_delay(source, false, mode, decision.interval_ms),
                     Some(500)

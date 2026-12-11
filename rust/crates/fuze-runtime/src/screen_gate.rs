@@ -63,6 +63,14 @@ impl ScreenGate {
                 .zip(self.titles.iter().copied())
                 .all(|(new, old)| new.is_none() || *new == old)
     }
+    /// Immediately close the gate when a confirmed pick or external dismissal ended the offer.
+    pub fn close_now(&mut self) {
+        self.positive = 0;
+        self.open = false;
+        self.missing_since = None;
+        self.titles.fill(None);
+        self.skill_only = false;
+    }
     pub fn observe(&mut self, evidence: Evidence, now: u64) -> Decision {
         match evidence {
             Evidence::Visible | Evidence::TitlesOnly => {
@@ -87,12 +95,14 @@ impl ScreenGate {
             Evidence::Absent | Evidence::Uncertain | Evidence::Partial => {
                 self.positive = 0;
                 let since = *self.missing_since.get_or_insert(now);
-                // Definite disappearance closes quickly. Occlusion/reroll gets the
-                // same bounded 2.5 s grace as the displayed OCR cards.
+                // Definite disappearance closes after one confirmation frame (~180 ms).
+                // Uncertain frames (e.g. bright ARAM terrain matching button hues after
+                // titles vanish, or full-reroll transitions) close within 650 ms instead
+                // of lingering for 2.5 s; single-card rerolls remain Visible/Partial.
                 let grace = if evidence == Evidence::Absent {
-                    500
+                    180
                 } else {
-                    2500
+                    650
                 };
                 let closed = self.open && now.saturating_sub(since) >= grace;
                 if closed {
@@ -121,7 +131,8 @@ mod tests {
         assert_eq!(gate.active_layout(), Layout::Four);
         let missing = gate.observe(Evidence::Uncertain, 1_000);
         assert!(!missing.recognize && !missing.closed);
-        assert!(gate.observe(Evidence::Uncertain, 3_500).closed);
+        assert!(!gate.observe(Evidence::Uncertain, 1_500).closed);
+        assert!(gate.observe(Evidence::Uncertain, 1_650).closed);
         assert_eq!(gate.active_layout(), Layout::Three);
         assert!(gate.set_layout(Layout::Three));
         assert!(!gate.observe(Evidence::Visible, 4_000).recognize);
@@ -183,17 +194,17 @@ mod tests {
                 level.observe(Selection::Candidate, 1000);
             }
             assert!(!screen.observe(Evidence::Absent, 1500).closed);
-            assert!(screen.observe(Evidence::Absent, 2000).closed);
-            level.record_capture(2000);
+            assert!(screen.observe(Evidence::Absent, 1680).closed);
+            level.record_capture(1680);
             level.screen_closed();
             level.update_level(6, 3000);
             assert_eq!(level.decision(3000).mode, Mode::Saving);
-            assert_eq!(level.wake_at(3000), 3500);
-            assert!(!screen.observe(Evidence::Visible, 3500).recognize);
-            level.record_capture(3500);
-            level.screen_visible(3500);
-            assert_eq!(level.wake_at(3500), 3750);
-            assert!(screen.observe(Evidence::Visible, 3750).recognize);
+            assert_eq!(level.wake_at(3000), 3180);
+            assert!(!screen.observe(Evidence::Visible, 3180).recognize);
+            level.record_capture(3180);
+            level.screen_visible(3180);
+            assert_eq!(level.wake_at(3180), 3300);
+            assert!(screen.observe(Evidence::Visible, 3300).recognize);
             level.update_level(7, 4000);
             assert!(level.decision(4000).capture);
         }
@@ -240,8 +251,12 @@ mod tests {
         assert!(!g.observe(Evidence::Uncertain, 2000).closed);
         assert!(g.observe(Evidence::Visible, 2500).recognize); // do not re-confirm a reroll
         assert!(!g.observe(Evidence::Absent, 3000).closed);
-        assert!(g.observe(Evidence::Absent, 3500).closed);
+        assert!(!g.observe(Evidence::Absent, 3100).closed); // single brief glitch < 180ms
+        assert!(g.observe(Evidence::Absent, 3180).closed);
         assert!(!g.observe(Evidence::Visible, 4000).recognize);
         assert!(g.observe(Evidence::Visible, 4500).recognize);
+        g.close_now();
+        assert_eq!(g.active_layout(), Layout::Three);
+        assert!(!g.observe(Evidence::Visible, 4600).recognize);
     }
 }

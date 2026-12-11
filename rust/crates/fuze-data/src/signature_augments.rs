@@ -92,21 +92,21 @@ fn tag(
         + f64::from(combo_count.min(4)) * 0.8;
     let hidden_gem = rarity < 2;
     let badge = if hidden_gem {
-        "伪彩质变"
+        "隐藏神卡"
     } else {
         "本命爽局"
     }
     .into();
     let callout = if specific {
         match combo_peak {
-            Some(peak) => format!("特化{specificity_points:+.1}·组合{:.1}%", peak * 100.0),
-            None => format!("英雄特化{specificity_points:+.1}点"),
+            Some(peak) => format!("本英雄专属强卡 · 搭组合{:.1}%", peak * 100.0),
+            None => format!("本英雄专属强卡 · 胜率{delta_points:+.1}%"),
         }
     } else if hidden_gem {
         let tier = if rarity == 0 { "银" } else { "金" };
-        format!("选率{pick_affinity:.0}× · {tier}阶质变核心")
+        format!("{tier}阶隐藏神卡 · 本英雄热门核心")
     } else {
-        format!("选率{pick_affinity:.0}× · 胜率{delta_points:+.1}点")
+        format!("本英雄热门核心 · 胜率{delta_points:+.1}%")
     };
     Some(SignatureTag {
         augment_id,
@@ -241,10 +241,10 @@ mod tests {
         assert!((tags[&2].specificity_points - 7.0).abs() < 1e-10);
         for id in [3, 4] {
             assert!(tags[&id].hidden_gem);
-            assert_eq!(tags[&id].badge, "伪彩质变");
+            assert_eq!(tags[&id].badge, "隐藏神卡");
         }
         assert_eq!(tags[&3].pick_affinity, 20.0);
-        assert_eq!(tags[&3].callout, "选率20× · 银阶质变核心");
+        assert_eq!(tags[&3].callout, "银阶隐藏神卡 · 本英雄热门核心");
         assert!(tags.values().all(|tag| tag.callout.chars().count() <= 18));
     }
 
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(tag.combo_count, 5);
         assert_eq!(tag.combo_peak, Some(0.691));
         assert!((tag.score - (11.0 + 10.0 + 6.0 + 9.1 + 3.2)).abs() < 1e-10);
-        assert_eq!(tag.callout, "特化+10.0·组合69.1%");
+        assert_eq!(tag.callout, "本英雄专属强卡 · 搭组合69.1%");
     }
 
     #[test]

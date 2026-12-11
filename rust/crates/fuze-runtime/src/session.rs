@@ -358,7 +358,7 @@ mod tests {
                 .finish(ticket, blank(), Selection::Unknown, now + 1)
                 .is_some());
             s.screen_visible(now + 1);
-            assert_eq!(s.level_schedule(now + 1).0.interval_ms, 250);
+            assert_eq!(s.level_schedule(now + 1).0.interval_ms, 120);
         }
         s.update_level(1, 14000);
         assert_eq!(s.level_schedule(14000).0.interval_ms, 8000);

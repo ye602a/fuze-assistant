@@ -133,8 +133,8 @@ impl Rules {
             .chain(extra)
             .map(|(id, name, description)| ConflictRule {
                 ids: [BACK_TO_BASICS, id],
-                heading: "机制冲突提示".into(),
-                summary: "终极技能触发条件冲突（说明推论）".into(),
+                heading: "冲突提醒".into(),
+                summary: "大招被封印 · 该卡效果会冲突".into(),
                 detail: format!("回归基本功会封印终极技能。{name}：{description}"),
             })
             .collect();
@@ -350,7 +350,7 @@ mod tests {
             assert!(active_notice(id, &[], Some(&catalog)).is_none());
             let forward =
                 active_notice(id, &[(BACK_TO_BASICS, String::new())], Some(&catalog)).unwrap();
-            assert_eq!(forward.heading, "机制冲突提示");
+            assert_eq!(forward.heading, "冲突提醒");
             assert_eq!(forward.related, [BACK_TO_BASICS]);
             let reverse =
                 active_notice(BACK_TO_BASICS, &[(id, String::new())], Some(&catalog)).unwrap();

@@ -188,7 +188,8 @@ impl LevelGate {
         let interval_ms = match mode {
             Mode::Saving if !closed_window => 8000,
             Mode::Saving | Mode::Fallback => 1500,
-            _ => 250,
+            Mode::Selection => 120,
+            Mode::Pending => 250,
         };
         Decision {
             mode,
@@ -244,7 +245,7 @@ mod tests {
             g.screen_visible(2_500);
             assert!(g.closed_window().is_none());
             assert_eq!(g.decision(2_500).mode, Mode::Selection);
-            assert_eq!(g.wake_at(2_500), 2_750);
+            assert_eq!(g.wake_at(2_500), 2_620);
         }
     }
 
@@ -330,7 +331,7 @@ mod tests {
         assert_eq!(g.decision(6100).interval_ms, 1500);
         assert_eq!(g.next_level(), Some(7));
         g.observe(Selection::Candidate, 7100);
-        assert_eq!(g.decision(7100).interval_ms, 250);
+        assert_eq!(g.decision(7100).interval_ms, 120);
     }
     #[test]
     fn no_popup_or_midgame_start_never_keeps_high_frequency_indefinitely() {

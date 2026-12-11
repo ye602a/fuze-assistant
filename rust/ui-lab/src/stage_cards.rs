@@ -1831,7 +1831,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .summary
-            .contains("说明推论"));
+            .contains("冲突"));
         assert!(shown.mechanisms[1]
             .as_ref()
             .unwrap()
@@ -1874,8 +1874,8 @@ mod tests {
                 pick_affinity: 12.0,
                 combo_peak: Some(0.684),
                 combo_count: 2,
-                badge: "伪彩质变".into(),
-                callout: "特化+5.2·组合68.4%".into(),
+                badge: "隐藏神卡".into(),
+                callout: "本英雄专属强卡 · 搭组合68.4%".into(),
             },
         )]));
         let frame = frame([Some(1349), Some(1152), Some(3)], "zh-CN@16.23.1");
@@ -1886,7 +1886,7 @@ mod tests {
             .unwrap()
             .summary
             .contains("心之钢"));
-        assert_eq!(view.signatures[1].as_ref().unwrap().badge, "伪彩质变");
+        assert_eq!(view.signatures[1].as_ref().unwrap().badge, "隐藏神卡");
         assert!(view.signatures[0].is_none());
     }
 
@@ -1991,10 +1991,10 @@ mod tests {
         let advice = view.reroll_advice.as_ref().expect("exact reroll EV");
         assert!(advice.ev_gain_points > 5.0);
         assert!(advice.label.contains("建议重随"));
-        assert!(view.enemy_summary.contains("敌方多坦"));
+        assert!(view.enemy_summary.contains("对面多坦"));
         assert!(view.matchup_cues[0]
             .as_deref()
-            .is_some_and(|c| c.contains("克制多坦")));
+            .is_some_and(|c| c.contains("针对多坦")));
     }
 
     #[test]
