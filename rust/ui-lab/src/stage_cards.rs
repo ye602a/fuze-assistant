@@ -987,13 +987,45 @@ impl Reference {
             CardSlots::Three(cards) => contextual_advice::decide(cards).into(),
             CardSlots::Four(cards) => contextual_advice::decide(cards).into(),
         };
-        view.tiers = CardSlots::from_fn(layout, |i| {
-            contextual_advice::Tier::classify(candidates[i].score, view.history[i].delta_points)
-        });
+        view.tiers = match &candidates {
+            CardSlots::Three(cards) => contextual_advice::evaluate_tiers(
+                cards,
+                std::array::from_fn(|i| view.history[i].delta_points),
+            )
+            .into(),
+            CardSlots::Four(cards) => contextual_advice::evaluate_tiers(
+                cards,
+                std::array::from_fn(|i| view.history[i].delta_points),
+            )
+            .into(),
+        };
         let hero_baseline = history.and_then(|h| h.baseline.as_ref()).map(|b| b.rate.value);
-        view.suggest_reroll = match &candidates {
-            CardSlots::Three(cards) => contextual_advice::suggest_reroll(cards, hero_baseline),
-            CardSlots::Four(cards) => contextual_advice::suggest_reroll(cards, hero_baseline),
+        // Only suggest reroll on a live (non-retained), fully-known, deduplicated offer where
+        // every card has comparable same-batch history evidence with sufficient samples.
+        let reroll_eligible = !frame.retained
+            && ids.iter().all(|id| id.is_some())
+            && {
+                let mut seen = std::collections::HashSet::new();
+                ids.iter().flatten().all(|id| seen.insert(*id))
+            }
+            && ids.iter().enumerate().all(|(i, id)| {
+                let Some(id) = id else { return false };
+                if fuze_contract::skill_choice::get(*id).is_some() {
+                    return false;
+                }
+                let has_same_batch_rate = history
+                    .and_then(|h| h.by_augment.get(id))
+                    .and_then(|r| r.rate)
+                    .is_some_and(|rate| rate.games.is_some_and(|g| g >= 200));
+                has_same_batch_rate && view.history[i].delta_points.is_some()
+            });
+        view.suggest_reroll = if reroll_eligible {
+            match &candidates {
+                CardSlots::Three(cards) => contextual_advice::suggest_reroll(cards, hero_baseline),
+                CardSlots::Four(cards) => contextual_advice::suggest_reroll(cards, hero_baseline),
+            }
+        } else {
+            false
         };
         view.stage_rates = candidates
             .each_ref()

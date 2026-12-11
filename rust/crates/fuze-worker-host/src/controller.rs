@@ -328,7 +328,7 @@ impl Monitor {
         if latest.updated.elapsed() >= Duration::from_secs(8)
             || !matches!(
                 latest.state,
-                fuze_lcu::reconnect::State::Connected(Phase::InProgress)
+                fuze_lcu::reconnect::State::Connected(Phase::Loading | Phase::InProgress)
             )
         {
             return None;
@@ -1089,6 +1089,27 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fresh_loading_session_exposes_only_the_confirmed_local_champion() {
+        let monitor = Monitor::review();
+        let context = |queue, champion| {
+            let flow = format!(
+                r#"{{"phase":"GameStart","gameData":{{"queue":{{"id":{queue}}},"teamOne":[{{"summonerId":8,"championId":82}},{{"summonerId":7,"championId":{champion}}}],"teamTwo":[]}}}}"#
+            );
+            fuze_lcu::context::parse(Phase::Loading, flow.as_bytes(), br#"{"summonerId":7}"#)
+                .unwrap()
+        };
+        monitor.review_publish(context(2400, 43));
+        assert_eq!(monitor.playing_champion(), Some(43));
+        assert_eq!(context(2400, 43).observed_game_id(), None);
+        monitor.latest.lock().unwrap().updated = Instant::now() - Duration::from_secs(9);
+        assert_eq!(monitor.playing_champion(), None);
+        monitor.review_publish(context(2400, 0));
+        assert_eq!(monitor.playing_champion(), None);
+        monitor.review_publish(context(0, 43));
+        assert_eq!(monitor.playing_champion(), None);
+    }
+
     #[test]
     fn suspended_closed_window_survives_reconfiguration_only_for_the_same_game_and_hero() {
         let config = Config {

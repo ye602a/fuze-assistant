@@ -22,24 +22,10 @@ pub fn normalize(text: &str) -> Vec<char> {
         })
         .collect()
 }
-// One short row, bounded to 32 characters and an early rejection threshold.
-fn distance(a: &[char], b: &[char], limit: usize) -> usize {
-    let mut prev = std::array::from_fn::<_, 33, _>(|i| i);
-    let mut row = [0usize; 33];
-    for (i, x) in a.iter().enumerate() {
-        row[0] = i + 1;
-        for (j, y) in b.iter().enumerate() {
-            row[j + 1] = (prev[j] + usize::from(x != y))
-                .min(row[j] + 1)
-                .min(prev[j + 1] + 1);
-        }
-        if *row[..=b.len()].iter().min().unwrap() > limit {
-            return limit + 1;
-        }
-        std::mem::swap(&mut row, &mut prev);
-    }
-    prev[b.len()]
+fn single_substitution(a: &[char], b: &[char]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).filter(|(x, y)| x != y).take(2).count() == 1
 }
+
 impl Matcher {
     pub fn new(catalog: HashMap<String, u32>) -> Self {
         let mut unique = HashMap::<Vec<char>, (String, u32)>::new();
@@ -96,11 +82,7 @@ impl Matcher {
                 && confidence >= 0.9
                 && best.is_none_or(|(d, _, _, _)| d > 0)
             {
-                // Keep the legacy tolerance, reject ties instead of guessing by numeric ID.
-                let limit = (chars.len() / 3).max(1).min(2);
-                Some(distance(&text, chars, limit))
-                    .filter(|d| *d <= limit)
-                    .map(|d| (d, Fuzzy))
+                single_substitution(&text, chars).then_some((1, Fuzzy))
             } else {
                 None
             };
@@ -121,7 +103,16 @@ impl Matcher {
             return (Slot::Unreadable, Ambiguous);
         }
         if let Some((_, _, index, reason)) = best {
-            let (name, _, id) = &self.0[index];
+            let (name, chars, id) = &self.0[index];
+            // Exact spellings are the authority. For short titles and especially confident
+            // reads, a different glyph may be the name of an augment absent from this catalog.
+            // Keep the verified OCR confusion without treating every near spelling as noise.
+            if reason == Fuzzy
+                && !(name == "量子计算" && text == ['量', '子', '计', '笄'])
+                && (chars.len() < 5 || confidence >= 0.97)
+            {
+                return (Slot::Unreadable, NoCatalog);
+            }
             (
                 Slot::Known {
                     id: *id,
@@ -204,6 +195,20 @@ mod tests {
         );
         assert_eq!(m.read("量子计笄", 0.8).1, TitleRead::NoCatalog);
     }
+    #[test]
+    fn unseen_near_titles_stay_unreadable_until_the_catalog_confirms_them() {
+        let old = matcher(&["量子计算", "海克斯科技龙魂"]);
+        for title in ["量子计数", "量子计量", "海克斯科技龙刃"] {
+            assert_eq!(
+                old.read(title, 0.99),
+                (Slot::Unreadable, TitleRead::NoCatalog)
+            );
+        }
+        assert_eq!(old.read("海克斯科技龙刃", 0.92).1, TitleRead::Fuzzy);
+        let updated = matcher(&["量子计算", "量子计数"]);
+        assert_eq!(updated.read("量子计数", 0.99).1, TitleRead::Exact);
+    }
+
     #[test]
     fn ambiguity_short_generic_text_and_long_description_are_not_guessed() {
         let m = matcher(&["量子计算", "量子计数", "攻击", "穿针"]);

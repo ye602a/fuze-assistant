@@ -10,7 +10,7 @@ export component ChampionWindow inherits Window {
     icon: @image-url("../../../public/fuze.png");
     init => { Palette.color-scheme = ColorScheme.dark; }
     no-frame: true;
-    preferred-width: 420px; preferred-height: root.side-mode ? 640px : 760px; min-width: 380px; min-height: 540px;
+    preferred-width: 420px; preferred-height: root.side-mode ? 640px : 760px; min-width: 380px; min-height: 420px;
     background: Theme.background;
     default-font-family: "Microsoft YaHei UI"; default-font-size: 12px;
 
@@ -90,7 +90,7 @@ export component ChampionWindow inherits Window {
     private property <length> description-top: root.footer-top - root.description-height - 6px;
     out property <float> description-bottom: (root.description-top + root.description-height) / 1px;
     out property <float> feedback-top: root.footer-top / 1px;
-    private property <bool> can-configure-items: !root.offline && !root.side-mode && root.item-count > 0 && root.inspected-id == root.local-id && root.detail-champion == root.local-id;
+    private property <bool> can-configure-items: !root.offline && !root.side-mode && !root.loading-mode && root.item-count > 0 && root.inspected-id == root.local-id && root.detail-champion == root.local-id;
     callback player-action(string, int);
 
     changed item-confirm => { if root.item-confirm { cancel-items.focus(); } else { content-focus.focus(); } }
@@ -404,10 +404,10 @@ export component ChampionWindow inherits Window {
                                 text: a.tier + (a.tier != "" && (a.pick != "" && a.pick != "—") ? " · " : "") + ((a.pick != "" && a.pick != "—") ? "选 " + a.pick : "");
                                 color: Theme.muted; font-size: 11px;
                             }
-                            private property <bool> has-letter-tier: a.tier == "S" || a.tier == "A" || a.tier == "B" || a.tier == "C";
+                            private property <bool> has-letter-tier: a.tier-badge != "";
                             if aug-row.has-letter-tier: TierDiamondCrest {
                                 x: parent.width - 118px; y: 18px; size: 34px;
-                                tier: a.tier;
+                                tier: a.tier-badge;
                             }
                             if aug-row.has-row-win: Label {
                                 x: parent.width - 80px; y: 14px; width: 68px; height: 15px;

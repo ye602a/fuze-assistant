@@ -198,7 +198,11 @@ fn physical_cpu_cores() -> usize {
         const RELATION_PROCESSOR_CORE: i32 = 0;
         let mut len: u32 = 0;
         unsafe {
-            GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len);
+            GetLogicalProcessorInformationEx(
+                RELATION_PROCESSOR_CORE,
+                std::ptr::null_mut(),
+                &mut len,
+            );
         }
         if len >= 8 && len <= 1024 * 1024 {
             let mut buf = vec![0u8; len as usize];

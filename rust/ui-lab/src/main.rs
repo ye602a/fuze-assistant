@@ -151,6 +151,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !config.is_file() {
                 return Err("bundle-file-missing".into());
             }
+            // Parse preview.json and verify all required runtime assets exist on disk
+            // (mirrors the real double-click launch path instead of only checking file presence).
+            let raw = std::fs::read_to_string(&config).map_err(|_| "bundle-config-unreadable")?;
+            let cfg: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|_| "bundle-config-invalid")?;
+            let check_rel = |key: &str, expect_dir: bool| -> Result<(), Box<dyn std::error::Error>> {
+                let rel = cfg
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("bundle-config-missing-key")?;
+                let p = app_dir.join(rel);
+                if expect_dir {
+                    if !p.is_dir() {
+                        return Err(format!("bundle-missing:{key}").into());
+                    }
+                } else if !p.is_file() {
+                    return Err(format!("bundle-missing:{key}").into());
+                }
+                Ok(())
+            };
+            check_rel("bundled_data", true)?;
+            check_rel("worker", false)?;
+            check_rel("ort", false)?;
+            check_rel("model", false)?;
+            check_rel("dictionary", false)?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -246,6 +272,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.run()?;
         }
         Some("--overlay") if args.len() == 1 => direct::interactive()?,
+        Some(flag)
+            if flag.starts_with("--review")
+                || matches!(
+                    flag,
+                    "--host-offline" | "--manual-profile" | "--profile-fonts"
+                ) =>
+        {
+            return Err(format!("unsupported-cli-flag-for-build:{flag}").into());
+        }
         #[cfg(any(test, feature = "dev-review"))]
         _ => println!("FUZE 开发入口：--review 输出目录（离线/隐藏自有窗口）；--desktop-smoke 配置文件（隔离启动检查）；--interactive [software|skia]（离线预览）；--desktop 配置文件（真实宿主，需空闲时主动运行）。阶段验收前不替换稳定版。"),
         #[cfg(not(any(test, feature = "dev-review")))]

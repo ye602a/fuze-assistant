@@ -308,6 +308,8 @@ pub fn run_session(
     let owned_foreground = smoke && owns_foreground();
     drop(ui);
     drop(instance);
+    // Drain all queued window-geometry writes before exiting or handing off to updater.
+    let _ = fuze_worker_host::window_memory::flush_pending(Duration::from_millis(1500));
     result.map_err(crate::desktop_runner::graphics)?;
     if let Some(error) = *failure.borrow() {
         if error == "desktop-first-render" {

@@ -220,13 +220,16 @@ impl frontend::Session {
             return Self::start_with_bench_events(config, offline, start_paused, bench_changed);
         };
         let token: EventCallback = Arc::new(|| {});
-        STARTING_FRONTENDS.lock().map_err(|_| "frontend-lock")?.push((
-            token.clone(),
-            FrontendEvents {
-                bench: bench_changed,
-                status,
-            },
-        ));
+        STARTING_FRONTENDS
+            .lock()
+            .map_err(|_| "frontend-lock")?
+            .push((
+                token.clone(),
+                FrontendEvents {
+                    bench: bench_changed,
+                    status,
+                },
+            ));
         let session =
             Self::start_with_bench_events(config, offline, start_paused, Some(token.clone()));
         if session.is_err() {
@@ -293,7 +296,9 @@ fn frontend_status_events_follow_the_published_phase() {
     assert_eq!(events.recv_timeout(Duration::from_secs(5)), Ok("status"));
     assert_eq!(
         session.snapshot().connection,
-        Some(Connection::Connected(fuze_runtime::session::Phase::ClientReady))
+        Some(Connection::Connected(
+            fuze_runtime::session::Phase::ClientReady
+        ))
     );
     session.set_running(false).unwrap();
     assert_eq!(events.recv_timeout(Duration::from_secs(5)), Ok("status"));
@@ -3131,6 +3136,7 @@ pub fn run(config: Config, smoke: bool, managed: bool) -> Result<()> {
         if worker.is_finished() {
             let _ = worker.join();
         } // OS closes our Job handle on bounded process exit if IO is stuck.
+        let _ = crate::window_memory::flush_pending(Duration::from_secs(1));
         UnregisterClassW(class.as_ptr(), instance);
         if ui.icon_owned {
             DestroyIcon(ui.icon);

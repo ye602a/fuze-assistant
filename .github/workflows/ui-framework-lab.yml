@@ -71,12 +71,20 @@ jobs:
           ./target/release/fuze-ui-lab.exe --review-native skia-software artifacts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./target/release/fuze-ui-lab.exe --review-skia-surface software artifacts
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($file in @('report.json', 'native-software.json', 'native-skia-software.json', 'skia-surface-software.json')) {
+            if ($null -eq (Get-Content -LiteralPath "artifacts/$file" -Raw | ConvertFrom-Json -ErrorAction Stop)) { throw "Missing review report: artifacts/$file" }
+          }
+          foreach ($file in @('slint-native-software.png', 'slint-native-skia-software.png', 'restored-home-narrow.png')) {
+            if ((Get-Item -LiteralPath "artifacts/$file").Length -le 0) { throw "Missing review image: $file" }
+          }
       - name: Individual control hit tests and keyboard actions at two window sizes
         working-directory: rust/ui-lab
         run: |
           ./target/release/fuze-ui-lab.exe --review-controls artifacts/control-review
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($null -eq (Get-Content -LiteralPath artifacts/control-review/controls.json -Raw | ConvertFrom-Json -ErrorAction Stop)) { throw 'Missing review report: artifacts/control-review/controls.json' }
+          if ((Get-Item -LiteralPath artifacts/control-review/home-1120.png).Length -le 0) { throw 'Missing controls screenshot' }
       # Synthetic own-window images only; no installer, release or game/LCU access.
       - name: Direct cards and bounded motion
         if: always() && steps.native-build.outcome == 'success'
@@ -85,14 +93,11 @@ jobs:
           ./target/release/fuze-ui-lab.exe --review-direct artifacts/direct
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./target/release/fuze-ui-lab.exe --review-motion artifacts/motion
-          exit $LASTEXITCODE
-      - name: Build normal frontend and OCR worker from the same checkout
-        id: production-build
-        run: |
-          cargo +1.90.0 build --manifest-path rust/ui-lab/Cargo.toml --release --locked --features gpu -j 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +1.90.0 build --manifest-path rust/Cargo.toml --locked --target-dir rust/ui-lab/target --release -p fuze-ocr --bin fuze-ocr-worker -j 2
-          exit $LASTEXITCODE
+          if ($null -eq (Get-Content -LiteralPath artifacts/motion/motion.json -Raw | ConvertFrom-Json -ErrorAction Stop)) { throw 'Missing review report: artifacts/motion/motion.json' }
+          foreach ($file in @('direct/direct-96-complete.png', 'motion/sweep-middle.png')) {
+            if ((Get-Item -LiteralPath "artifacts/$file").Length -le 0) { throw "Missing review image: $file" }
+          }
       - name: Existing Rust services through hidden Slint callbacks
         working-directory: rust/ui-lab
         run: |
@@ -100,23 +105,42 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./target/release/fuze-ui-lab.exe --review-host artifacts/host-data artifacts/host-review
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./target/release/fuze-ui-lab.exe --desktop-smoke artifacts/host-data/preview.json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./target/release/fuze-ui-lab.exe --review-recovery artifacts/host-data/preview.json artifacts/renderer-recovery
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($file in @('host-review/host-review.json', 'renderer-recovery/renderer-recovery.json')) {
+            if ($null -eq (Get-Content -LiteralPath "artifacts/$file" -Raw | ConvertFrom-Json -ErrorAction Stop)) { throw "Missing review report: artifacts/$file" }
+          }
+          if ((Get-Item -LiteralPath artifacts/host-review/host-home-paused.png).Length -le 0) { throw 'Missing host screenshot' }
       - name: Hero details and feedback through production callbacks
         working-directory: rust/ui-lab
         run: |
-          ./target/release/fuze-ui-lab.exe --review-details artifacts/host-data
+          $details = ./target/release/fuze-ui-lab.exe --review-details artifacts/host-data artifacts/details
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $details | Set-Content -LiteralPath artifacts/details/detail-review.json
+          $report = Get-Content -LiteralPath artifacts/details/detail-review.json -Raw | ConvertFrom-Json -ErrorAction Stop
+          if ($report.returned_after_twelve -ne $true) { throw 'Missing detail review result' }
           ./target/release/fuze-ui-lab.exe --review-feedback artifacts/feedback
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($null -eq (Get-Content -LiteralPath artifacts/feedback/feedback-review.json -Raw | ConvertFrom-Json -ErrorAction Stop)) { throw 'Missing review report: artifacts/feedback/feedback-review.json' }
+          foreach ($file in @('details/morgana-build.png', 'details/morgana-augments.png', 'feedback/public-update.png', 'feedback/feedback-disabled.png', 'feedback/feedback-queued.png')) {
+            if ((Get-Item -LiteralPath "artifacts/$file").Length -le 0) { throw "Missing review image: $file" }
+          }
+      - name: Build OCR worker for the capture review binary
+        run: cargo +1.90.0 build --manifest-path rust/Cargo.toml --locked --target-dir rust/ui-lab/target --release -p fuze-ocr --bin fuze-ocr-worker -j 2
       - name: Screen capture and fallback through OCR to production popup
         env:
           FUZE_RUST_CI_VISIBLE: '1'
           FUZE_SCREEN_LIFECYCLE: '1'
           FUZE_RUST_BIN_DIR: rust/ui-lab/target/release
         run: node scripts/check-rust-screen.mjs
+      # The review-only flags above need gpu,ui-audit. Replace that executable only now.
+      - name: Build and smoke test the normal frontend
+        working-directory: rust/ui-lab
+        run: |
+          cargo +1.90.0 build --release --locked --features gpu -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/release/fuze-ui-lab.exe --desktop-smoke artifacts/host-data/preview.json
+          exit $LASTEXITCODE
       # Owned capture fixtures on disposable CI only; no player game, installer or release.
       - name: Synthetic UI screenshots for review
         if: always()
@@ -131,3 +155,13 @@ jobs:
             rust/ui-lab/artifacts/host-review/host-*.png
             rust/ui-lab/artifacts/control-review/*.png
             rust/ui-lab/artifacts/motion/*.png
+            rust/ui-lab/artifacts/motion/motion.json
+            rust/ui-lab/artifacts/report.json
+            rust/ui-lab/artifacts/native-*.json
+            rust/ui-lab/artifacts/slint-native-*.png
+            rust/ui-lab/artifacts/skia-surface-*.json
+            rust/ui-lab/artifacts/control-review/controls.json
+            rust/ui-lab/artifacts/host-review/host-review.json
+            rust/ui-lab/artifacts/renderer-recovery/renderer-recovery.json
+            rust/ui-lab/artifacts/details/
+            rust/ui-lab/artifacts/feedback/

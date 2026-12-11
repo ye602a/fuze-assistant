@@ -506,6 +506,14 @@ fn apply(ui: &ChampionWindow, p: &Presentation) {
                     pick: rate(a.pick),
                     rarity: a.rarity.map(i32::from).unwrap_or(-1),
                     tier: a.tier.map(|v| format!("T{v}")).unwrap_or_default().into(),
+                    tier_badge: match a.tier {
+                        Some(1) => "S",
+                        Some(2) => "A",
+                        Some(3) => "B",
+                        Some(v) if v >= 4 => "C",
+                        _ => "",
+                    }
+                    .into(),
                     icon: p.icons.get(&a.icon).cloned().unwrap_or_default(),
                 })
                 .collect::<Vec<_>>(),

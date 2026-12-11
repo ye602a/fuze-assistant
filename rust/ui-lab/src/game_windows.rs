@@ -186,8 +186,8 @@ impl Panel {
                             &mut monitor,
                         ) != 0
                         {
-                            let work_h = (monitor.rcWork.bottom - monitor.rcWork.top).max(540) as f32;
-                            (work_h / scale - 24.).clamp(540., 800.)
+                            let work_h = (monitor.rcWork.bottom - monitor.rcWork.top).max(420) as f32;
+                            (work_h / scale - 24.).clamp(420., 800.)
                         } else {
                             760.
                         };
