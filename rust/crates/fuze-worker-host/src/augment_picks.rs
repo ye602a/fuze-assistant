@@ -229,13 +229,13 @@ impl Tracker {
         // A capture already in flight when the click arrived cannot confirm its result.
         self.pending.as_ref().filter(|p| at > p.at).cloned()
     }
-    fn confirm(&mut self, pending: &Arc<Pending>) {
+    fn confirm(&mut self, pending: &Arc<Pending>) -> bool {
         if self
             .pending
             .as_ref()
             .is_none_or(|live| !Arc::ptr_eq(live, pending))
         {
-            return;
+            return false;
         }
         self.pending = None;
         let card = pending.card();
@@ -245,6 +245,7 @@ impl Tracker {
             Arc::make_mut(&mut self.owned).push(card.clone());
         }
         self.diagnostics.reason = Reason::None;
+        true
     }
 }
 
@@ -307,25 +308,28 @@ impl Recorder {
         evidence: Option<Evidence>,
         pixels: Option<PickPixels<'_>>,
         captured: u64,
-    ) {
+    ) -> bool {
         let pending = {
             let mut state = self.shared.lock().unwrap();
             state.lost_input(self.input_lost.load(Ordering::Acquire));
             state.frame(evidence, captured)
         };
-        let Some(pending) = pending else { return };
+        let Some(pending) = pending else {
+            return false;
+        };
         let client = self.target.as_ref().and_then(|w| w.primary_client());
         if client.map(|(_, w, h)| (w, h)) != Some(pending.press.offer.screen) {
             self.cancel();
-            return;
+            return false;
         }
         // Keep pixel work outside the input lock. If another input cancelled
         // this attempt while we compared images, its result is now stale.
         if pixels.is_some_and(|pixels| pending.matches(pixels)) {
             let mut state = self.shared.lock().unwrap();
             state.lost_input(self.input_lost.load(Ordering::Acquire));
-            state.confirm(&pending);
+            return state.confirm(&pending);
         }
+        false
     }
     pub fn offer(
         &mut self,

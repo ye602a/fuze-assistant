@@ -150,17 +150,17 @@ pub fn analyze(enemy_names: &[String], index: &ChampionIndex) -> Option<EnemyPro
     let ad_heavy = ad_count >= 4 && mages == 0;
     let squishy_poke = tanks == 0 && ranged >= 4;
     let cues: Vec<_> = [
-        (heavy_tank, "敌方多坦", "优先切坦", "多坦(优先切坦)"),
-        (heavy_heal, "敌方多回血", "建议补重伤", "多回血(补重伤)"),
-        (ap_heavy, "敌方偏法伤", "魔抗增值", "偏法伤(魔抗增值)"),
-        (ad_heavy, "敌方偏物理", "护甲增值", "偏物理(护甲增值)"),
-        (squishy_poke, "敌方多脆皮", "突进/续航", "多脆皮(突进/续航)"),
+        (heavy_tank, "对面多坦", "优先打坦", "多坦(优先打坦)"),
+        (heavy_heal, "对面多回血", "建议出重伤", "多回血(出重伤)"),
+        (ap_heavy, "对面多法伤", "魔抗很赚", "多法伤(魔抗很赚)"),
+        (ad_heavy, "对面多物理", "护甲很赚", "多物理(护甲很赚)"),
+        (squishy_poke, "对面多脆皮", "突进/吸血好打", "多脆皮(好切)"),
     ]
     .into_iter()
     .filter(|(active, ..)| *active)
     .collect();
     let summary = match cues.as_slice() {
-        [] => "敌方均衡".into(),
+        [] => "对面阵容均衡".into(),
         [(_, tag, action, _)] => format!("{tag} · {action}"),
         [(_, tag, _, _), (_, _, _, second), ..] => format!("{tag} · {second}"),
     };
@@ -194,12 +194,12 @@ pub fn card_matchup_cue(name: &str, description: &str, profile: &EnemyProfile) -
                 "infernal conduit",
                 "erosion",
             ],
-            "克制多坦 · 切坦收益大增",
+            "针对多坦 · 打肉收益高",
         ),
         (
             profile.heavy_heal,
             &["重伤", "grievous"],
-            "克制多回血 · 压制回复",
+            "针对多回血 · 克制回复",
         ),
         (
             profile.ap_heavy,
@@ -211,17 +211,17 @@ pub fn card_matchup_cue(name: &str, description: &str, profile: &EnemyProfile) -
                 "magic resist",
                 "spell shield",
             ],
-            "克制多法伤 · 魔抗高收益",
+            "针对多法伤 · 魔抗很赚",
         ),
         (
             profile.ad_heavy,
             &["荆棘", "反伤", "护甲", "格挡", "闪避", "armor", "thorn"],
-            "克制多物理 · 护甲高收益",
+            "针对多物理 · 护甲很赚",
         ),
         (
             profile.squishy_poke,
             &["全能吸血", "突进", "冲刺", "雪球", "omnivamp", "dash"],
-            "克制脆皮 · 突进续航优选",
+            "针对多脆皮 · 突进续航好打",
         ),
     ];
     rules.into_iter().find_map(|(active, keywords, cue)| {
@@ -321,22 +321,22 @@ mod tests {
         let profile = lineup(&["茂凯", "LEONA", "Aatrox", "索拉卡", "Sona"], &index()).unwrap();
         assert!(profile.heavy_tank && profile.heavy_heal && profile.ap_heavy);
         assert!(!profile.ad_heavy && !profile.squishy_poke);
-        assert_eq!(profile.tags, ["敌方多坦", "敌方多回血", "敌方偏法伤"]);
-        assert_eq!(profile.summary, "敌方多坦 · 多回血(补重伤)");
+        assert_eq!(profile.tags, ["对面多坦", "对面多回血", "对面多法伤"]);
+        assert_eq!(profile.summary, "对面多坦 · 多回血(出重伤)");
     }
 
     #[test]
     fn one_tank_and_two_fighters_make_a_heavy_frontline() {
         let index = index();
         let profile = lineup(&["Leona", "Riven", "LeeSin"], &index).unwrap();
-        assert_eq!(profile.summary, "敌方多坦 · 优先切坦");
+        assert_eq!(profile.summary, "对面多坦 · 优先打坦");
         for team in [["Leona", "Riven", "Zed"], ["Aatrox", "Riven", "LeeSin"]] {
             let profile = lineup(&team, &index).unwrap();
             assert!(!profile.heavy_tank);
-            assert_eq!(profile.summary, "敌方均衡");
+            assert_eq!(profile.summary, "对面阵容均衡");
         }
         let healing = lineup(&["SORAKA", "Sona", "Riven"], &index).unwrap();
-        assert_eq!(healing.summary, "敌方多回血 · 建议补重伤");
+        assert_eq!(healing.summary, "对面多回血 · 建议出重伤");
     }
 
     #[test]
@@ -348,9 +348,9 @@ mod tests {
                 .ap_heavy
         );
         let ap = lineup(&["Brand", "Orianna", "Lux", "Soraka", "Ezreal"], &index).unwrap();
-        assert_eq!(ap.summary, "敌方偏法伤 · 多脆皮(突进/续航)");
+        assert_eq!(ap.summary, "对面多法伤 · 多脆皮(好切)");
         let ap = lineup(&["Brand", "Orianna", "Lux", "Soraka", "Leona"], &index).unwrap();
-        assert_eq!(ap.summary, "敌方偏法伤 · 魔抗增值");
+        assert_eq!(ap.summary, "对面多法伤 · 魔抗很赚");
         let mixed = lineup(&["Brand", "Orianna", "Soraka", "Kayle", "Ezreal"], &index).unwrap();
         assert!(!mixed.ap_heavy); // Kayle counts in both buckets.
         assert!(
@@ -359,7 +359,7 @@ mod tests {
                 .ad_heavy
         );
         let ad = lineup(&["Riven", "LeeSin", "Zed", "Ezreal", "Sona"], &index).unwrap();
-        assert_eq!(ad.summary, "敌方偏物理 · 护甲增值");
+        assert_eq!(ad.summary, "对面多物理 · 护甲很赚");
         assert!(
             !lineup(&["Riven", "LeeSin", "Zed", "Ezreal", "Brand"], &index)
                 .unwrap()
@@ -371,7 +371,7 @@ mod tests {
     fn poke_requires_four_ranged_champions_and_no_tank() {
         let index = index();
         let poke = lineup(&["Brand", "Orianna", "Ezreal", "Kaisa"], &index).unwrap();
-        assert_eq!(poke.summary, "敌方多脆皮 · 突进/续航");
+        assert_eq!(poke.summary, "对面多脆皮 · 突进/吸血好打");
         assert!(
             !lineup(&["Brand", "Orianna", "Ezreal", "Kaisa", "Leona"], &index)
                 .unwrap()
@@ -395,11 +395,11 @@ mod tests {
             ..Default::default()
         };
         for (name, desc, expected) in [
-            ("GIANT SLAYER", "", "克制多坦 · 切坦收益大增"),
-            ("", "使目标受到重伤", "克制多回血 · 压制回复"),
-            ("", "Gain a SPELL Shield", "克制多法伤 · 魔抗高收益"),
-            ("THORN Shield", "", "克制多物理 · 护甲高收益"),
-            ("", "A DASH grants OmniVamp", "克制脆皮 · 突进续航优选"),
+            ("GIANT SLAYER", "", "针对多坦 · 打肉收益高"),
+            ("", "使目标受到重伤", "针对多回血 · 克制回复"),
+            ("", "Gain a SPELL Shield", "针对多法伤 · 魔抗很赚"),
+            ("THORN Shield", "", "针对多物理 · 护甲很赚"),
+            ("", "A DASH grants OmniVamp", "针对多脆皮 · 突进续航好打"),
         ] {
             assert_eq!(
                 card_matchup_cue(name, desc, &profile).as_deref(),
@@ -410,12 +410,12 @@ mod tests {
         assert_eq!(card_matchup_cue("普通强化", "获得金币", &profile), None);
         assert_eq!(
             card_matchup_cue("巨人杀手", "重伤", &profile).as_deref(),
-            Some("克制多坦 · 切坦收益大增")
+            Some("针对多坦 · 打肉收益高")
         );
         profile.heavy_tank = false;
         assert_eq!(
             card_matchup_cue("巨人杀手", "重伤", &profile).as_deref(),
-            Some("克制多回血 · 压制回复")
+            Some("针对多回血 · 克制回复")
         );
     }
 }

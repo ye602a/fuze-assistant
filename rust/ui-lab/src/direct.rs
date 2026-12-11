@@ -1761,19 +1761,19 @@ impl Surface {
             } else if sig.is_some() && is_combo {
                 ("✦ 天胡成型", GOLD_BRIGHT)
             } else if is_gem {
-                ("✦ 伪彩质变", 0x4df2e4)
+                ("✦ 隐藏神卡", 0x4df2e4)
             } else if sig.is_some() {
                 ("✦ 本命爽局", GOLD_BRIGHT)
             } else if best && is_combo {
-                ("连携优选", GOLD_BRIGHT)
+                ("搭配优选", GOLD_BRIGHT)
             } else if best {
                 ("本轮优选", GOLD_BRIGHT)
             } else if choice == Some(Choice::Conditional) {
-                ("留意搭配", CYAN)
+                ("看阵容选", CYAN)
             } else if is_reroll {
                 ("↻ 建议重随", CORAL)
             } else {
-                ("备选可留", MUTED)
+                ("可选过渡", MUTED)
             };
             let title_base_color = if best || sig.is_some() {
                 GOLD_BRIGHT
@@ -1863,7 +1863,7 @@ impl Surface {
                 }
                 if let Some(n) = history.rate.and_then(|r| r.games) {
                     let sample_short = if n < 200 {
-                        format!("{}*", sample_count(n))
+                        format!("{}(偏少)", sample_count(n))
                     } else {
                         sample_count(n)
                     };
@@ -1871,7 +1871,7 @@ impl Surface {
                         target,
                         &scene.crown_formats.meta,
                         &sample_short,
-                        rect(x + 230., y + 39., w - 242., 16.),
+                        rect(x + 214., y + 39., w - 226., 16.),
                         MUTED,
                         text_alpha * 0.88,
                     );
@@ -1931,8 +1931,8 @@ impl Surface {
             let (strip_accent, strip_text, strip_rate): (u32, String, Option<String>) =
                 if let Some(route) = current_route {
                     let rate_txt = route.rate.map(|r| format!("{:.1}%", r.value * 100.));
-                    let prefix = if sig.is_some() { "天胡连携" } else { "已成连携" };
-                    (CYAN, format!("{prefix} · 搭配「{}」", route.partners), rate_txt)
+                    let prefix = if sig.is_some() { "天胡组合" } else { "已成组合" };
+                    (CYAN, format!("{prefix} · 搭「{}」", route.partners), rate_txt)
                 } else if let Some(notice) = urgent_conflict {
                     (CORAL, format!("{} · {}", notice.heading, notice.summary), None)
                 } else if let Some(tag) = sig {
@@ -1951,9 +1951,9 @@ impl Surface {
                 } else if let Some(first_target) = scene.reference.future_targets[i].first() {
                     let extra = scene.reference.future_targets[i].len().saturating_sub(1);
                     let txt = if extra > 0 {
-                        format!("后续留意 · 「{}」等{}项", first_target.name, extra + 1)
+                        format!("可留搭配 · 后续找「{}」等{}项", first_target.name, extra + 1)
                     } else {
-                        format!("后续留意 · 「{}」", first_target.name)
+                        format!("可留搭配 · 后续找「{}」", first_target.name)
                     };
                     (0x7dc4ce, txt, None)
                 } else if skill.is_some() {
@@ -5568,7 +5568,7 @@ mod skill_tests {
             combo_peak: Some(0.695),
             combo_count: 3,
             badge: "本命爽局".into(),
-            callout: "特化+6.4·组合69.5%".into(),
+            callout: "本英雄专属强卡 · 搭组合69.5%".into(),
         });
         reference.signatures[2] = Some(fuze_data::signature_augments::SignatureTag {
             augment_id: 1003,
@@ -5580,11 +5580,11 @@ mod skill_tests {
             pick_affinity: 18.4,
             combo_peak: None,
             combo_count: 0,
-            badge: "伪彩质变".into(),
-            callout: "选率18× · 金阶质变核心".into(),
+            badge: "隐藏神卡".into(),
+            callout: "金阶隐藏神卡 · 本英雄热门核心".into(),
         });
-        reference.enemy_summary = "敌方多坦 · 多回血(补重伤)".into();
-        reference.matchup_cues[0] = Some("克制多坦 · 切坦收益大增".into());
+        reference.enemy_summary = "对面多坦 · 多回血(出重伤)".into();
+        reference.matchup_cues[0] = Some("针对多坦 · 打肉收益高".into());
         overlay.window.state.scene.cards = cards.into();
         overlay.window.state.scene.reference = std::sync::Arc::new(reference);
         overlay.window.state.scene.caption = "16.23".into();
