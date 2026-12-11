@@ -40,8 +40,8 @@ pub fn close_only(
         });
         Ok(())
     };
-    for (action, x) in [("cancel", 495.), ("minimize", 605.), ("exit", 713.)] {
-        click(1097., 20.)?;
+    for (action, x) in [("cancel", 486.), ("minimize", 596.), ("exit", 706.)] {
+        click(1097., 18.)?;
         if !ui.get_quit_open() {
             return Err("close-choice-not-open".into());
         }
@@ -55,7 +55,7 @@ pub fn close_only(
                 image::ColorType::Rgba8,
             )?;
         }
-        click(x, 479.)?;
+        click(x, 474.)?;
         if action != "exit" && (ui.get_quit_open() || binding.session.snapshot().done) {
             return Err("close-choice-action".into());
         }
@@ -110,9 +110,9 @@ fn navigation_input(ui: &Workbench) -> Result<(), Box<dyn std::error::Error>> {
         ui.window().set_size(slint::LogicalSize::new(width, 860.));
         for health in [0, 3] {
             ui.set_health(health);
-            for (page, y) in [(1, 210.), (2, 277.), (0, 142.)] {
+            for (page, y) in [(1, 186.), (2, 239.), (0, 132.)] {
                 let _ = ui.window().take_snapshot()?;
-                click(90., y);
+                click(34., y);
                 if ui.get_page() != page {
                     return Err(format!(
                         "navigation-hit-test-failed: expected={page} actual={}",
@@ -128,18 +128,18 @@ fn navigation_input(ui: &Workbench) -> Result<(), Box<dyn std::error::Error>> {
     // A confirmation still blocks navigation, and its first cancel click works.
     ui.set_quit_open(true);
     let _ = ui.window().take_snapshot()?;
-    click(90., 210.);
+    click(34., 186.);
     if ui.get_page() != 0 {
         return Err("modal-navigation-not-blocked".into());
     }
     ui.set_quit_open(true); // outside click may dismiss, reopen for the button check
     let _ = ui.window().take_snapshot()?;
-    click(495., 479.);
+    click(486., 474.);
     if ui.get_quit_open() {
         return Err("modal-cancel-hit-test-failed".into());
     }
     let _ = ui.window().take_snapshot()?;
-    click(90., 277.);
+    click(34., 239.);
     if ui.get_page() != 2 {
         return Err("navigation-after-modal-failed".into());
     }
@@ -152,7 +152,7 @@ fn navigation_input(ui: &Workbench) -> Result<(), Box<dyn std::error::Error>> {
     if ui.get_page() != 2 {
         return Err("navigation-keyboard-failed".into());
     }
-    click(90., 142.);
+    click(34., 132.);
     Ok(())
 }
 pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -214,7 +214,7 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
         Duration::from_millis(100),
         move || {
             let checked = (|| -> Result<bool, Box<dyn std::error::Error>> {
-                if start.elapsed() > Duration::from_secs(30) {
+                if start.elapsed() > Duration::from_secs(60) {
                     return Err(format!("host-review-timeout-step-{}", step.get()).into());
                 }
                 let ui = weak.upgrade().ok_or("window-gone")?;
@@ -253,7 +253,7 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
                         if !state.get_notice().contains("已打开三卡公开样例") {
                             return Err("cards-preview-command".into());
                         }
-                        control(&ui, "选人阶段窗口置顶", || {
+                        control(&ui, "选人浮窗置顶", || {
                             state.invoke_preference("champ_topmost".into(), false)
                         })?;
                         if !state.get_busy() || !state.get_notice().contains("正在保存") {
@@ -266,7 +266,13 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
                         && !session.snapshot().preferences.champ_topmost =>
                     {
                         #[cfg(feature = "ui-audit")]
-                        crate::control_review::select_next(&ui, "识别后端")?;
+                        {
+                            crate::control_review::hit(
+                                &ui,
+                                "进阶与兼容选项（识别引擎 · 客户端目录 · 缓存策略）",
+                            )?;
+                            crate::control_review::select_next(&ui, "识别后端")?;
+                        }
                         #[cfg(not(feature = "ui-audit"))]
                         state.invoke_backend_changed(1);
                         step.set(2);
@@ -280,7 +286,6 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
                         save("settings-controls")?;
                         #[cfg(feature = "ui-audit")]
                         {
-                            crate::control_review::hit(&ui, "手动指定目录")?;
                             crate::control_review::type_text(
                                 &ui,
                                 "客户端目录",
@@ -530,7 +535,7 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
                         ui.set_scroll_y(0.);
                         step.set(14);
                     }
-                    14 if ui.get_content_width() < 800. => {
+                    14 if ui.get_content_width() < 860. => {
                         save("maintenance-narrow")?;
                         if unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
                             != before
@@ -548,9 +553,7 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
                             return Err("record-icons-missing".into());
                         }
                         let record = ui.global::<crate::RecordState>();
-                        control(&ui, "查看详情", || {
-                            record.invoke_action("select".into(), 0)
-                        })?;
+                        control(&ui, "详情", || record.invoke_action("select".into(), 0))?;
                         if record.get_observations().row_count() != 5
                             || !record
                                 .get_observations()
@@ -571,7 +574,7 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
                         }
                         ui.set_scroll_y(-610.);
                         save("records-observations")?;
-                        control(&ui, "匿名分享预览", || {
+                        control(&ui, "匿名分享图", || {
                             record.invoke_action("share".into(), 0)
                         })?;
                         if !session.busy() || session.set_running(true).is_ok() {

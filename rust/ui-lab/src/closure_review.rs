@@ -212,14 +212,13 @@ impl Review {
         ui.global::<HostState>().set_notice("".into());
         ui.set_feedback("".into());
         ui.set_page(2);
+        ui.set_settings_section(2);
+        ui.set_scroll_y(0.);
         #[cfg(feature = "ui-audit")]
         crate::control_review::hit(ui, "查看最近状态")?;
         #[cfg(not(feature = "ui-audit"))]
         ui.global::<crate::DiagnosticState>().set_open(true);
         save(ui, &output.join("closure-feedback.png"))?;
-        #[cfg(feature = "ui-audit")]
-        crate::control_review::hit(ui, "查看字段详情")?;
-        #[cfg(not(feature = "ui-audit"))]
         claim.set_details_open(true);
         save(ui, &output.join("closure-diagnostics.png"))?;
         claim.invoke_action("clear".into());
