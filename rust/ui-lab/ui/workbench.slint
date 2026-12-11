@@ -2,28 +2,33 @@ import { MaintenanceConfirm } from "maintenance.slint";
 import { RecordConfirm } from "records.slint";
 import { Palette } from "std-widgets.slint";
 export { HostState, ShellState, MaintenanceState, RecordState, ClaimState, DiagnosticState } from "host-state.slint";
-import { HostState, ShellState, MaintenanceState, RecordState } from "host-state.slint";
+import { HostState, ShellState, MaintenanceState, RecordState, DiagnosticState } from "host-state.slint";
 export { ChampionWindow } from "champion.slint";
 export { UiMotion } from "components.slint";
 export { MotionReview } from "motion-review.slint";
 import { SettingsPage, HistoryPage } from "pages.slint";
 import { LineEdit, AboutSlint } from "std-widgets.slint";
-import { Theme, UiMotion, StatusSurface, PageEntrance, Label, Action, Panel, SectionTitle, Navigation, Module, Disclosure, Scrollbar, NoticeBar } from "components.slint";
+import {
+    Theme, UiMotion, StatusSurface, PageEntrance, Label, Action, HeroCommandButton,
+    QuickChip, SegmentBar, Panel, SectionTitle, Navigation, Scrollbar, NoticeBar
+} from "components.slint";
 
 export component Workbench inherits Window {
-    title: HostState.offline ? "符择 · 离线界面预览" : "符择 · 对局助手";
+    title: HostState.offline ? "符择 · 离线界面预览" : "符择 · 海克斯大乱斗助手";
     icon: @image-url("../../../public/fuze.png");
     preferred-width: 1120px; preferred-height: 860px; min-width: 920px; min-height: 760px;
     init => { Palette.color-scheme = ColorScheme.dark; }
     no-frame: true;
     background: Theme.background;
     default-font-family: "Microsoft YaHei UI"; default-font-size: 13px;
+
     in-out property <int> health: 0;
     in-out property <bool> paused: false;
     in-out property <string> query;
     in-out property <string> backend-note;
     in-out property <int> page: 0;
     in-out property <int> settings-section: 0;
+    in-out property <bool> sidebar-expanded: false;
     in-out property <bool> runtime-open: false;
     in-out property <bool> history-tools-open: false;
     changed settings-section => { root.scroll-y = 0px; }
@@ -34,13 +39,18 @@ export component Workbench inherits Window {
     in-out property <bool> level-open: false;
     in-out property <bool> sources-open: false;
     in-out property <string> feedback;
+
+    // Local preview states for Home quick-toggle chips when offline/disconnected.
+    private property <bool> preview-overlay: true;
+    private property <bool> preview-champ: true;
+    private property <bool> preview-auto-items: false;
+    private property <bool> preview-hotkey: true;
+
     private property <string> host-notice: HostState.notice;
     private property <string> record-notice: RecordState.notice;
     private property <string> shell-notice: ShellState.notice;
     private property <string> maintenance-notice: MaintenanceState.notice;
     private property <int> feedback-owner: 0;
-    // Clearing a completed operation must not leave its old progress text visible,
-    // or dismiss a newer message from another service.
     function update-feedback(message: string, owner: int) {
         if message != "" { root.feedback = message; root.feedback-owner = owner; }
         else if root.feedback-owner == owner { root.feedback = ""; root.feedback-owner = 0; }
@@ -49,6 +59,7 @@ export component Workbench inherits Window {
     changed record-notice => { root.update-feedback(root.record-notice, 2); }
     changed shell-notice => { root.update-feedback(root.shell-notice, 3); }
     changed maintenance-notice => { root.update-feedback(root.maintenance-notice, 4); }
+
     in-out property <length> scroll-y <=> scroll.viewport-y;
     callback refresh-bench;
     callback query-edited(string);
@@ -57,177 +68,684 @@ export component Workbench inherits Window {
     callback close-requested;
     callback request-close;
     callback drag-window;
+
     private property <bool> narrow: root.width <= 950px;
     page-entrance := PageEntrance { page: root.page; }
-    private property <length> rail-width: root.narrow ? 158px : 184px;
-    private property <length> inset: root.narrow ? 20px : 30px;
+    private property <length> titlebar-height: 38px;
+    private property <length> rail-width: root.sidebar-expanded ? 176px : 70px;
+    private property <length> inset: root.narrow ? 18px : 24px;
     private property <color> tone: root.paused ? Theme.yellow : root.health == 0 ? Theme.blue : root.health == 1 ? Theme.green : root.health == 2 ? Theme.yellow : Theme.red;
-    private property <color> tone-background: root.paused ? #211c12 : root.health == 0 ? #121c2c : root.health == 1 ? #0f231e : root.health == 2 ? #211c12 : #26141a;
-    private property <string> status-hint: HostState.connected ? HostState.status-hint : root.health == 3 ? "正在重新连接客户端。" : "";
+    private property <color> tone-background: root.paused ? #241d11 : root.health == 0 ? #122136 : root.health == 1 ? #0f2620 : root.health == 2 ? #241d11 : #2a141b;
+    private property <string> status-title-text: HostState.connected ? HostState.status-title : root.paused ? "识别已暂停" : root.health == 0 ? "已连接 · 等待对局" : root.health == 1 ? "海克斯推荐已更新" : root.health == 2 ? "识别结果待补全" : "连接失败 · 等待重试";
+    private property <string> status-subtitle-text: HostState.connected
+        ? (HostState.status-hint != "" ? HostState.status-hint : HostState.connection-hint != "" ? ("当前阶段：" + HostState.connection-hint + " · 进局后自动识别三卡与出装") : "已就绪 · 进入海克斯大乱斗自动识别三卡")
+        : root.paused ? "自动识别已暂停，点击下方主按钮或按 Ctrl+Shift+F8 随时恢复。"
+        : root.health == 3 ? "未检测到英雄联盟客户端，请启动客户端后自动重连。"
+        : root.health == 1 ? "已捕获本轮三张海克斯候选卡，顶部浮窗已同步显示推荐优先级。"
+        : "大乱斗选人与海克斯三卡引擎已就绪 · 进入对局后自动激活。";
     private property <bool> has-cards: HostState.connected ? HostState.has-recent : !root.paused && (root.health == 1 || root.health == 2);
+    private property <string> conn-val: HostState.connected ? HostState.connection-value : root.health == 3 ? "未连接" : "已连接";
+    private property <color> conn-tone: HostState.connected ? (HostState.connection-tone == 3 ? Theme.red : HostState.connection-tone == 2 ? Theme.yellow : HostState.connection-tone == 1 ? Theme.green : Theme.blue) : root.health == 3 ? Theme.red : Theme.green;
+    private property <string> cap-val: HostState.connected ? HostState.capture-value : root.paused ? "已暂停" : root.health == 0 ? "待命中" : "已捕获";
+    private property <color> cap-tone: HostState.connected ? (HostState.capture-tone == 3 ? Theme.red : HostState.capture-tone == 2 ? Theme.yellow : HostState.capture-tone == 1 ? Theme.green : Theme.blue) : root.paused ? Theme.yellow : root.health == 0 ? Theme.blue : Theme.green;
+    private property <string> ocr-val: HostState.connected ? HostState.ocr-value : root.paused ? "已暂停" : root.health == 0 ? "已预热" : "已就绪";
+    private property <color> ocr-tone: HostState.connected ? (HostState.ocr-tone == 3 ? Theme.red : HostState.ocr-tone == 2 ? Theme.yellow : HostState.ocr-tone == 1 ? Theme.green : Theme.blue) : root.paused ? Theme.yellow : root.health == 0 ? Theme.blue : Theme.green;
+    private property <string> data-ver: HostState.connected ? HostState.data-version : "16.23 · 离线";
+    private property <bool> pref-overlay: HostState.connected && HostState.preferences.length > 2 ? HostState.preferences[2].checked : root.preview-overlay;
+    private property <bool> pref-champ: HostState.connected && HostState.preferences.length > 4 ? HostState.preferences[4].checked : root.preview-champ;
+    private property <bool> pref-auto-items: HostState.connected && HostState.preferences.length > 8 ? HostState.preferences[8].checked : root.preview-auto-items;
+    private property <bool> pref-hotkey: HostState.connected && HostState.preferences.length > 9 ? HostState.preferences[9].checked : root.preview-hotkey;
+
     out property <float> content-bottom: (content.y + content.height) / 1px;
     out property <float> content-width: content.width / 1px;
     out property <float> module-width: (body.width - (root.narrow ? 12px : 36px)) / (root.narrow ? 2px : 4px);
 
-    Rectangle { x: 0px; y: 0px;
-        width: root.rail-width; height: root.height; background: #080b10;
-        Rectangle { y: 0px; x: parent.width - 1px; width: 1px; height: parent.height; background: #1c2434; }
-        Image { x: 20px; y: 28px; width: 38px; height: 42px; source: @image-url("../../../public/fuze.svg"); image-fit: contain; }
-        Label { x: 68px; y: 26px; height: 30px; width: root.rail-width - 74px; text: "符择"; color: Theme.ivory; font-size: root.narrow ? 20px : 22px; font-weight: 700; letter-spacing: 3px; }
-        Label { x: 68px; y: 56px; height: 16px; text: "FUZE · ARAM"; color: Theme.gold; font-size: 10px; font-weight: 600; letter-spacing: 2px; }
-        VerticalLayout {
-            x: 12px; y: 104px; width: parent.width - 24px; height: 152px; spacing: 8px;
-            Navigation { enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; icon: @image-url("assets/overview.svg"); label: "对局助手"; selected: root.page == 0; clicked => { root.page = 0; root.scroll-y = 0px; } }
-            Navigation { enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; icon: @image-url("assets/history.svg"); label: "战绩查询"; selected: root.page == 1; clicked => { root.page = 1; root.scroll-y = 0px; } }
-            Navigation { enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; icon: @image-url("assets/settings.svg"); label: "偏好设置"; selected: root.page == 2; clicked => { root.page = 2; root.scroll-y = 0px; } }
+    // Subtle atmospheric abyssal-navy + top arcane azure glow backdrop
+    Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: @linear-gradient(180deg, #132238 0%, #0c1420 28%, #090f18 100%);
+    }
+
+    // =========================================================================
+    // 1. FULL-WIDTH SLIM TOP TITLEBAR (38px)
+    // =========================================================================
+    Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.titlebar-height;
+        background: #090f17;
+        Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.gold-deep; }
+        TouchArea {
+            x: 0px; y: 0px; width: parent.width - 96px; height: parent.height;
+            pointer-event(event) => { if event.kind == PointerEventKind.down { root.drag-window(); } }
         }
-        Rectangle { x: 16px; y: parent.height - 62px; width: parent.width - 32px; height: 1px; background: #192030; }
-        Image { x: 20px; y: parent.height - 38px; width: 8px; height: 8px; source: @image-url("assets/diamond.svg"); colorize: Theme.blue; }
-        Label { x: 35px; y: parent.height - 46px; width: parent.width - 43px; height: 24px; text: HostState.offline ? "离线界面预览" : MaintenanceState.release-label; color: Theme.muted; font-size: 11px; }
+        Image { x: 14px; y: 8px; width: 22px; height: 22px; source: @image-url("../../../public/fuze.svg"); image-fit: contain; }
+        Label { x: 44px; y: 0px; width: 92px; height: parent.height - 1px; text: "符择 FUZE"; color: Theme.gold-bright; font-size: 13px; font-weight: 700; letter-spacing: 1px; }
+        Label { x: 136px; y: 0px; width: 170px; height: parent.height - 1px; text: "· 海克斯大乱斗助手"; color: Theme.muted; font-size: 11.5px; }
+
+        // Global compact status pill (visible across every page)
+        Rectangle {
+            x: parent.width - 332px; y: 7px; width: 226px; height: 24px; border-radius: 3px;
+            background: #101926; border-width: 1px; border-color: Theme.gold-deep;
+            Rectangle { x: 9px; y: 8.5px; width: 7px; height: 7px; border-radius: 3.5px; background: root.tone; }
+            Label {
+                x: 22px; y: 0px; width: parent.width - 30px; height: parent.height;
+                text: (root.paused ? "已暂停" : root.conn-val) + " · " + (HostState.offline ? "离线预览" : MaintenanceState.release-label);
+                color: Theme.muted; font-size: 11px;
+            }
+        }
+        Action {
+            y: 0px; x: parent.width - 92px; width: 46px; min-width: 0px; height: 37px;
+            enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == "";
+            quiet: true; icon-only: true; icon: @image-url("assets/minus.svg"); description: "最小化窗口";
+            clicked => { root.minimize(); }
+        }
+        Action {
+            y: 0px; x: parent.width - 46px; width: 46px; min-width: 0px; height: 37px;
+            enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == "";
+            quiet: true; danger: true; icon-only: true; icon: @image-url("assets/x.svg"); description: "关闭窗口";
+            clicked => { root.request-close(); }
+        }
     }
-    Rectangle { y: 0px;
-        x: root.rail-width; width: root.width - self.x; height: 42px; background: #0d1118;
-        Rectangle { x: 0px; y: 41px; height: 1px; background: #1c2434; }
-        Label { y: 0px; x: root.inset; height: 41px; text: root.page == 0 ? "对局助手" : root.page == 1 ? "战绩查询" : "偏好设置"; color: Theme.muted; font-size: 12px; font-weight: 500; }
-        TouchArea { x: 0px; y: 0px; width: parent.width - 92px; pointer-event(event) => { if event.kind == PointerEventKind.down { root.drag-window(); } } }
-        Action { y: 0px; x: parent.width - 92px; width: 46px; height: 41px; enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; quiet: true; icon-only: true; icon: @image-url("assets/minus.svg"); description: "最小化窗口"; clicked => { root.minimize(); } }
-        Action { y: 0px; x: parent.width - 46px; width: 46px; height: 41px; enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == ""; quiet: true; icon-only: true; icon: @image-url("assets/x.svg"); description: "关闭窗口"; clicked => { root.request-close(); } }
+
+    // =========================================================================
+    // 2. COLLAPSIBLE LEFT ICON RAIL (70px collapsed / 176px expanded)
+    // =========================================================================
+    Rectangle {
+        x: 0px; y: root.titlebar-height; width: root.rail-width; height: root.height - root.titlebar-height;
+        background: #0c131d;
+        Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: #5a4522; }
+
+        // Top emblem badge inside rail
+        Rectangle {
+            x: 12px; y: 14px; width: parent.width - 24px; height: 42px;
+            background: transparent;
+            Image {
+                x: root.sidebar-expanded ? 8px : (parent.width - 26px) / 2;
+                y: 8px; width: 26px; height: 26px;
+                source: @image-url("../../../public/fuze.svg"); image-fit: contain;
+            }
+            if root.sidebar-expanded: Label {
+                x: 42px; y: 4px; width: parent.width - 46px; height: 20px;
+                text: "符择"; color: Theme.gold-bright; font-size: 16px; font-weight: 700; letter-spacing: 2px;
+            }
+            if root.sidebar-expanded: Label {
+                x: 42px; y: 24px; width: parent.width - 46px; height: 14px;
+                text: "HEXTECH ARAM"; color: Theme.gold; font-size: 9px; font-weight: 600; letter-spacing: 1px;
+            }
+        }
+        Rectangle { x: 14px; y: 66px; width: parent.width - 28px; height: 1px; background: Theme.gold-deep; }
+
+        VerticalLayout {
+            x: 10px; y: 80px; width: parent.width - 20px; height: 152px; spacing: 8px;
+            Navigation {
+                enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == "";
+                collapsed: !root.sidebar-expanded;
+                icon: @image-url("assets/overview.svg"); label: "对局工作台"; selected: root.page == 0;
+                clicked => { root.page = 0; root.scroll-y = 0px; }
+            }
+            Navigation {
+                enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == "";
+                collapsed: !root.sidebar-expanded;
+                icon: @image-url("assets/history.svg"); label: "战绩复盘"; selected: root.page == 1;
+                clicked => { root.page = 1; root.scroll-y = 0px; }
+            }
+            Navigation {
+                enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == "";
+                collapsed: !root.sidebar-expanded;
+                icon: @image-url("assets/settings.svg"); label: "偏好设置"; selected: root.page == 2;
+                clicked => { root.page = 2; root.scroll-y = 0px; }
+            }
+        }
+
+        // Bottom pinned collapse/expand toggle button (modeled after TFT-Hextech-Helper)
+        Rectangle { x: 14px; y: parent.height - 68px; width: parent.width - 28px; height: 1px; background: Theme.gold-deep; }
+        Action {
+            x: 12px; y: parent.height - 54px; width: parent.width - 24px; min-width: 0px; height: 36px;
+            label: root.sidebar-expanded ? "‹ 收起侧栏" : "›";
+            description: root.sidebar-expanded ? "收起导航栏" : "展开导航栏";
+            clicked => { root.sidebar-expanded = !root.sidebar-expanded; }
+        }
     }
-    content-focus := FocusScope { focus-on-click: false;
-    enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == "";
-    content := Rectangle {
-        x: root.rail-width; y: 42px; width: root.width - self.x; height: root.height - 42px - 64px;
-        scroll := Flickable { x: 0px; y: 0px;
-            width: parent.width; height: parent.height;
-            viewport-width: self.width; viewport-height: body.height + 48px;
-            body := VerticalLayout {
-                height: self.preferred-height;
-                x: root.inset; y: 24px; width: scroll.width - 2 * root.inset - 10px;
-                spacing: 16px;
-                Rectangle {
-                    height: 40px;
-                    Label { x: 0px; y: 0px; height: 36px; text: root.page == 0 ? "对局概览" : root.page == 1 ? "战绩查询" : "偏好设置"; font-size: 25px; font-weight: 700; }
-                }
-                if root.page == 0: VerticalLayout {
-                    spacing: 16px;
-                    StatusSurface {
-                        height: root.status-hint == "" ? 106px : 132px; active: HostState.status-active; accent: root.tone; fill: root.tone-background;
-                        Rectangle { x: 25px; y: 27px; width: 6px; height: 6px; border-radius: 3px; background: root.tone; }
-                        Label { x: 41px; y: 18px; height: 24px; text: "当前状态"; color: Theme.muted; font-size: 12px; }
-                        Label { x: 24px; y: 47px; width: parent.width - 170px; height: 36px; text: HostState.connected ? HostState.status-title : root.paused ? "识别已暂停" : root.health == 0 ? "已连接 · 等待对局" : root.health == 1 ? "海克斯推荐已更新" : root.health == 2 ? "识别结果待补全" : "连接失败 · 等待重试"; color: Theme.ivory; font-size: 22px; font-weight: 700; }
-                        if root.status-hint != "": Label { x: 24px; y: 87px; width: parent.width - 170px; height: 29px; text: root.status-hint; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
-                        Action { x: parent.width - 132px; y: (parent.height - self.height) / 2; width: 108px; primary: root.paused; label: root.paused ? "继续识别" : "暂停识别"; enabled: !HostState.busy; clicked => { if HostState.connected { HostState.command("toggle-running"); } else { root.paused = !root.paused; } } }
-                    }
-                    VerticalLayout {
-                        spacing: 3px;
-                        module-grid := Rectangle {
-                            opacity: UiMotion.reveal(page-entrance.progress, 1);
-                            height: root.narrow ? 188px : 88px;
-                            for item[index] in [
-                                {label: "客户端连接", value: HostState.connected ? HostState.connection-value : root.health == 3 ? "连接异常" : "已连接", icon: @image-url("assets/network.svg"), tone: HostState.connected ? (HostState.connection-tone == 3 ? Theme.red : HostState.connection-tone == 2 ? Theme.yellow : HostState.connection-tone == 1 ? Theme.green : Theme.blue) : root.health == 3 ? Theme.red : Theme.green},
-                                {label: "游戏画面", value: HostState.connected ? HostState.capture-value : root.paused ? "已暂停" : root.health == 0 ? "正常待命" : "画面已获取", icon: @image-url("assets/capture.svg"), tone: HostState.connected ? (HostState.capture-tone == 3 ? Theme.red : HostState.capture-tone == 2 ? Theme.yellow : HostState.capture-tone == 1 ? Theme.green : Theme.blue) : root.paused ? Theme.yellow : root.health == 0 ? Theme.blue : Theme.green},
-                                {label: "符文识别", value: HostState.connected ? HostState.ocr-value : root.paused ? "已暂停" : root.health == 0 ? "正常待命" : "已就绪", icon: @image-url("assets/recognition.svg"), tone: HostState.connected ? (HostState.ocr-tone == 3 ? Theme.red : HostState.ocr-tone == 2 ? Theme.yellow : HostState.ocr-tone == 1 ? Theme.green : Theme.blue) : root.paused ? Theme.yellow : root.health == 0 ? Theme.blue : Theme.green},
-                                {label: "推荐数据", value: HostState.connected ? HostState.data-version : "16.20 · 示例", icon: @image-url("assets/data.svg"), tone: HostState.connected && HostState.data-mismatch ? Theme.yellow : Theme.green}
-                            ]: Module {
-                                x: mod(index, root.narrow ? 2 : 4) * (self.width + 12px);
-                                y: root.narrow && index >= 2 ? 100px : 0px;
-                                width: (parent.width - (root.narrow ? 12px : 36px)) / (root.narrow ? 2 : 4);
-                                height: 88px;
-                                label: item.label; value: item.value; icon: item.icon; tone: item.tone;
+
+    // =========================================================================
+    // 3. MAIN VIEWPORT CANVAS
+    // =========================================================================
+    content-focus := FocusScope {
+        focus-on-click: false;
+        enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == "";
+        content := Rectangle {
+            x: root.rail-width; y: root.titlebar-height;
+            width: root.width - self.x;
+            height: root.height - root.titlebar-height - (root.feedback != "" ? 64px : 12px);
+
+            scroll := Flickable {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                viewport-width: self.width;
+                viewport-height: max(self.height, body.height + 28px);
+
+                body := VerticalLayout {
+                    height: self.preferred-height;
+                    x: root.inset; y: 14px;
+                    width: scroll.width - 2 * root.inset - 10px;
+                    spacing: 14px;
+
+                    // =========================================================
+                    // PAGE 0: 3-TIER HEXTECH COMMAND COCKPIT (ZERO DEAD VOID)
+                    // =========================================================
+                    if root.page == 0: VerticalLayout {
+                        spacing: 14px;
+
+                        // ----- TIER 1: TOP READINESS & TELEMETRY RIBBON (86px) -----
+                        StatusSurface {
+                            height: 86px; active: HostState.status-active; accent: root.tone; fill: root.tone-background;
+
+                            // Left double-gold framed emblem + phase badge
+                            Rectangle {
+                                x: 18px; y: 13px; width: 56px; height: 56px; border-radius: 28px;
+                                background: #0d1522; border-width: 2.5px; border-color: Theme.gold;
+                                Rectangle {
+                                    x: 4px; y: 4px; width: 48px; height: 48px; border-radius: 24px;
+                                    background: #0a1019; border-width: 1px; border-color: Theme.gold-deep;
+                                    Image { x: 8px; y: 8px; width: 32px; height: 32px; source: @image-url("../../../public/fuze.svg"); image-fit: contain; }
+                                }
+                                Rectangle {
+                                    x: 6px; y: 44px; width: 44px; height: 16px; border-radius: 2px;
+                                    background: #0a111a; border-width: 1px; border-color: root.tone;
+                                    Label {
+                                        width: parent.width; height: parent.height;
+                                        text: root.paused ? "暂停" : root.health == 1 ? "对局" : root.health == 3 ? "断连" : "待命";
+                                        color: Theme.gold-bright; font-size: 9.5px; font-weight: 700; horizontal-alignment: center;
+                                    }
+                                }
                             }
-                        }
-                    }
-                    if root.has-cards: Panel {
-                        height: 172px;
-                        entrance: page-entrance.progress; entrance-group: 2;
-                        SectionTitle { x: 21px; y: 16px; height: 25px; text: "最近识别"; }
-                        HorizontalLayout {
-                            x: 21px; y: 53px; width: parent.width - 42px; height: 100px; spacing: 12px;
-                            for name[index] in ["裁决使", "超凡邪恶", "神射法师"]: Rectangle {
-                                property <bool> known: HostState.connected ? HostState.slots[index].known : !(root.health == 2 && index == 1);
-                                background: Theme.background; border-width: 1px; border-color: Theme.stroke; border-radius: 6px;
-                                Label { x: 14px; y: 11px; height: 18px; text: index == 0 ? "左侧" : index == 1 ? "中间" : "右侧"; color: Theme.muted; font-size: 11px; }
-                                if self.known: Image { x: 14px; y: 40px; width: 26px; height: 26px; source: @image-url("assets/rune.svg"); opacity: 0.8; }
-                                if self.known: Label { x: 50px; y: 38px; width: parent.width - 62px; height: 28px; text: HostState.connected ? HostState.slots[index].name : name; font-size: 14px; font-weight: 600; }
-                                if !self.known: Rectangle { x: 14px; y: 51px; width: 44px; height: 3px; border-radius: 2px; background: Theme.stroke; }
-                                if self.known: Label { x: 50px; y: 68px; width: parent.width - 62px; height: 18px; text: HostState.connected ? HostState.slots[index].hint : "梯队 T2 · 样例"; color: Theme.muted; font-size: 11px; }
+
+                            // Center-left session headline + readiness bar + subtitle
+                            Label {
+                                x: 88px; y: 12px; width: max(180px, parent.width - 510px); height: 28px;
+                                text: root.status-title-text; color: Theme.gold-bright; font-size: 18px; font-weight: 700; letter-spacing: 0.5px;
                             }
-                        }
-                    }
-                    Rectangle { height: 36px;
-                        Action { x: 0px; y: 0px; width: 150px; label: root.runtime-open ? "收起运行详情" : "查看运行详情"; clicked => { root.runtime-open = !root.runtime-open; } }
-                    }
-                    if root.runtime-open: VerticalLayout { spacing: 12px;
-                        Panel { height: 150px;
-                            SectionTitle { x: 21px; y: 16px; height: 25px; text: "运行详情"; }
-                            VerticalLayout { x: 21px; y: 51px; width: parent.width - 42px; height: 80px; spacing: 6px;
-                                for row in [
-                                    {label: "连接", text: HostState.connection-hint},
-                                    {label: "画面", text: HostState.capture-hint},
-                                    {label: "识别", text: HostState.ocr-hint}
-                                ]: HorizontalLayout { spacing: 12px;
-                                    Label { width: 55px; text: row.label; color: Theme.muted; font-size: 12px; }
-                                    Label { text: row.text; color: Theme.muted; font-size: 12px; }
+                            // Thin Hextech readiness indicator bar
+                            Rectangle {
+                                x: 88px; y: 43px; width: min(210px, max(120px, parent.width - 540px)); height: 5px;
+                                background: #0a1019; border-width: 1px; border-color: Theme.gold-deep;
+                                Rectangle {
+                                    x: 1px; y: 1px;
+                                    width: (parent.width - 2px) * (root.health == 3 ? 0.18 : root.paused ? 0.5 : root.health == 1 ? 1.0 : 0.78);
+                                    height: 3px;
+                                    background: root.paused ? Theme.yellow : root.health == 3 ? Theme.red : @linear-gradient(90deg, #1450b8, #5bd3ff);
+                                }
+                            }
+                            Label {
+                                x: 88px; y: 54px; width: max(180px, parent.width - 510px); height: 20px;
+                                text: root.status-subtitle-text; color: Theme.muted; font-size: 11.5px;
+                            }
+
+                            // Right 3 compact KPI telemetry cells separated by antique-gold hairlines
+                            HorizontalLayout {
+                                x: parent.width - 406px; y: 12px; width: 394px; height: 62px; spacing: 0px;
+
+                                // KPI 1: Client & Capture
+                                Rectangle {
+                                    width: 132px; background: transparent;
+                                    Image { x: 10px; y: 18px; width: 18px; height: 18px; source: @image-url("assets/network.svg"); colorize: Theme.gold; }
+                                    Label { x: 34px; y: 8px; width: 92px; height: 16px; text: "客户端 · 画面"; color: Theme.muted; font-size: 10.5px; }
+                                    Rectangle { x: 34px; y: 31px; width: 6px; height: 6px; border-radius: 3px; background: root.conn-tone; }
+                                    Label { x: 45px; y: 24px; width: 82px; height: 20px; text: root.conn-val; color: Theme.gold-bright; font-size: 13px; font-weight: 700; }
+                                    Label { x: 34px; y: 44px; width: 92px; height: 14px; text: "画面：" + root.cap-val; color: Theme.muted; font-size: 10px; }
+                                }
+                                // KPI 2: OCR Engine
+                                Rectangle {
+                                    width: 128px; background: transparent;
+                                    Rectangle { x: 0px; y: 8px; width: 1px; height: 46px; background: Theme.gold-deep; }
+                                    Image { x: 14px; y: 18px; width: 18px; height: 18px; source: @image-url("assets/recognition.svg"); colorize: Theme.gold; }
+                                    Label { x: 38px; y: 8px; width: 84px; height: 16px; text: "符文引擎"; color: Theme.muted; font-size: 10.5px; }
+                                    Rectangle { x: 38px; y: 31px; width: 6px; height: 6px; border-radius: 3px; background: root.ocr-tone; }
+                                    Label { x: 49px; y: 24px; width: 74px; height: 20px; text: root.ocr-val; color: Theme.gold-bright; font-size: 13px; font-weight: 700; }
+                                    Label { x: 38px; y: 44px; width: 84px; height: 14px; text: "耗时：" + HostState.resources[3]; color: Theme.muted; font-size: 10px; }
+                                }
+                                // KPI 3: Patch Data + inline quick update button
+                                Rectangle {
+                                    width: 134px; background: transparent;
+                                    Rectangle { x: 0px; y: 8px; width: 1px; height: 46px; background: Theme.gold-deep; }
+                                    Image { x: 14px; y: 18px; width: 18px; height: 18px; source: @image-url("assets/data.svg"); colorize: Theme.gold; }
+                                    Label { x: 38px; y: 8px; width: 90px; height: 16px; text: "推荐数据"; color: Theme.muted; font-size: 10.5px; }
+                                    Rectangle { x: 38px; y: 31px; width: 6px; height: 6px; border-radius: 3px; background: HostState.connected && HostState.data-mismatch ? Theme.yellow : Theme.green; }
+                                    Label { x: 49px; y: 24px; width: 80px; height: 20px; text: root.data-ver; color: Theme.gold-bright; font-size: 13px; font-weight: 700; }
+                                    Action {
+                                        x: 36px; y: 42px; width: 78px; min-width: 0px; height: 18px; quiet: true;
+                                        label: HostState.pending-action == "data-update" ? "更新中…" : "检查更新 ›";
+                                        enabled: HostState.connected && !HostState.offline && !HostState.busy;
+                                        clicked => { HostState.command("data-update"); }
+                                    }
                                 }
                             }
                         }
-                        Panel {
-                            height: 166px;
-                            SectionTitle { x: 21px; y: 17px; height: 26px; text: "运行开销"; }
-                            Label { x: parent.width - 130px; y: 17px; height: 26px; text: HostState.sampled; color: Theme.muted; font-size: 12px; }
-                            HorizontalLayout { x: 21px; y: 60px; width: parent.width - 42px; height: 58px; spacing: 12px;
-                                for metric[index] in ["CPU", "工作集内存", "累计 OCR 分析", "最近分析耗时"]: VerticalLayout { spacing: 5px; Label { text: metric; color: Theme.muted; font-size: 12px; } Label { text: HostState.resources[index]; font-size: 24px; } }
+
+                        // ----- TIER 2: HEXTECH 3-CARD VISUAL STAGE + QUICK CONTROLS -----
+                        VerticalLayout {
+                            spacing: 10px;
+
+                            // Stage Toolbar: Title + phase badge + 2 high-frequency direct triggers
+                            Rectangle {
+                                height: 32px;
+                                SectionTitle { x: 0px; y: 4px; width: 186px; text: "海克斯三卡工作台"; }
+                                Rectangle {
+                                    x: 184px; y: 5px; width: 138px; height: 22px; border-radius: 2px;
+                                    background: root.has-cards ? #102a22 : root.paused ? #292012 : #122338;
+                                    border-width: 1px;
+                                    border-color: root.has-cards ? Theme.green : root.paused ? Theme.yellow : #2d5885;
+                                    Label {
+                                        width: parent.width; height: parent.height;
+                                        text: root.has-cards ? "实时三卡已同步" : root.paused ? "已暂停 · 恢复后生效" : "进局自动切换三卡";
+                                        color: root.has-cards ? Theme.green : root.paused ? Theme.yellow : Theme.blue;
+                                        font-size: 11px; font-weight: 600; horizontal-alignment: center;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    x: parent.width - 252px; y: 0px; width: 252px; height: 32px; spacing: 8px;
+                                    Action {
+                                        min-width: 0px; height: 30px; label: "局内英雄资料";
+                                        enabled: HostState.connected;
+                                        clicked => { HostState.command("show-reference"); }
+                                    }
+                                    Action {
+                                        min-width: 0px; height: 30px; label: "预览三卡浮窗";
+                                        enabled: HostState.connected;
+                                        clicked => { HostState.command("preview-cards"); }
+                                    }
+                                }
                             }
-                            Label { x: 21px; y: 130px; height: 22px; text: "当前界面与识别进程 · 内存为工作集之和；离线预览不采样。"; color: #98a9b3; font-size: 12px; }
+
+                            // 3-Column Tall Hextech Cards (Morph seamlessly between Lobby Pipeline & Live 3-Card Augments!)
+                            HorizontalLayout {
+                                height: 214px; spacing: 14px;
+                                for card[index] in [
+                                    {
+                                        slot: "CARD 01 · 左侧",
+                                        sample-name: "裁决使",
+                                        sample-hint: "S 级推荐 · 梯队 T1",
+                                        idle-tag: "步骤 01 · 就绪",
+                                        idle-title: "选人阵容与出装",
+                                        idle-desc: "进入大乱斗选人自动弹出队友/候选池，支持一键导入高胜率出装方案。",
+                                        art: @image-url("assets/apexinventor_large.png")
+                                    },
+                                    {
+                                        slot: "CARD 02 · 中间",
+                                        sample-name: "超凡邪恶",
+                                        sample-hint: "A 级可选 · 梯队 T2",
+                                        idle-tag: "步骤 02 · 预热",
+                                        idle-title: "读条预热与锁定",
+                                        idle-desc: "加载阶段提前预热本地识别引擎并定位窗口，避免选卡首帧卡顿。",
+                                        art: @image-url("assets/backtobasics_large.png")
+                                    },
+                                    {
+                                        slot: "CARD 03 · 右侧",
+                                        sample-name: "神射法师",
+                                        sample-hint: "A 级可选 · 梯队 T2",
+                                        idle-tag: "步骤 03 · 决策",
+                                        idle-title: "三卡胜率与连携",
+                                        idle-desc: "强化三卡出现瞬间输出胜率梯队、阶段建议、连携组合与重随提示。",
+                                        art: @image-url("assets/courageofthecolossus_large.png")
+                                    }
+                                ]: card-tile := Rectangle {
+                                    private property <bool> known: HostState.connected
+                                        ? (index < HostState.slots.length ? HostState.slots[index].known : false)
+                                        : !(root.health == 2 && index == 1);
+                                    private property <bool> highlight: root.has-cards && index == 0 && card-tile.known;
+                                    opacity: UiMotion.reveal(page-entrance.progress, 1);
+                                    background: card-tile.highlight
+                                        ? @linear-gradient(180deg, #1d324d 0%, #111c2b 65%, #0d1522 100%)
+                                        : @linear-gradient(180deg, #162436 0%, #101927 65%, #0c1420 100%);
+                                    border-width: 1px;
+                                    border-color: card-tile.highlight ? Theme.blue : root.has-cards ? Theme.gold-dim : #4d3b1e;
+                                    border-radius: 3px;
+                                    clip: true;
+
+                                    // Top 2px Hextech edge accent
+                                    Rectangle {
+                                        x: 0px; y: 0px; width: parent.width; height: 2px;
+                                        background: card-tile.highlight ? Theme.blue : root.has-cards ? Theme.gold : Theme.gold-deep;
+                                    }
+                                    // Top row: Slot label + Status/Tier badge
+                                    Label {
+                                        x: 14px; y: 12px; width: 112px; height: 18px;
+                                        text: card.slot; color: Theme.muted; font-size: 10.5px; font-weight: 600; letter-spacing: 0.8px;
+                                    }
+                                    Rectangle {
+                                        x: parent.width - 96px; y: 10px; width: 84px; height: 20px; border-radius: 2px;
+                                        background: card-tile.highlight ? #143652 : root.has-cards ? #1c2432 : #121d2d;
+                                        border-width: 1px;
+                                        border-color: card-tile.highlight ? Theme.blue : root.has-cards ? Theme.gold-dim : #2e425e;
+                                        Label {
+                                            width: parent.width; height: parent.height;
+                                            text: root.has-cards ? (card-tile.highlight ? "首选推荐" : card-tile.known ? "候选对比" : "待补全") : card.idle-tag;
+                                            color: card-tile.highlight ? Theme.blue : root.has-cards ? Theme.gold-bright : Theme.muted;
+                                            font-size: 10px; font-weight: 600; horizontal-alignment: center;
+                                        }
+                                    }
+
+                                    // Center Hextech Medallion with real Augment artwork
+                                    Rectangle {
+                                        x: (parent.width - 74px) / 2; y: 40px; width: 74px; height: 74px; border-radius: 37px;
+                                        background: card-tile.highlight ? #5bd3ff1f : #c8aa6e12;
+                                        Rectangle {
+                                            x: 5px; y: 5px; width: 64px; height: 64px; border-radius: 32px;
+                                            background: #0a111b;
+                                            border-width: 1.5px;
+                                            border-color: card-tile.highlight ? Theme.blue : root.has-cards && card-tile.known ? Theme.gold : Theme.gold-dim;
+                                            clip: true;
+                                            Image {
+                                                x: 4px; y: 4px; width: 56px; height: 56px;
+                                                source: card.art; image-fit: contain;
+                                                opacity: root.has-cards && !card-tile.known ? 0.25 : 0.95;
+                                            }
+                                        }
+                                    }
+
+                                    // Bottom Info Tray
+                                    Rectangle {
+                                        x: 1px; y: 124px; width: parent.width - 2px; height: parent.height - 125px;
+                                        background: @linear-gradient(180deg, #0b121cb8, #090f18f2);
+                                        Rectangle { x: 12px; y: 0px; width: parent.width - 24px; height: 1px; background: Theme.gold-deep; }
+                                        Label {
+                                            x: 14px; y: 10px; width: parent.width - 28px; height: 24px;
+                                            text: root.has-cards
+                                                ? (card-tile.known ? (HostState.connected && index < HostState.slots.length ? HostState.slots[index].name : card.sample-name) : "待识别卡位")
+                                                : card.idle-title;
+                                            color: Theme.gold-bright; font-size: 15px; font-weight: 700;
+                                            horizontal-alignment: center;
+                                        }
+                                        Label {
+                                            x: 14px; y: 36px; width: parent.width - 28px; height: 42px;
+                                            text: root.has-cards
+                                                ? (card-tile.known ? (HostState.connected && index < HostState.slots.length ? HostState.slots[index].hint : card.sample-hint) : "等待下一帧清晰标题自动补齐")
+                                                : card.idle-desc;
+                                            color: root.has-cards && card-tile.known ? (card-tile.highlight ? Theme.blue : Theme.gold) : Theme.muted;
+                                            font-size: 11.5px; wrap: word-wrap; horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Bottom Quick-Toggle Control Strip (4 high-frequency toggles right on Home!)
+                            Rectangle {
+                                height: 44px;
+                                background: #0e1623; border-width: 1px; border-color: Theme.gold-deep; border-radius: 3px;
+                                Label { x: 14px; y: 0px; width: 64px; height: parent.height; text: "高频开关"; color: Theme.gold; font-size: 11.5px; font-weight: 600; }
+                                Rectangle { x: 80px; y: 10px; width: 1px; height: 24px; background: Theme.gold-deep; }
+                                HorizontalLayout {
+                                    x: 92px; y: 8px; width: parent.width - 208px; height: 28px; spacing: 8px;
+                                    QuickChip {
+                                        label: "顶部三卡浮窗"; checked: root.pref-overlay; enabled: !HostState.busy;
+                                        toggled => {
+                                            if HostState.connected { HostState.preference("augment_overlay", !root.pref-overlay); }
+                                            else { root.preview-overlay = !root.preview-overlay; }
+                                        }
+                                    }
+                                    QuickChip {
+                                        label: "选人详情窗"; checked: root.pref-champ; enabled: !HostState.busy;
+                                        toggled => {
+                                            if HostState.connected { HostState.preference("champ_select", !root.pref-champ); }
+                                            else { root.preview-champ = !root.preview-champ; }
+                                        }
+                                    }
+                                    QuickChip {
+                                        label: "自动导入出装"; checked: root.pref-auto-items; enabled: !HostState.busy;
+                                        toggled => {
+                                            if HostState.connected { HostState.preference("auto_item_sets", !root.pref-auto-items); }
+                                            else { root.preview-auto-items = !root.preview-auto-items; }
+                                        }
+                                    }
+                                    QuickChip {
+                                        label: "快捷键 F8"; checked: root.pref-hotkey; enabled: !HostState.busy;
+                                        toggled => {
+                                            if HostState.connected { HostState.preference("pause_hotkey", !root.pref-hotkey); }
+                                            else { root.preview-hotkey = !root.preview-hotkey; }
+                                        }
+                                    }
+                                }
+                                Action {
+                                    x: parent.width - 104px; y: 6px; width: 92px; min-width: 0px; height: 32px; quiet: true;
+                                    label: "完整设置 ›";
+                                    clicked => { root.page = 2; root.scroll-y = 0px; }
+                                }
+                            }
                         }
-                        Disclosure { label: "等级调度 · 等待对局"; expanded <=> root.level-open; detail: HostState.connected ? HostState.schedule : "当前等级 — · 下次强化等级 — · 跳过次数 —\n无法确认等级时恢复基础检测；等级不是实际领取轮次。"; }
-                        Disclosure { label: "数据来源与版本"; expanded <=> root.sources-open; detail: "识别字典与推荐统计独立更新；不混合不同版本胜率。\n推荐数据：" + HostState.data-version + " · 英雄整体胜率。"; }
+
+                        // ----- TIER 3: COMMAND DOCK (CENTER HERO CTA) + LIVE ACTIVITY CONSOLE -----
+                        Panel {
+                            height: max(248px, content.height - 462px);
+                            entrance: page-entrance.progress; entrance-group: 2;
+
+                            // 3-Column Header: Left Title/Count | CENTER HERO CTA | Right View Switch + Log Dir
+                            Rectangle {
+                                x: 1px; y: 1px; width: parent.width - 2px; height: 56px;
+                                background: @linear-gradient(90deg, #46371455 0%, #10192600 50%, #46371433 100%);
+                                Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.gold-deep; }
+
+                                // Left: Title + Entry Count + Inline CPU/Mem
+                                SectionTitle { x: 16px; y: 16px; width: 100px; text: "运行动态"; }
+                                Rectangle {
+                                    x: 112px; y: 17px; width: 46px; height: 22px; border-radius: 2px;
+                                    background: #0c131d; border-width: 1px; border-color: Theme.gold-deep;
+                                    Label {
+                                        width: parent.width; height: parent.height;
+                                        text: (DiagnosticState.rows.length > 0 ? DiagnosticState.rows.length : 4) + " 条";
+                                        color: Theme.muted; font-size: 11px; horizontal-alignment: center;
+                                    }
+                                }
+                                if !root.narrow: Label {
+                                    x: 168px; y: 0px; width: max(0px, (parent.width - 252px) / 2 - 178px); height: parent.height;
+                                    text: "CPU " + HostState.resources[0] + " · 内存 " + HostState.resources[1];
+                                    color: Theme.muted; font-size: 11px;
+                                }
+
+                                // CENTER ANCHOR: Hero Hextech Command Button!
+                                HeroCommandButton {
+                                    x: (parent.width - self.width) / 2; y: 7px;
+                                    variant: root.paused ? 0 : root.health == 3 ? 2 : 1;
+                                    label: HostState.pending-action == "pause" ? "正在暂停…"
+                                        : HostState.pending-action == "resume" ? "正在启动…"
+                                        : root.paused ? "启动自动识别"
+                                        : root.health == 3 ? "等待客户端连接"
+                                        : "暂停自动识别";
+                                    enabled: !HostState.busy;
+                                    busy: HostState.pending-action == "pause" || HostState.pending-action == "resume";
+                                    clicked => {
+                                        if HostState.connected { HostState.command("toggle-running"); }
+                                        else { root.paused = !root.paused; }
+                                    }
+                                }
+
+                                // Right: Segmented mode switch (实时日志 | 链路与开销) + Logs shortcut
+                                SegmentBar {
+                                    x: parent.width - (root.narrow ? 196px : 268px); y: 13px; width: 176px;
+                                    labels: ["实时日志", "链路与开销"];
+                                    current: root.runtime-open ? 1 : 0;
+                                    changed current => { root.runtime-open = (self.current == 1); }
+                                }
+                                if !root.narrow: Action {
+                                    x: parent.width - 84px; y: 13px; width: 72px; min-width: 0px; height: 30px;
+                                    label: "日志"; description: "打开日志目录";
+                                    enabled: HostState.connected && !HostState.offline;
+                                    clicked => { DiagnosticState.action("open-logs"); }
+                                }
+                            }
+
+                            // Console Body — Mode 0: Styled Live Event Stream (zero blank void!)
+                            if !root.runtime-open: Rectangle {
+                                x: 14px; y: 66px; width: parent.width - 28px; height: parent.height - 78px;
+                                background: transparent;
+                                log-scroll := Flickable {
+                                    x: 0px; y: 0px; width: parent.width - 12px; height: parent.height;
+                                    viewport-width: self.width;
+                                    viewport-height: max(self.height, log-list.preferred-height + 8px);
+                                    log-list := VerticalLayout {
+                                        x: 0px; y: 0px; width: log-scroll.width; height: self.preferred-height; spacing: 6px;
+
+                                        if DiagnosticState.rows.length > 0: VerticalLayout {
+                                            spacing: 6px;
+                                            for row in DiagnosticState.rows: Rectangle {
+                                                height: max(34px, log-line.preferred-height + 14px);
+                                                background: @linear-gradient(90deg, #5bd3ff1a 0%, #5bd3ff04 85%);
+                                                border-width: 1px; border-color: #5bd3ff26; border-radius: 2px;
+                                                Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: Theme.blue; }
+                                                Rectangle { x: 12px; y: (parent.height - 6px) / 2; width: 6px; height: 6px; border-radius: 3px; background: Theme.blue; }
+                                                log-line := Label {
+                                                    x: 26px; y: 7px; width: parent.width - 38px; height: self.preferred-height;
+                                                    text: row; color: Theme.ivory; font-size: 12px; wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+
+                                        if DiagnosticState.rows.length == 0: VerticalLayout {
+                                            spacing: 6px;
+                                            for entry in [
+                                                { tag: "链路", text: "客户端连接：" + root.conn-val + " · " + (HostState.connection-hint != "" ? HostState.connection-hint : "自动监听英雄联盟客户端状态"), color: root.conn-tone },
+                                                { tag: "引擎", text: "画面采集：" + root.cap-val + " · 符文识别：" + root.ocr-val + "（" + (HostState.ocr-hint != "" ? HostState.ocr-hint : "本地 ONNX 推理与图标指纹已待命") + "）", color: root.ocr-tone },
+                                                { tag: "数据", text: "推荐数据包：" + root.data-ver + " · " + DiagnosticState.log-status, color: Theme.blue },
+                                                { tag: "提示", text: "可在进入对局前点击上方「预览三卡浮窗」拖拽摆位，或在上方直接切换「自动导入出装 / 顶部三卡浮窗」。", color: Theme.gold }
+                                            ]: Rectangle {
+                                                height: 38px;
+                                                background: @linear-gradient(90deg, #5bd3ff14 0%, #10192600 85%);
+                                                border-width: 1px; border-color: #263952; border-radius: 2px;
+                                                Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: entry.color; }
+                                                Rectangle {
+                                                    x: 12px; y: 10px; width: 42px; height: 18px; border-radius: 2px;
+                                                    background: #0c131d; border-width: 1px; border-color: Theme.gold-deep;
+                                                    Label { width: parent.width; height: parent.height; text: entry.tag; color: entry.color; font-size: 10.5px; font-weight: 600; horizontal-alignment: center; }
+                                                }
+                                                Label { x: 64px; y: 0px; width: parent.width - 76px; height: parent.height; text: entry.text; color: Theme.ivory; font-size: 12px; }
+                                            }
+                                        }
+                                    }
+                                }
+                                Scrollbar { x: parent.width - 10px; y: 0px; height: parent.height; content-height: log-scroll.viewport-height; offset <=> log-scroll.viewport-y; }
+                            }
+
+                            // Console Body — Mode 1: Pipeline Telemetry, Resources & Level Schedule
+                            if root.runtime-open: VerticalLayout {
+                                x: 16px; y: 68px; width: parent.width - 32px; height: parent.height - 80px; spacing: 12px;
+
+                                // Top 4 crisp KPI metric tiles
+                                HorizontalLayout {
+                                    height: 76px; spacing: 10px;
+                                    for metric[index] in ["CPU 占用", "工作集内存", "累计 OCR 分析", "最近分析耗时"]: Rectangle {
+                                        background: #0d1522; border-width: 1px; border-color: Theme.gold-deep; border-radius: 3px;
+                                        Label { x: 14px; y: 10px; width: parent.width - 28px; height: 18px; text: metric; color: Theme.muted; font-size: 11.5px; }
+                                        Label { x: 14px; y: 32px; width: parent.width - 28px; height: 32px; text: HostState.resources[index]; color: Theme.gold-bright; font-size: 22px; font-weight: 700; }
+                                    }
+                                }
+
+                                // Bottom 2-column detail cards: Left = Pipeline Links, Right = Level Schedule & Data
+                                HorizontalLayout {
+                                    height: max(126px, parent.height - 96px); spacing: 12px;
+                                    Rectangle {
+                                        background: #0d1522; border-width: 1px; border-color: Theme.gold-deep; border-radius: 3px;
+                                        Label { x: 14px; y: 10px; height: 20px; text: "链路状态明细"; color: Theme.gold; font-size: 12px; font-weight: 700; }
+                                        Label { x: parent.width - 130px; y: 10px; width: 116px; height: 20px; text: HostState.sampled; color: Theme.muted; font-size: 11px; horizontal-alignment: right; }
+                                        VerticalLayout {
+                                            x: 14px; y: 36px; width: parent.width - 28px; spacing: 8px;
+                                            for row in [
+                                                { label: "连接", text: HostState.connection-hint != "" ? HostState.connection-hint : root.conn-val },
+                                                { label: "画面", text: HostState.capture-hint != "" ? HostState.capture-hint : root.cap-val },
+                                                { label: "识别", text: HostState.ocr-hint != "" ? HostState.ocr-hint : root.ocr-val }
+                                            ]: HorizontalLayout {
+                                                height: 20px; spacing: 10px;
+                                                Label { width: 42px; text: row.label; color: Theme.gold; font-size: 11.5px; font-weight: 600; }
+                                                Label { text: row.text; color: Theme.ivory; font-size: 12px; }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        background: #0d1522; border-width: 1px; border-color: Theme.gold-deep; border-radius: 3px;
+                                        Label { x: 14px; y: 10px; height: 20px; text: "等级调度与数据源"; color: Theme.gold; font-size: 12px; font-weight: 700; }
+                                        Label {
+                                            x: 14px; y: 36px; width: parent.width - 28px; height: 46px;
+                                            text: HostState.connected ? HostState.schedule : "当前等级 — · 跳过截图 0 次\n等待强化期间自动节能；等级不可读时恢复基础检测。";
+                                            color: Theme.ivory; font-size: 11.5px; wrap: word-wrap;
+                                        }
+                                        Label {
+                                            x: 14px; y: 86px; width: parent.width - 28px; height: 36px;
+                                            text: "推荐数据：" + root.data-ver + " · 识别字典与推荐统计独立更新，不混合跨版本胜率。";
+                                            color: Theme.muted; font-size: 11px; wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                if root.page == 1: HistoryPage { sample: root.history-sample; entrance: page-entrance.progress; tools-open <=> root.history-tools-open; }
-                if root.page == 2: SettingsPage { entrance: page-entrance.progress; section <=> root.settings-section; }
-                if root.backend-note != "": Panel {
-                    height: 180px;
-                    VerticalLayout { x: 0px; y: 0px; padding: 20px; spacing: 10px;
-                        Label { text: root.backend-note; color: Theme.gold; wrap: word-wrap; }
-                        LineEdit { text <=> root.query; placeholder-text: "中文输入验证 · 内容不保存"; edited(value) => { root.query-edited(value); } }
-                        Action { label: "切换预览状态"; clicked => { root.cycle-health(); } }
+
+                    // =========================================================
+                    // PAGE 1: MATCH HISTORY & LOCAL OBSERVATIONS
+                    // =========================================================
+                    if root.page == 1: VerticalLayout {
+                        spacing: 14px;
+                        Rectangle {
+                            height: 32px;
+                            SectionTitle { x: 0px; y: 4px; width: 220px; font-size: 17px; text: "战绩与海克斯复盘"; }
+                        }
+                        HistoryPage { sample: root.history-sample; entrance: page-entrance.progress; tools-open <=> root.history-tools-open; }
                     }
+
+                    // =========================================================
+                    // PAGE 2: PREFERENCES, DATA & DIAGNOSTICS
+                    // =========================================================
+                    if root.page == 2: VerticalLayout {
+                        spacing: 14px;
+                        Rectangle {
+                            height: 32px;
+                            SectionTitle { x: 0px; y: 4px; width: 220px; font-size: 17px; text: "偏好设置与数据维护"; }
+                        }
+                        SettingsPage { entrance: page-entrance.progress; section <=> root.settings-section; }
+                    }
+
+                    if root.backend-note != "": Panel {
+                        height: 176px;
+                        VerticalLayout { x: 0px; y: 0px; padding: 18px; spacing: 10px;
+                            Label { text: root.backend-note; color: Theme.gold; wrap: word-wrap; }
+                            LineEdit { text <=> root.query; placeholder-text: "中文输入验证 · 内容不保存"; edited(value) => { root.query-edited(value); } }
+                            Action { label: "切换预览状态"; clicked => { root.cycle-health(); } }
+                        }
+                    }
+                    if root.about: AboutSlint { }
                 }
-                if root.about: AboutSlint { }
             }
+            Scrollbar { x: parent.width - 11px; y: 6px; height: scroll.height - 12px; content-height: scroll.viewport-height - 12px; offset <=> scroll.viewport-y; }
         }
-        Scrollbar { x: parent.width - 13px; y: 6px; height: scroll.height - 12px; content-height: scroll.viewport-height - 12px; offset <=> scroll.viewport-y; }
     }
-    }
+
     if root.feedback != "": NoticeBar {
-        x: root.rail-width + root.inset; y: root.height - 58px; width: root.width - self.x - root.inset - 10px;
+        x: root.rail-width + root.inset; y: root.height - 56px; width: root.width - self.x - root.inset - 10px;
         message: root.feedback;
         enabled: !root.quit-open && MaintenanceState.confirmation == "" && RecordState.confirmation == "";
         dismissed => { HostState.notice = ""; RecordState.notice = ""; ShellState.notice = ""; MaintenanceState.notice = ""; root.feedback = ""; root.feedback-owner = 0; }
     }
+
+    // =========================================================================
+    // 4. MODAL CONFIRMATIONS (QUIT / MAINTENANCE / RECORD)
+    // =========================================================================
     changed quit-open => { if root.quit-open { cancel-exit.focus(); } else { content-focus.focus(); } }
     Rectangle { x: 0px; y: 0px; visible: root.quit-open;
-        background: #000000b8;
+        background: #060c14c8;
         TouchArea { x: 0px; y: 0px; clicked => { root.quit-open = false; } }
         FocusScope { focus-on-click: false;
-        enabled: root.quit-open;
-        key-pressed(event) => {
-            if event.text == Key.Escape { root.quit-open = false; return accept; }
-            if event.text == Key.Tab { if cancel-exit.focused { minimize-exit.focus(); } else if minimize-exit.focused { confirm-exit.focus(); } else { cancel-exit.focus(); } return accept; }
-            if event.text == Key.Backtab { if cancel-exit.focused { confirm-exit.focus(); } else if confirm-exit.focused { minimize-exit.focus(); } else { cancel-exit.focus(); } return accept; }
-            return reject;
-        }
-        Panel { x: (root.width - 480px) / 2; y: (root.height - 190px) / 2; width: 480px; height: 190px;
-            TouchArea { x: 0px; y: 0px; }
-            SectionTitle { x: 26px; y: 22px; height: 25px; text: "关闭符择"; }
-            Label { x: 26px; y: 58px; width: 428px; height: 44px; wrap: word-wrap; text: "退出软件会停止识别与推荐。\n最小化后继续在后台运行，可从托盘或任务栏恢复。"; color: Theme.muted; }
-            HorizontalLayout { x: 126px; y: 125px; width: 328px; height: 38px; spacing: 10px;
-                cancel-exit := Action { enabled: root.quit-open; min-width: 0px; label: "取消"; clicked => { root.quit-open = false; } }
-                minimize-exit := Action { enabled: root.quit-open; min-width: 0px; label: "最小化"; clicked => { ShellState.action("minimize-close"); } }
-                confirm-exit := Action { enabled: root.quit-open; min-width: 0px; primary: true; label: "退出软件"; clicked => { root.close-requested(); } }
+            enabled: root.quit-open;
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.quit-open = false; return accept; }
+                if event.text == Key.Tab { if cancel-exit.focused { minimize-exit.focus(); } else if minimize-exit.focused { confirm-exit.focus(); } else { cancel-exit.focus(); } return accept; }
+                if event.text == Key.Backtab { if cancel-exit.focused { confirm-exit.focus(); } else if confirm-exit.focused { minimize-exit.focus(); } else { cancel-exit.focus(); } return accept; }
+                return reject;
             }
-        }
+            Panel { x: (root.width - 460px) / 2; y: (root.height - 186px) / 2; width: 460px; height: 186px;
+                TouchArea { x: 0px; y: 0px; }
+                SectionTitle { x: 24px; y: 20px; width: 200px; text: "关闭符择"; }
+                Label { x: 24px; y: 56px; width: 412px; height: 44px; wrap: word-wrap; text: "退出软件会停止识别与推荐。\n最小化后继续在后台运行，可从托盘或任务栏恢复。"; color: Theme.muted; }
+                HorizontalLayout { x: 110px; y: 122px; width: 326px; height: 36px; spacing: 10px;
+                    cancel-exit := Action { enabled: root.quit-open; min-width: 0px; label: "取消"; clicked => { root.quit-open = false; } }
+                    minimize-exit := Action { enabled: root.quit-open; min-width: 0px; label: "最小化"; clicked => { ShellState.action("minimize-close"); } }
+                    confirm-exit := Action { enabled: root.quit-open; min-width: 0px; primary: true; label: "退出软件"; clicked => { root.close-requested(); } }
+                }
+            }
         }
     }
     out property <bool> maintenance-cancel-focused: maintenance-confirm.cancel-focused;
@@ -238,5 +756,4 @@ export component Workbench inherits Window {
     private property <bool> record-open: RecordState.confirmation != "";
     changed record-open => { if !root.record-open { content-focus.focus(); } }
     record-confirm := RecordConfirm { x: 0px; y: 0px; }
-
 }
