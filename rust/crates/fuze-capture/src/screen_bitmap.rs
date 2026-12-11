@@ -89,18 +89,18 @@ impl Dib {
             })
         }
     }
-    fn copy(&self, source: HDC, monitor: RECT, x: u32, area: Region) -> bool {
+    fn copy(&self, source: HDC, monitor: RECT, x: u32, y: u32, area: Region) -> bool {
         unsafe {
             BitBlt(
                 self.dc,
                 x as i32,
-                0,
+                y as i32,
                 area.width as i32,
                 area.height as i32,
                 source,
                 monitor.left + area.x as i32,
                 monitor.top + area.y as i32,
-                SRCCOPY | CAPTUREBLT,
+                SRCCOPY,
             ) != 0
         }
     }
@@ -119,20 +119,31 @@ impl Reader {
     pub fn read(&mut self, active_layout: fuze_contract::Layout, pick: PickProbe) -> Result<()> {
         self.pick_regions = None;
         unsafe {
-            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut info: MONITORINFO = zeroed();
-            info.cbSize = size_of::<MONITORINFO>() as u32;
-            if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
-                return Err("capture-monitor".into());
-            }
-            let rect = info.rcMonitor;
+            let rect = if let Some((l, t, r, b)) =
+                crate::game_client_rect().or_else(crate::game_monitor_rect)
+            {
+                RECT {
+                    left: l,
+                    top: t,
+                    right: r,
+                    bottom: b,
+                }
+            } else {
+                let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                let mut info: MONITORINFO = zeroed();
+                info.cbSize = size_of::<MONITORINFO>() as u32;
+                if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return Err("capture-monitor".into());
+                }
+                info.rcMonitor
+            };
             self.screen = (
                 (rect.right - rect.left) as u32,
                 (rect.bottom - rect.top) as u32,
             );
             let regions = CaptureRegions::new(self.screen)?;
-            let bounds = regions.bitmap_bounds();
-            let size = (bounds.width, bounds.height);
+            let plan = regions.bitmap_plan();
+            let size = plan.size;
             let dc = DisplayDc(GetDC(null_mut()));
             if dc.0.is_null() {
                 return Err("capture-bitmap-source".into());
@@ -142,20 +153,22 @@ impl Reader {
                 self.size = size;
             }
             let dib = self.dib.as_ref().ok_or("capture-bitmap-missing")?;
-            if !dib.copy(dc.0, rect, 0, bounds) {
+            let copied = plan
+                .strips
+                .into_iter()
+                .all(|(area, y)| dib.copy(dc.0, rect, 0, y, area));
+            // Flush any queued copies before reading or reusing the DIB, even on failure.
+            let flushed = GdiFlush() != 0;
+            if !copied {
                 return Err("capture-bitmap-copy".into());
             }
-            if GdiFlush() == 0 {
+            if !flushed {
                 return Err("capture-bitmap-flush".into());
             }
-            let stride = size.0 as usize * 4;
             self.frame.read(&regions, active_layout, |area, y| {
-                let r = regions.areas[area];
-                let x = (r.x - bounds.x) as usize * 4;
-                let top = (r.y - bounds.y) as usize;
                 std::slice::from_raw_parts(
-                    dib.pixels.add((top + y) * stride + x),
-                    r.width as usize * 4,
+                    dib.pixels.add(plan.row_offset(area, y)),
+                    regions.areas[area].width as usize * 4,
                 )
             })?;
             if let Some([hud, cards]) = pick.regions(self.frame.evidence, self.screen) {
@@ -170,8 +183,8 @@ impl Reader {
                 }
                 if let Some(dib) = &self.pick_dib {
                     // Always flush the two copies, including a partially failed probe.
-                    let hud_copied = dib.copy(dc.0, rect, 0, hud);
-                    let cards_copied = dib.copy(dc.0, rect, hud.width, cards);
+                    let hud_copied = dib.copy(dc.0, rect, 0, 0, hud);
+                    let cards_copied = dib.copy(dc.0, rect, hud.width, 0, cards);
                     if GdiFlush() != 0 && hud_copied && cards_copied {
                         self.pick_regions = Some([hud, cards]);
                     }

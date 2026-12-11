@@ -1,6 +1,7 @@
 //! Display-only grace period. Observations and scheduling always use the fresh result.
 use fuze_contract::{wire::TitleKind, CardSlots, Slot};
-const GRACE_MS: u64 = 2500;
+const PARTIAL_GRACE_MS: u64 = 1200;
+const EMPTY_GRACE_MS: u64 = 500;
 #[derive(Default)]
 pub struct Retention {
     previous: Option<CardSlots<Slot>>,
@@ -60,11 +61,22 @@ impl Retention {
                 .filter(|s| matches!(s, Slot::Known { .. }))
                 .count();
         if subset {
-            let grace = *self.grace_until.get_or_insert(now.saturating_add(GRACE_MS));
-            if known {
-                self.until = Some(now.saturating_add(GRACE_MS));
+            let span = if known {
+                PARTIAL_GRACE_MS
             } else {
-                self.until.get_or_insert(now.saturating_add(GRACE_MS));
+                EMPTY_GRACE_MS
+            };
+            let grace = match self.grace_until {
+                Some(existing) => existing.min(now.saturating_add(span)),
+                None => now.saturating_add(span),
+            };
+            self.grace_until = Some(grace);
+            if known {
+                self.until = Some(now.saturating_add(PARTIAL_GRACE_MS));
+            } else {
+                self.until = Some(self.until.map_or(now.saturating_add(EMPTY_GRACE_MS), |u| {
+                    u.min(now.saturating_add(EMPTY_GRACE_MS))
+                }));
             }
             if now < grace {
                 return Display {
@@ -74,7 +86,7 @@ impl Retention {
                 };
             }
         }
-        self.until = known.then_some(now.saturating_add(GRACE_MS));
+        self.until = known.then_some(now.saturating_add(PARTIAL_GRACE_MS));
         self.grace_until = None;
         self.previous = known.then(|| slots.clone());
         Display {
@@ -113,8 +125,8 @@ mod tests {
             r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 200).slots,
             cards([1, 2, 3])
         );
-        assert_eq!(r.deadline(), Some(2600));
-        assert!(!r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 2600).visible);
+        assert_eq!(r.deadline(), Some(700));
+        assert!(!r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 700).visible);
         r.apply(&cards([1, 2, 3]), TitleKind::Candidate, 3000);
         let new = r.apply(&cards([1, 9, 0]), TitleKind::Candidate, 3100);
         assert!(!new.retained);
@@ -126,28 +138,28 @@ mod tests {
         assert!(!r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 3300).visible);
         r.apply(&cards([1, 2, 3]), TitleKind::Candidate, 4000);
         r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 4100);
-        assert!(r.expire(6600)); // No new capture is required to expire the display.
+        assert!(r.expire(4600)); // No new capture is required to expire the display.
         assert!(r.previous.is_none());
     }
     #[test]
     fn continuing_partial_reads_downgrade_missing_slots_without_hiding_the_window() {
         let mut r = Retention::default();
         r.apply(&cards([1, 2, 3]), TitleKind::Candidate, 0);
-        for at in [100, 600, 1100, 1600, 2100] {
+        for at in [100, 400, 700, 1000] {
             assert!(!r.expire(at));
             let d = r.apply(&cards([1, 0, 3]), TitleKind::Candidate, at);
             assert!(d.visible && d.retained);
         }
-        assert!(!r.expire(2600));
-        let partial = r.apply(&cards([1, 0, 3]), TitleKind::Candidate, 2600);
+        assert!(!r.expire(1300));
+        let partial = r.apply(&cards([1, 0, 3]), TitleKind::Candidate, 1300);
         assert!(partial.visible && !partial.retained);
         assert_eq!(partial.slots, cards([1, 0, 3]));
-        assert_eq!(r.deadline(), Some(5100));
+        assert_eq!(r.deadline(), Some(2500));
         assert!(
-            r.apply(&cards([1, 0, 3]), TitleKind::Candidate, 3100)
+            r.apply(&cards([1, 0, 3]), TitleKind::Candidate, 1800)
                 .visible
         );
-        r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 3200);
-        assert!(!r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 5700).visible);
+        r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 1900);
+        assert!(!r.apply(&cards([0, 0, 0]), TitleKind::Unknown, 2400).visible);
     }
 }

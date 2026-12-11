@@ -263,6 +263,18 @@ impl Session {
         }
         false
     }
+    /// Release an in-flight OCR ticket whose result is no longer needed because the
+    /// selection screen closed or switched rounds before the worker replied.
+    /// Does not increment worker failure count.
+    pub fn discard(&mut self, ticket: Ticket) -> bool {
+        match self.worker {
+            Worker::Running(active, _) | Worker::Cancelling(active) if active == ticket => {
+                self.worker = Worker::Idle;
+                true
+            }
+            _ => false,
+        }
+    }
     pub fn finish(
         &mut self,
         ticket: Ticket,
@@ -316,6 +328,24 @@ impl Session {
 mod tests {
     use super::*;
     #[test]
+    fn discarding_a_stale_ticket_releases_worker_without_counting_failures() {
+        let mut s = Session::new("zh-CN@v1".into()).unwrap();
+        s.update_phase(Phase::InProgress).unwrap();
+        for seq in 1..=5 {
+            let ticket = s
+                .begin(
+                    FrameKey {
+                        epoch: 1,
+                        sequence: seq,
+                    },
+                    seq * 2000,
+                )
+                .unwrap();
+            assert!(s.discard(ticket));
+            assert!(!s.faulted());
+        }
+    }
+    #[test]
     fn closed_panel_probe_schedule_survives_pause_dataset_and_capture_changes() {
         let mut s = Session::new("zh-CN@v1".into()).unwrap();
         s.update_phase(Phase::InProgress).unwrap();
@@ -358,7 +388,7 @@ mod tests {
                 .finish(ticket, blank(), Selection::Unknown, now + 1)
                 .is_some());
             s.screen_visible(now + 1);
-            assert_eq!(s.level_schedule(now + 1).0.interval_ms, 250);
+            assert_eq!(s.level_schedule(now + 1).0.interval_ms, 120);
         }
         s.update_level(1, 14000);
         assert_eq!(s.level_schedule(14000).0.interval_ms, 8000);

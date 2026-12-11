@@ -138,7 +138,7 @@ pub fn run(output: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error
     step(1267, None)?;
     if ui.window().has_active_animations()
         || ui.get_entrance_progress() != 1.
-        || (ui.get_tab_indicator() - (10. + 608. / 3. * 2.)).abs() > 0.1
+        || (ui.get_tab_indicator() - (12. + 608. / 3. * 2.)).abs() > 0.1
         || ui.get_chevron_progress() != 0.
     {
         return Err("navigation-keeps-animating-while-disabled".into());

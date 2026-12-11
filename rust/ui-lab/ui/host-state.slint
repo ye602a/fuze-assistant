@@ -81,9 +81,9 @@ export global RecordState {
     callback refresh;
     callback action(string, int);
 }
-export struct DetailRow { icon-url: string, title: string, description: string, win: string, pick: string, rarity: int, tier: string, icon: image }
+export struct DetailRow { icon-url: string, title: string, description: string, win: string, pick: string, rarity: int, tier: string, tier-badge: string, signature-badge: string, signature-gem: bool, icon: image }
 export struct BuildRow { text: string, icons: [image], skills: [string] }
-export struct SlotRow { name: string, hint: string, known: bool }
+export struct SlotRow { name: string, hint: string, tier: string, preferred: bool, known: bool, icon: image, has-icon: bool }
 export global ShellState {
     in-out property <bool> attached: false;
     in-out property <bool> tray-available: false;
@@ -96,6 +96,8 @@ export global ShellState {
 export global HostState {
     in-out property <[SlotRow]> slots;
     in-out property <bool> has-recent: false;
+    in-out property <bool> has-live-overlay: false;
+    in-out property <bool> can-show-reference: false;
     in-out property <[string]> resources: ["—", "—", "—", "—"];
     in-out property <string> sampled: "等待首次采样";
     in-out property <string> schedule: "无法确认等级时恢复基础检测；等级不是实际领取轮次。";
@@ -112,6 +114,7 @@ export global HostState {
     in-out property <string> data-compatibility;
     in-out property <bool> data-mismatch: false;
     in-out property <string> data-version: "—";
+    in-out property <string> data-patch: "—";
     in-out property <[PreferenceRow]> preferences;
     in-out property <int> backend: 0;
     in-out property <string> directory;

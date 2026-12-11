@@ -3,6 +3,24 @@ use crate::{Error, Result};
 use fuze_runtime::session::Phase;
 use serde_json::Value;
 
+const DEFAULT_QUEUE_ID: u64 = 2400;
+
+/// Accept the default queue and check the first eight entries in `FUZE_EXTRA_QUEUE_IDS`.
+pub fn is_supported_queue(id: u64) -> bool {
+    id == DEFAULT_QUEUE_ID
+        || is_supported_queue_with_extra(id, std::env::var("FUZE_EXTRA_QUEUE_IDS").ok().as_deref())
+}
+
+fn is_supported_queue_with_extra(id: u64, extra: Option<&str>) -> bool {
+    id == DEFAULT_QUEUE_ID
+        || (id > 0
+            && extra.is_some_and(|ids| {
+                ids.split(',')
+                    .take(8)
+                    .any(|token| token.trim().parse::<u64>() == Ok(id))
+            }))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Context {
     pub phase: Phase,
@@ -40,6 +58,39 @@ impl Context {
             && next.phase == Phase::InProgress
             && next.game != 0
             && (self.game == 0 || self.same_game(next))
+    }
+    /// Incremental ChampSelect update from `/lol-champ-select/v1/session` alone.
+    /// Avoids re-fetching gameflow/phase on rapid bench/swap WebSocket bursts while
+    /// preserving the verified queue and game identity.
+    pub fn update_champ_select(&self, player: &[u8]) -> Result<Self> {
+        if self.phase != Phase::ChampSelect || !self.supported || self.game == 0 {
+            return Err(Error::InvalidPhase);
+        }
+        let local = json(player)?;
+        let session_game = local["gameId"].as_u64().unwrap_or(0);
+        if session_game != self.game {
+            return Err(Error::InvalidPhase);
+        }
+        let cell = local["localPlayerCellId"].as_i64().filter(|v| *v >= 0);
+        let rows = local["myTeam"].as_array().ok_or(Error::InvalidPhase)?;
+        if rows.len() > 10 {
+            return Err(Error::ResponseLimit);
+        }
+        let matches: Vec<_> = rows
+            .iter()
+            .filter(|v| cell.is_some() && v["cellId"].as_i64() == cell)
+            .collect();
+        if matches.len() != 1 {
+            return Err(Error::InvalidPhase);
+        }
+        Ok(Self {
+            phase: Phase::ChampSelect,
+            champion: champion(&matches[0]["championId"]),
+            supported: true,
+            selection: Some(selection(&local)?),
+            bench_lobby: crate::bench::Lobby::parse(&local, self.game),
+            game: self.game,
+        })
     }
 }
 /// Public champion choices only. Never retain player names, account IDs or raw session bodies.
@@ -139,7 +190,7 @@ pub fn parse(phase: Phase, gameflow: &[u8], player: &[u8]) -> Result<Context> {
         return Err(Error::InvalidPhase); // A phase transition raced the read.
     }
     let game = &flow["gameData"];
-    let supported = game["queue"]["id"].as_u64() == Some(2400);
+    let supported = game["queue"]["id"].as_u64().is_some_and(is_supported_queue);
     if !supported {
         return Ok(Context::idle(phase));
     }
@@ -244,6 +295,24 @@ mod tests {
 
     use super::*;
     #[test]
+    fn queue_support_keeps_the_default_and_rejects_unconfigured_ids() {
+        assert!(is_supported_queue(2400));
+        assert!(is_supported_queue_with_extra(2400, None));
+        assert!(is_supported_queue_with_extra(2400, Some("invalid")));
+        assert!(!is_supported_queue_with_extra(450, None));
+    }
+
+    #[test]
+    fn extra_queues_accept_only_positive_ids_in_the_first_eight_entries() {
+        let extra = Some(" , -1, bad, 0, 450 ,18446744073709551616,18446744073709551615,900,901");
+        assert!(is_supported_queue_with_extra(450, extra));
+        assert!(is_supported_queue_with_extra(u64::MAX, extra));
+        assert!(is_supported_queue_with_extra(900, extra));
+        assert!(!is_supported_queue_with_extra(0, extra));
+        assert!(!is_supported_queue_with_extra(901, extra));
+    }
+
+    #[test]
     fn bench_refresh_is_independent_of_local_pick_and_clears_disabled_pool() {
         let flow = br#"{"phase":"ChampSelect","gameData":{"queue":{"id":2400}}}"#;
         let body = serde_json::json!({"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8},{"cellId":1,"championId":9}],
@@ -304,13 +373,71 @@ mod tests {
             Some(8)
         );
         assert!(parse(Phase::InProgress, flow, br#"{"summonerId":6}"#).is_err());
+        // Queue zero cannot be enabled by the process environment.
         let other = String::from_utf8(flow.to_vec())
             .unwrap()
-            .replace("2400", "450");
+            .replace("2400", "0");
         assert!(
             !parse(Phase::InProgress, other.as_bytes(), b"{}")
                 .unwrap()
                 .supported
         );
+    }
+
+    #[test]
+    fn incremental_champ_select_update_preserves_game_and_rejects_mismatch() {
+        let flow = br#"{"phase":"ChampSelect","gameData":{"queue":{"id":2400},"gameId":777}}"#;
+        let base = parse(
+            Phase::ChampSelect,
+            flow,
+            br#"{"gameId":777,"localPlayerCellId":2,"myTeam":[{"cellId":1,"championId":9},{"cellId":2,"championId":8}],"benchEnabled":true,"benchChampions":[{"championId":10}]}"#,
+        )
+        .unwrap();
+        let next = base
+            .update_champ_select(
+                br#"{"gameId":777,"localPlayerCellId":2,"myTeam":[{"cellId":1,"championId":9},{"cellId":2,"championId":10}],"benchEnabled":true,"benchChampions":[{"championId":8},{"championId":22}]}"#,
+            )
+            .unwrap();
+        assert_eq!(next.phase, Phase::ChampSelect);
+        assert!(next.supported);
+        assert_eq!(next.champion, Some(10));
+        assert!(base.same_game(&next));
+        assert_eq!(next.selection.unwrap().count, 2);
+        // Mismatched gameId or non-ChampSelect phase must force a full refresh.
+        assert!(base
+            .update_champ_select(
+                br#"{"gameId":888,"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#,
+            )
+            .is_err());
+        assert!(Context::idle(Phase::InProgress)
+            .update_champ_select(
+                br#"{"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn incremental_champ_select_requires_a_nonzero_game_id_on_both_sides() {
+        let base = Context {
+            supported: true,
+            game: 777,
+            ..Context::idle(Phase::ChampSelect)
+        };
+        for session in [
+            br#"{"gameId":0,"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#
+                .as_slice(),
+            br#"{"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#.as_slice(),
+        ] {
+            assert!(matches!(
+                base.update_champ_select(session),
+                Err(Error::InvalidPhase)
+            ));
+        }
+        assert!(matches!(
+            (Context { game: 0, ..base }).update_champ_select(
+                br#"{"gameId":777,"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#
+            ),
+            Err(Error::InvalidPhase)
+        ));
     }
 }

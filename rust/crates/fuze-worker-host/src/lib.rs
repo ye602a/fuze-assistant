@@ -13,6 +13,8 @@ pub mod install_entries;
 pub mod local_setup;
 #[cfg(windows)]
 pub mod stage_reference;
+#[cfg(windows)]
+pub use fuze_capture::game_monitor_rect;
 use fuze_contract::wire::{self, ActiveBackend, Reply, Request};
 use std::{
     io::Write,
@@ -268,21 +270,61 @@ impl Worker {
             }
         }
     }
-    pub fn run(&mut self, request: Request, timeout: Duration) -> Result<Reply> {
+    /// Submit a single request to the async worker pipe without blocking on inference.
+    pub fn submit(&mut self, request: Request) -> Result<wire::Identity> {
         request.atlas().map_err(|_| "worker-invalid-frame")?;
         if self.stopped {
             return Err("worker-stopped");
         }
         let id = request.id;
+        let result = self
+            .send
+            .as_ref()
+            .ok_or("worker-stopped")?
+            .try_send(request)
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => "worker-busy",
+                mpsc::TrySendError::Disconnected(_) => "worker-channel-closed",
+            });
+        if result.is_err() {
+            self.stop()?;
+            return Err(result.unwrap_err());
+        }
+        Ok(id)
+    }
+    /// Non-blocking poll for a previously submitted request.
+    pub fn try_poll(&mut self, expected: wire::Identity) -> Option<Result<Reply>> {
+        if self.stopped {
+            return Some(Err("worker-stopped"));
+        }
+        let raw = match self.receive.try_recv() {
+            Ok(reply) => reply,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err("worker-channel-closed"),
+        };
+        let result = raw.and_then(|reply| {
+            validate_worker_reply(&reply, expected)?;
+            match &reply {
+                Reply::Result {
+                    backend,
+                    fallback_count,
+                    ..
+                } => {
+                    self.backend = *backend;
+                    self.fallback_count = *fallback_count;
+                    Ok(reply)
+                }
+                _ => Err("worker-invalid-result"),
+            }
+        });
+        if result.is_err() {
+            let _ = self.stop();
+        }
+        Some(result)
+    }
+    pub fn run(&mut self, request: Request, timeout: Duration) -> Result<Reply> {
+        let id = self.submit(request)?;
         let result = (|| {
-            self.send
-                .as_ref()
-                .ok_or("worker-stopped")?
-                .try_send(request)
-                .map_err(|e| match e {
-                    mpsc::TrySendError::Full(_) => "worker-busy",
-                    mpsc::TrySendError::Disconnected(_) => "worker-channel-closed",
-                })?;
             let reply = self
                 .receive
                 .recv_timeout(timeout)

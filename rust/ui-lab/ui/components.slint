@@ -1,16 +1,25 @@
-// Incumbent blue/gold palette with a consistent Lucide icon family.
+// Riot-Native Hextech Command Cockpit Design System (Petrol-Obsidian, Brushed Gold, Official Teal, Google Sans Flex)
+import "./assets/fonts/GoogleSansFlex-UI.ttf";
+import "./assets/fonts/GoogleSansFlex-Black.ttf";
+
 export global Theme {
-    out property <color> background: #0a141c;
-    out property <color> surface: #14212c;
-    out property <color> stroke: #2d414e;
-    out property <color> muted: #9bafb9;
-    out property <color> gold: #c8aa6e;
-    out property <color> ivory: #f0e6d2;
-    out property <color> blue: #69bce6;
-    out property <color> green: #79d6ae;
-    out property <color> yellow: #e5c06d;
-    out property <color> red: #f19b9b;
+    out property <color> background: #071217;
+    out property <color> surface: #0b1a21;
+    out property <color> elevated: #11252e;
+    out property <color> stroke: #203740;
+    out property <color> gold-dim: #785a28;
+    out property <color> gold-deep: #463714;
+    out property <color> gold: #c89b3c;
+    out property <color> gold-bright: #f5e8c8;
+    out property <color> muted: #8aa0aa;
+    out property <color> ivory: #ebf2f5;
+    out property <color> blue: #28d4c5;
+    out property <color> primary-blue: #128e88;
+    out property <color> green: #2ec79a;
+    out property <color> yellow: #e5a93c;
+    out property <color> red: #d4746a;
 }
+
 // Disabled by default for previews, software rendering and background windows.
 export global UiMotion {
     in-out property <bool> enabled: false;
@@ -18,13 +27,11 @@ export global UiMotion {
     out property <duration> state: self.enabled ? 160ms : 0ms;
     out property <duration> selection: self.enabled ? 180ms : 0ms;
     public pure function reveal(progress: float, group: int) -> float {
-        // Three readable groups, 30ms apart, settled within 240ms. No layout movement.
         let t = clamp((progress * 240 - group * 30) / 180, 0, 1);
-        return 0.84 + 0.16 * (1 - (1 - t) * (1 - t) * (1 - t));
+        return 0.86 + 0.14 * (1 - (1 - t) * (1 - t) * (1 - t));
     }
 }
 
-// Busy-only sweep: no timer work while idle, hidden or reduced-motion.
 export component ActivityFill inherits Rectangle {
     in property <bool> active: false;
     in property <float> fraction: -1;
@@ -38,16 +45,15 @@ export component ActivityFill inherits Rectangle {
     if root.active && root.fraction >= 0: Rectangle {
         x: 0px; y: 0px;
         width: parent.width * clamp(root.fraction, 0, 1); height: parent.height;
-        background: @linear-gradient(90deg, #16313c, #1d4654);
+        background: @linear-gradient(90deg, #0d6d68, #28d4c5);
     }
     if root.active && UiMotion.enabled: Rectangle {
         x: (root.width + self.width) * root.phase - self.width; y: 0px;
-        width: root.width * 0.38; height: root.height;
-        background: @linear-gradient(90deg, #69bce600, #69bce632, #69bce600);
+        width: root.width * 0.36; height: root.height;
+        background: @linear-gradient(90deg, #28d4c500, #28d4c538, #28d4c500);
     }
 }
 
-// A finite repaint of the status surface only. Text/buttons above it update immediately.
 export component StatusSurface inherits Rectangle {
     in property <color> fill;
     in property <color> accent;
@@ -69,7 +75,6 @@ export component StatusSurface inherits Rectangle {
     changed motion => { if !root.motion { root.settle(); } }
     changed fill => {
         if !root.motion || root.pending || root.progress < 1 {
-            // Rapid changes supersede the in-flight transition; never queue stale colours.
             root.settle();
         } else {
             root.previous = root.target;
@@ -83,18 +88,18 @@ export component StatusSurface inherits Rectangle {
         triggered => { root.pending = false; root.reset = false; root.progress = 1; }
     }
     animate progress { duration: root.reset || !root.motion ? 0ms : 280ms; easing: cubic-bezier(0.22, 0.8, 0.25, 1); }
-    background: @linear-gradient(110deg, root.progress >= 1 ? root.target : root.previous, #0d1b28);
+    background: @linear-gradient(120deg, root.progress >= 1 ? root.target : root.previous, #08151b);
+    border-radius: 3px;
     if root.progress < 1: Rectangle { x: 0px; y: 0px; width: root.width * root.progress; height: root.height; clip: true;
-        // Keep the gradient at full size while revealing it, rather than stretching it.
-        Rectangle { x: 0px; y: 0px; width: root.width; height: root.height; background: @linear-gradient(110deg, root.target, #0d1b28); }
+        Rectangle { x: 0px; y: 0px; width: root.width; height: root.height; background: @linear-gradient(120deg, root.target, #08151b); border-radius: 3px; }
     }
     ActivityFill { width: root.width; height: root.height; active: root.active; }
-    Rectangle { background: transparent; border-width: 1px; border-color: Theme.stroke; border-radius: 8px; }
-    Rectangle { x: 0px; y: 23px; width: 3px; height: parent.height - 46px; background: root.accent; }
+    Rectangle { background: transparent; border-width: 1px; border-color: Theme.gold-dim; border-radius: 3px; }
+    Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 1px; background: #c8aa6e22; }
+    Rectangle { x: 0px; y: 12px; width: 3px; height: parent.height - 24px; background: root.accent; }
     @children
 }
 
-// One sequence per page per window lifetime. Background visits and returning pages stay still.
 export component PageEntrance inherits Rectangle {
     in property <int> page: 0;
     private property <bool> motion: UiMotion.enabled;
@@ -125,11 +130,59 @@ export component PageEntrance inherits Rectangle {
     }
     animate progress { duration: root.reset || !root.motion ? 0ms : 240ms; easing: linear; }
 }
+
 export component Label inherits Text {
     color: Theme.ivory; font-size: 13px; vertical-alignment: center; overflow: elide;
 }
+
+export component NumLabel inherits Text {
+    font-family: "Google Sans Flex UI";
+    color: Theme.gold-bright; font-size: 14px; font-weight: 700; vertical-alignment: center; overflow: elide;
+}
+
+// Signature Riot-native Breaking-Out Diamond Tier Crest (crisp metallic diamond + oversized Black letter breaking past diagonal edges)
+export component TierDiamondCrest inherits Rectangle {
+    in property <string> tier: "S";
+    in property <length> size: 40px;
+    width: root.size; height: root.size;
+    background: transparent;
+    private property <color> fg: root.tier == "S" ? #fff3d1
+        : root.tier == "A" ? #4df2e4
+        : root.tier == "C" ? #f09288 : #dce6ec;
+    private property <color> fill-bg: root.tier == "S" ? #1a160c
+        : root.tier == "A" ? #071e20
+        : root.tier == "C" ? #1d1114 : #0e1b21;
+    private property <color> rim: root.tier == "S" ? #f0d284
+        : root.tier == "A" ? #3ee5d7
+        : root.tier == "C" ? #df8278 : #8fa6b0;
+    private property <length> diamond-inset: 2px;
+    private property <length> glyph-size: root.size * 0.94;
+
+    // Crisp metallic diamond frame with all 4 jewel tips clearly visible behind the breaking-out letter
+    Image {
+        x: root.diamond-inset; y: root.diamond-inset;
+        width: parent.width - 2 * root.diamond-inset; height: parent.height - 2 * root.diamond-inset;
+        source: @image-url("assets/tier-diamond-fill.svg");
+        colorize: root.fill-bg;
+        image-fit: contain;
+    }
+    Image {
+        x: root.diamond-inset; y: root.diamond-inset;
+        width: parent.width - 2 * root.diamond-inset; height: parent.height - 2 * root.diamond-inset;
+        source: @image-url("assets/tier-diamond-rim.svg");
+        colorize: root.rim;
+        image-fit: contain;
+    }
+    // Crisp obsidian cutout halo + oversized Google Sans Flex Black letter breaking past the 4 diagonal edges
+    Text { x: -8.8px; y: -8.8px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -11.2px; y: -11.2px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -10px; y: -10px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: root.fg; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+// Unified Hextech button supporting text-only, icon-only, or centered icon + label pair.
 export component Action inherits Rectangle {
     in property <image> icon;
+    in property <bool> has-icon: false;
     in property <bool> icon-only: false;
     out property <bool> focused: focus.has-focus;
     in property <string> label;
@@ -138,19 +191,58 @@ export component Action inherits Rectangle {
     in property <bool> selected: false;
     in property <bool> enabled: true;
     in property <bool> quiet: false;
+    in property <bool> danger: false;
     in property <bool> busy: false;
     callback clicked;
-    height: 36px; min-width: 100px;
+    height: 32px; min-width: 88px;
     private property <bool> down: root.enabled && (touch.pressed || root.key-down);
     private property <bool> key-down: false;
     changed enabled => { if !root.enabled { root.key-down = false; } }
-    background: root.quiet ? (root.down ? #324654 : touch.has-hover && root.enabled ? #263340 : root.selected ? #292b25 : transparent) : root.primary ? (root.down ? #ad915b : touch.has-hover && root.enabled ? #e5cc99 : Theme.gold) : (root.down ? #304952 : touch.has-hover && root.enabled ? #243742 : #122432);
-    border-width: 1px; border-color: focus.has-focus ? Theme.blue : root.quiet ? transparent : root.primary ? #e1c68c : touch.has-hover && root.enabled ? #89703f : #46535a;
+    background: root.quiet
+        ? (root.down ? (root.danger ? #4a191e : #152b34) : touch.has-hover && root.enabled ? (root.danger ? #3c1419 : #10232b) : root.selected ? #122c34 : transparent)
+        : root.primary
+            ? (root.down ? @linear-gradient(180deg, #0d6c68, #084a48) : touch.has-hover && root.enabled ? @linear-gradient(180deg, #1db8ad, #0f7e78) : @linear-gradient(180deg, #14968f, #0a635f))
+            : (root.down ? @linear-gradient(180deg, #13232b, #0c171d) : touch.has-hover && root.enabled ? @linear-gradient(180deg, #1d343f, #12232b) : @linear-gradient(180deg, #14262f, #0d1a21));
+    border-width: 1px;
+    border-color: focus.has-focus ? Theme.blue
+        : root.quiet ? (root.selected ? Theme.gold-deep : transparent)
+        : root.primary ? Theme.blue
+        : touch.has-hover && root.enabled ? Theme.gold : #624a24;
     animate background, border-color { duration: root.down ? 0ms : UiMotion.quick; easing: ease-out; }
-    border-radius: 5px; opacity: root.enabled || root.busy ? 1 : 0.55;
+    border-radius: 3px;
+    opacity: root.enabled || root.busy ? 1 : 0.45;
     accessible-role: button; accessible-label: root.description; forward-focus: focus;
-    if root.icon-only: Image { x: (parent.width - 18px)/2; y: (parent.height - 18px)/2; width: 18px; height: 18px; source: root.icon; colorize: root.primary ? #1a2025 : #dcc794; image-fit: contain; }
-    if !root.icon-only: Label { x: 5px; y: root.down ? 1px : 0px; width: parent.width - 10px; height: parent.height; text: root.label; font-size: 13px; font-weight: root.primary || root.selected ? 600 : 400; color: root.primary ? #1a2025 : root.busy ? Theme.blue : root.selected ? Theme.gold : Theme.ivory; horizontal-alignment: center; }
+
+    if root.icon-only: Image {
+        x: (parent.width - 15px) / 2; y: (parent.height - 15px) / 2; width: 15px; height: 15px;
+        source: root.icon;
+        colorize: root.primary ? #ffffff : touch.has-hover ? (root.danger ? #ff8c9b : Theme.gold-bright) : Theme.muted;
+        image-fit: contain;
+    }
+    if !root.icon-only && root.has-icon: HorizontalLayout {
+        x: 0px; y: root.down ? 1px : 0px; width: parent.width; height: parent.height;
+        alignment: center; spacing: 6px;
+        Rectangle {
+            width: 14px; background: transparent;
+            Image {
+                x: 0px; y: (parent.height - 14px) / 2; width: 14px; height: 14px;
+                source: root.icon; image-fit: contain;
+                colorize: root.primary ? #ffffff : touch.has-hover ? Theme.gold-bright : Theme.gold;
+            }
+        }
+        Label {
+            text: root.label; font-size: 12px; font-weight: root.primary || root.selected ? 600 : 500;
+            letter-spacing: 0.4px;
+            color: root.primary ? #ffffff : root.busy ? Theme.blue : Theme.gold-bright;
+        }
+    }
+    if !root.icon-only && !root.has-icon: Label {
+        x: 8px; y: root.down ? 1px : 0px; width: parent.width - 16px; height: parent.height;
+        text: root.label; font-size: 12.5px; font-weight: root.primary || root.selected ? 600 : 500;
+        letter-spacing: 0.4px;
+        color: root.primary ? #ffffff : root.busy ? Theme.blue : Theme.gold-bright;
+        horizontal-alignment: center;
+    }
     touch := TouchArea { x: 0px; y: 0px; enabled: root.enabled && !root.busy; clicked => { focus.focus(); root.clicked(); } }
     focus := FocusScope { focus-on-click: false; enabled: root.enabled && !root.busy; key-pressed(event) => {
         if event.text == " " || event.text == "\n" { root.key-down = true; root.clicked(); return accept; } return reject;
@@ -159,26 +251,172 @@ export component Action inherits Rectangle {
         changed has-focus => { if !self.has-focus { root.key-down = false; } }
     }
 }
+
+// Centerpiece Hextech Command CTA: antique-gold outer bevel + centered vector icon & bold label.
+export component HeroCommandButton inherits Rectangle {
+    // 0 = start/resume (sapphire-cyan), 1 = running/pause (warm bronze-gold), 2 = waiting (forged steel)
+    in property <int> variant: 1;
+    in property <string> label: "暂停识别";
+    in property <bool> enabled: true;
+    in property <bool> busy: false;
+    callback clicked;
+    width: 224px; height: 40px;
+    private property <bool> down: root.enabled && (touch.pressed || root.key-down);
+    private property <bool> key-down: false;
+    changed enabled => { if !root.enabled { root.key-down = false; } }
+    border-radius: 3px;
+    background: #060f14;
+    border-width: 1.5px;
+    border-color: focus.has-focus ? Theme.blue
+        : root.variant == 0 ? Theme.gold
+        : root.variant == 1 ? #d4a65a
+        : Theme.gold-deep;
+    opacity: root.enabled || root.busy ? 1 : 0.6;
+    accessible-role: button; accessible-label: root.label; forward-focus: focus;
+
+    Rectangle {
+        x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
+        border-radius: 2px;
+        background: root.variant == 0
+            ? (root.down ? @linear-gradient(180deg, #0d6d68, #084846) : touch.has-hover && root.enabled ? @linear-gradient(180deg, #20bfb4, #0f7f79) : @linear-gradient(180deg, #159992, #0b6460))
+            : root.variant == 1
+                ? (root.down ? @linear-gradient(180deg, #744718, #44270b) : touch.has-hover && root.enabled ? @linear-gradient(180deg, #ad722c, #6e4216) : @linear-gradient(180deg, #915c21, #563412))
+                : (root.down ? @linear-gradient(180deg, #142229, #0c151a) : touch.has-hover && root.enabled ? @linear-gradient(180deg, #1d3039, #122027) : @linear-gradient(180deg, #16262e, #0e191f));
+        border-width: 1px;
+        border-color: root.variant == 0 ? Theme.blue : root.variant == 1 ? #f0c97a : #38465a;
+        ActivityFill { width: parent.width; height: parent.height; active: root.busy; }
+        Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 1px; background: #ffffff28; }
+
+        // Tightly paired icon + label centered cleanly inside the metallic core
+        HorizontalLayout {
+            x: 0px; y: root.down ? 1px : 0px; width: parent.width; height: parent.height;
+            alignment: center; spacing: 8px;
+            Rectangle {
+                width: 14px; background: transparent;
+                Image {
+                    x: 0px; y: (parent.height - 13px) / 2; width: 13px; height: 13px;
+                    source: root.variant == 1 ? @image-url("assets/pause.svg") : @image-url("assets/play.svg");
+                    colorize: root.variant == 0 ? #d9f6ff : root.variant == 1 ? #ffe5a8 : #7a8699;
+                    image-fit: contain;
+                }
+            }
+            Label {
+                text: root.label;
+                font-size: 14px; font-weight: 700; letter-spacing: 2px;
+                color: root.variant == 2 ? #b6b2a6 : #ffffff;
+            }
+        }
+    }
+    touch := TouchArea { x: 0px; y: 0px; enabled: root.enabled && !root.busy; clicked => { focus.focus(); root.clicked(); } }
+    focus := FocusScope { focus-on-click: false; enabled: root.enabled && !root.busy; key-pressed(event) => {
+        if event.text == " " || event.text == "\n" { root.key-down = true; root.clicked(); return accept; } return reject;
+    }
+        key-released(event) => { if event.text == " " || event.text == "\n" { root.key-down = false; return accept; } return reject; }
+        changed has-focus => { if !self.has-focus { root.key-down = false; } }
+    }
+}
+
+// Balanced Quick-Toggle Pill: left-aligned crisp label + right-aligned sleek mini switch.
+export component QuickChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled;
+    height: 30px;
+    border-radius: 3px;
+    background: root.checked
+        ? (touch.has-hover && root.enabled ? #103338 : #0b262b)
+        : (touch.has-hover && root.enabled ? #12242c : #09161c);
+    border-width: 1px;
+    border-color: focus.has-focus ? Theme.blue
+        : root.checked ? #238b86
+        : touch.has-hover && root.enabled ? Theme.gold-dim : #1d333c;
+    opacity: root.enabled ? 1 : 0.48;
+    accessible-role: checkbox; accessible-label: root.label; accessible-checked: root.checked;
+    forward-focus: focus;
+
+    Label {
+        x: 12px; y: 0px; width: parent.width - 52px; height: parent.height;
+        text: root.label; font-size: 12px; font-weight: root.checked ? 600 : 400;
+        color: root.checked ? Theme.gold-bright : Theme.muted;
+    }
+    // Right-aligned mini pill switch so both ends of the chip feel intentionally anchored
+    Rectangle {
+        x: parent.width - 36px; y: (parent.height - 14px) / 2; width: 26px; height: 14px; border-radius: 7px;
+        background: root.checked ? #148d87 : #16262e;
+        border-width: 1px; border-color: root.checked ? Theme.blue : #2c444f;
+        Rectangle {
+            x: root.checked ? 14px : 2px; y: 2px; width: 10px; height: 10px; border-radius: 5px;
+            background: root.checked ? #ffffff : #788496;
+            animate x { duration: UiMotion.state; easing: ease-out; }
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { focus.focus(); root.toggled(); } }
+    focus := FocusScope { focus-on-click: false; enabled: root.enabled; key-pressed(event) => {
+        if event.text == " " || event.text == "\n" { root.toggled(); return accept; } return reject;
+    } }
+}
+
+// Square Hextech segmented switcher (日志 | 开销) with full keyboard & accessibility support.
+export component SegmentBar inherits Rectangle {
+    in property <[string]> labels;
+    in-out property <int> current: 0;
+    height: 30px;
+    background: #081419;
+    border-width: 1px;
+    border-color: Theme.gold-dim;
+    border-radius: 2px;
+    HorizontalLayout {
+        x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; spacing: 0px;
+        for title[index] in root.labels: seg := Rectangle {
+            private property <bool> active: root.current == index;
+            background: seg.active ? #28d4c528 : seg-touch.has-hover ? #13262f : transparent;
+            accessible-role: tab;
+            accessible-label: title;
+            forward-focus: seg-focus;
+            if index > 0: Rectangle { x: 0px; y: 4px; width: 1px; height: parent.height - 8px; background: Theme.gold-deep; }
+            if seg.active: Rectangle { x: 0px; y: parent.height - 2px; width: parent.width; height: 2px; background: Theme.blue; }
+            if seg-focus.has-focus: Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-width: 1px; border-color: Theme.blue; background: transparent; }
+            Label {
+                width: parent.width; height: parent.height;
+                text: title; font-size: 12px; font-weight: 600; letter-spacing: 0.8px;
+                color: seg.active ? Theme.gold-bright : Theme.muted;
+                horizontal-alignment: center;
+            }
+            seg-touch := TouchArea { clicked => { seg-focus.focus(); root.current = index; } }
+            seg-focus := FocusScope {
+                focus-on-click: false;
+                key-pressed(event) => {
+                    if event.text == " " || event.text == "\n" { root.current = index; return accept; }
+                    if event.text == Key.RightArrow && root.labels.length > 0 { root.current = mod(root.current + 1, root.labels.length); return accept; }
+                    if event.text == Key.LeftArrow && root.labels.length > 0 { root.current = mod(root.current + root.labels.length - 1, root.labels.length); return accept; }
+                    return reject;
+                }
+            }
+        }
+    }
+}
+
 export component Toggle inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
     in property <string> label;
     callback toggled;
-    width: 44px; height: 26px;
-    background: root.checked ? #557260 : #253340;
+    width: 44px; height: 24px;
+    background: root.checked ? #148e88 : #14242c;
     animate background { duration: UiMotion.state; easing: ease-out; }
-    border-radius: 13px; border-width: 1px;
-    border-color: focus.has-focus ? Theme.blue : root.checked ? Theme.gold : Theme.stroke;
+    border-radius: 12px; border-width: 1px;
+    border-color: focus.has-focus ? Theme.blue : root.checked ? Theme.blue : Theme.gold-dim;
     opacity: root.enabled ? 1 : 0.45;
     accessible-role: checkbox; accessible-label: root.label; accessible-checked: root.checked;
     forward-focus: focus;
-    Rectangle { x: root.checked ? 22px : 4px; y: 4px; width: 18px; height: 18px; border-radius: 9px; background: root.checked ? Theme.ivory : Theme.muted;
+    Rectangle { x: root.checked ? 22px : 3px; y: 3px; width: 18px; height: 18px; border-radius: 9px; background: root.checked ? #ffffff : #9aa4b2;
         animate x { duration: UiMotion.state; easing: ease-out; }
     }
     TouchArea { enabled: root.enabled; clicked => { focus.focus(); root.toggled(); } }
     focus := FocusScope { focus-on-click: false; enabled: root.enabled; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.toggled(); return accept; } return reject; } }
 }
-// The indicator follows a user's selection; panel content remains immediate.
+
 export component Tabs inherits Rectangle {
     in property <[string]> labels;
     in-out property <int> current: 0;
@@ -190,64 +428,89 @@ export component Tabs inherits Rectangle {
     changed motion => { if !root.motion { root.position = root.current; } }
     animate position { duration: UiMotion.selection; easing: cubic-bezier(0.16, 1, 0.3, 1); }
     private property <length> cell: root.width / max(1, root.labels.length);
-    height: 42px;
-    background: Theme.surface;
-    border-width: 1px; border-color: Theme.stroke; border-radius: 7px;
-    HorizontalLayout { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 4px; spacing: 0px;
+    height: 38px;
+    background: #08141a;
+    border-width: 1px; border-color: Theme.gold-dim; border-radius: 3px;
+    HorizontalLayout { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; spacing: 2px;
         for title[index] in root.labels: Action {
             label: title; quiet: true; min-width: 0px; selected: root.current == index;
             clicked => { root.current = index; }
         }
     }
-    indicator := Rectangle { x: root.position * root.cell + 10px; y: parent.height - 3px;
-        width: max(0px, root.cell - 20px); height: 2px; background: Theme.gold;
+    indicator := Rectangle { x: root.position * root.cell + 12px; y: parent.height - 2px;
+        width: max(0px, root.cell - 24px); height: 2px; background: Theme.blue;
     }
 }
+
 export component Panel inherits Rectangle {
     in property <float> entrance: 1;
     in property <int> entrance-group: 0;
     opacity: UiMotion.reveal(root.entrance, root.entrance-group);
-    background: Theme.surface; border-width: 1px; border-color: Theme.stroke; border-radius: 8px;
+    background: @linear-gradient(180deg, #0f2129, #09161c);
+    border-width: 1px; border-color: #5e4722; border-radius: 3px;
+    Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 1px; background: #c89b3c20; }
     @children
 }
-export component SectionTitle inherits Label { color: Theme.ivory; font-size: 15px; font-weight: 600; }
+
+export component SectionTitle inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 13.5px;
+    height: 24px;
+    width: title-label.preferred-width + 16px;
+    Image { x: 0px; y: (parent.height - 7px) / 2; width: 7px; height: 7px; source: @image-url("assets/diamond.svg"); colorize: Theme.gold; }
+    title-label := Label { x: 14px; y: 0px; width: max(self.preferred-width, parent.width - 14px); height: parent.height; text: root.text; color: Theme.gold-bright; font-size: root.font-size; font-weight: 700; letter-spacing: 1.4px; }
+}
+
 export component Navigation inherits Rectangle {
     in property <bool> enabled: true;
+    in property <bool> collapsed: false;
     in property <image> icon;
     in property <string> label;
     in property <bool> selected;
     callback clicked;
-    height: 55px;
-    background: root.selected ? @linear-gradient(90deg, #263234, #0f1c29) : touch.has-hover ? #132635 : transparent;
-    border-width: 1px; border-color: focus.has-focus ? Theme.blue : root.selected ? #75613c : transparent;
+    height: 44px;
+    border-radius: 3px;
+    background: root.selected ? @linear-gradient(90deg, #28d4c528, #28d4c505) : touch.has-hover ? #11242d : transparent;
+    border-width: 1px; border-color: focus.has-focus ? Theme.blue : root.selected ? Theme.gold-deep : transparent;
     animate background { duration: UiMotion.selection; easing: ease-out; }
     animate border-color { duration: focus.has-focus ? 0ms : UiMotion.selection; easing: ease-out; }
     accessible-role: button; accessible-label: root.label; forward-focus: focus;
-    Rectangle { x: 0px; width: 3px; y: 13px; height: parent.height - 26px; background: Theme.gold; opacity: root.selected ? 1 : 0;
+    Rectangle { x: 0px; width: 3px; y: 7px; height: parent.height - 14px; background: Theme.blue; opacity: root.selected ? 1 : 0;
         animate opacity { duration: UiMotion.selection; easing: ease-out; }
     }
-    Image { x: 13px; y: 15px; width: 25px; height: 25px; source: root.icon; image-fit: contain; opacity: root.selected ? 1 : 0.7;
+    Image {
+        x: root.collapsed ? (parent.width - 20px) / 2 : 14px;
+        y: (parent.height - 20px) / 2; width: 20px; height: 20px;
+        source: root.icon; image-fit: contain;
+        colorize: root.selected ? Theme.gold : touch.has-hover ? Theme.gold-bright : Theme.muted;
+        opacity: root.selected ? 1 : 0.85;
         animate opacity { duration: UiMotion.selection; easing: ease-out; }
     }
-    Label { y: 0px; x: 51px; width: parent.width - 56px; height: parent.height; text: root.label; color: root.selected ? #e8ce96 : Theme.muted; font-size: 13px;
+    if !root.collapsed: Label {
+        y: 0px; x: 44px; width: parent.width - 50px; height: parent.height;
+        text: root.label; color: root.selected ? Theme.gold-bright : Theme.muted;
+        font-size: 13px; font-weight: root.selected ? 600 : 500; letter-spacing: 0.6px;
         animate color { duration: UiMotion.selection; easing: ease-out; }
     }
     touch := TouchArea { x: 0px; y: 0px; enabled: root.enabled; clicked => { focus.focus(); root.clicked(); } }
     focus := FocusScope { focus-on-click: false; enabled: root.enabled; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.clicked(); return accept; } return reject; } }
 }
+
 export component Module inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <string> value;
     in property <string> detail;
     in property <color> tone: Theme.blue;
-    background: Theme.surface; border-width: 1px; border-color: Theme.stroke; border-radius: 8px;
-    Image { x: 15px; y: 15px; width: 21px; height: 21px; source: root.icon; image-fit: contain; opacity: 0.7; }
-    Label { x: 46px; y: 15px; width: parent.width - 62px; height: 20px; text: root.label; color: Theme.muted; font-size: 12px; }
-    Rectangle { x: 16px; y: 55px; width: 5px; height: 5px; border-radius: 3px; background: root.tone; }
-    Label { x: 30px; y: 44px; width: parent.width - 45px; height: 26px; text: root.value; color: root.tone; font-size: 13px; font-weight: 600; }
-    if root.detail != "": Label { x: 16px; y: 77px; width: parent.width - 32px; height: 34px; text: root.detail; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+    background: @linear-gradient(180deg, #0f2129, #09161c);
+    border-width: 1px; border-color: #4d3c1e; border-radius: 3px;
+    Image { x: 14px; y: 14px; width: 16px; height: 16px; source: root.icon; image-fit: contain; colorize: Theme.gold; opacity: 0.9; }
+    Label { x: 38px; y: 12px; width: parent.width - 50px; height: 20px; text: root.label; color: Theme.muted; font-size: 11.5px; }
+    Rectangle { x: 14px; y: 48px; width: 6px; height: 6px; border-radius: 3px; background: root.tone; }
+    Label { x: 27px; y: 38px; width: parent.width - 39px; height: 26px; text: root.value; color: Theme.gold-bright; font-size: 14px; font-weight: 700; }
+    if root.detail != "": Label { x: 14px; y: 68px; width: parent.width - 28px; height: 32px; text: root.detail; color: Theme.muted; font-size: 11.5px; wrap: word-wrap; }
 }
+
 export component Disclosure inherits Panel {
     in property <string> label;
     in property <string> detail;
@@ -259,25 +522,26 @@ export component Disclosure inherits Panel {
     changed expanded => { root.turn = root.expanded ? 1 : 0; }
     changed motion => { if !root.motion { root.turn = root.expanded ? 1 : 0; } }
     animate turn { duration: UiMotion.state; easing: ease-out; }
-    height: root.expanded ? 114px : 46px;
+    height: root.expanded ? 110px : 44px;
     accessible-role: button; accessible-label: root.label; forward-focus: focus;
-    Label { y: 0px; x: 20px; height: 46px; width: parent.width - 66px; text: root.label; color: #bdad88; }
-    Image { x: parent.width - 38px; y: 15px; width: 16px; height: 16px; source: @image-url("assets/chevron-down.svg"); colorize: Theme.gold;
+    Label { y: 0px; x: 18px; height: 44px; width: parent.width - 62px; text: root.label; color: Theme.gold-bright; font-weight: 600; }
+    Image { x: parent.width - 34px; y: 14px; width: 16px; height: 16px; source: @image-url("assets/chevron-down.svg"); colorize: Theme.gold;
         rotation-angle: root.turn * 180deg;
     }
-    if root.expanded: Label { x: 20px; y: 46px; width: parent.width - 40px; height: 60px; text: root.detail; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
-    TouchArea { x: 0px; y: 0px; height: 46px; clicked => { focus.focus(); root.expanded = !root.expanded; } }
+    if root.expanded: Label { x: 18px; y: 44px; width: parent.width - 36px; height: 58px; text: root.detail; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
+    TouchArea { x: 0px; y: 0px; height: 44px; clicked => { focus.focus(); root.expanded = !root.expanded; } }
     focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.expanded = !root.expanded; return accept; } return reject; } }
-    if focus.has-focus: Rectangle { x: 0px; y: 0px; background: transparent; border-width: 1px; border-color: Theme.blue; height: 46px; }
+    if focus.has-focus: Rectangle { x: 0px; y: 0px; background: transparent; border-width: 1px; border-color: Theme.blue; border-radius: 3px; height: 44px; }
 }
+
 export component Scrollbar inherits Rectangle {
     in property <length> content-height;
     in-out property <length> offset;
     private property <length> maximum: max(0px, root.content-height - root.height);
     private property <length> thumb-height: max(28px, root.height * root.height / max(1px, root.content-height));
-    width: 12px;
+    width: 10px;
     visible: root.maximum > 0px;
-    Rectangle { x: 4px; y: clamp(-root.offset / max(1px, root.maximum), 0, 1) * (root.height - root.thumb-height); width: 5px; height: root.thumb-height; border-radius: 2px; background: touch.has-hover ? Theme.gold : #635638; }
+    Rectangle { x: 3px; y: clamp(-root.offset / max(1px, root.maximum), 0, 1) * (root.height - root.thumb-height); width: 4px; height: root.thumb-height; border-radius: 2px; background: touch.has-hover ? Theme.gold : #3b4a5e; }
     touch := TouchArea {
         private property <length> start-offset;
         pointer-event(event) => { if event.kind == PointerEventKind.down { self.start-offset = root.offset; } }
@@ -286,18 +550,18 @@ export component Scrollbar inherits Rectangle {
     }
 }
 
-// A reserved footer avoids moving content when feedback arrives. Long errors stay scrollable.
 export component NoticeBar inherits Rectangle {
     in property <string> message;
     in property <bool> enabled: true;
     callback dismissed;
-    height: 52px; background: #102431; border-width: 1px; border-color: #385361; border-radius: 6px;
-    Image { x: 12px; y: 18px; width: 16px; height: 16px; source: @image-url("assets/info.svg"); colorize: Theme.blue; }
+    height: 48px; background: #0b1c23; border-width: 1px; border-color: Theme.gold-dim; border-radius: 3px;
+    Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: Theme.blue; }
+    Image { x: 14px; y: 16px; width: 16px; height: 16px; source: @image-url("assets/info.svg"); colorize: Theme.blue; }
     changed message => { notice-scroll.viewport-y = 0px; }
-    notice-scroll := Flickable { x: 38px; y: 7px; width: parent.width - 90px; height: 38px;
+    notice-scroll := Flickable { x: 40px; y: 6px; width: parent.width - 90px; height: 36px;
         viewport-width: self.width; viewport-height: max(self.height, message-text.preferred-height);
-        message-text := Text { width: notice-scroll.width; height: self.preferred-height; text: root.message; color: #d4e2e9; font-size: 12px; wrap: word-wrap; }
+        message-text := Text { width: notice-scroll.width; height: self.preferred-height; text: root.message; color: Theme.ivory; font-size: 12px; wrap: word-wrap; }
     }
-    Scrollbar { x: parent.width - 52px; y: 7px; height: 38px; content-height: notice-scroll.viewport-height; offset <=> notice-scroll.viewport-y; }
-    Action { x: parent.width - 40px; y: 9px; width: 32px; min-width: 0px; height: 32px; quiet: true; icon-only: true; icon: @image-url("assets/x.svg"); description: "关闭操作反馈"; enabled: root.enabled; clicked => { root.dismissed(); } }
+    Scrollbar { x: parent.width - 48px; y: 6px; height: 36px; content-height: notice-scroll.viewport-height; offset <=> notice-scroll.viewport-y; }
+    Action { x: parent.width - 38px; y: 7px; width: 32px; min-width: 0px; height: 32px; quiet: true; icon-only: true; icon: @image-url("assets/x.svg"); description: "关闭操作反馈"; enabled: root.enabled; clicked => { root.dismissed(); } }
 }

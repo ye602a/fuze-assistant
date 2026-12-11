@@ -267,6 +267,11 @@ impl Publisher {
         self.clear();
         self.selection_cycle = self.selection_cycle.saturating_add(1);
     }
+    /// Advance to a fresh selection round when a chained offer arrives on the same frame
+    /// as the previous pick confirmation, so prior manual dismissal cannot block the new round.
+    pub fn advance_cycle(&mut self) {
+        self.selection_cycle = self.selection_cycle.saturating_add(1);
+    }
     pub fn current(&self) -> Option<Arc<Frame>> {
         self.current.clone()
     }

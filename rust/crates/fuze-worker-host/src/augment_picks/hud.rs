@@ -29,7 +29,7 @@ const CARD_MATCH: f32 = 0.74;
 const SAME_ICON: f32 = 0.78;
 const MARKER_MATCH: f32 = 0.82;
 
-pub(super) struct Offer {
+pub(crate) struct Offer {
     inventory: Inventory,
     cards: CardSlots<Option<Shape>>,
 }
@@ -41,16 +41,18 @@ impl Offer {
             .or_else(|| Inventory::read(pixels))?;
         let (w, h) = pixels.screen;
         let regions = titles::regions_for(w, h, layout).ok()?;
+        let (origin_x, ui_w, ui_h) = titles::ui_viewport(w, h);
+        let origin_y = (f64::from(h) - ui_h) / 2.;
         let cards = CardSlots::from_fn(layout, |i| {
             let center = match layout {
-                Layout::Three => w as f32 * (0.309 + 0.191 * i as f32),
+                Layout::Three => (origin_x + ui_w * (0.309 + 0.191 * i as f64)) as f32,
                 Layout::Four => regions[i].x as f32 + regions[i].width as f32 / 2.,
             };
             glyph(
                 pixels.cards,
                 center,
-                h as f32 * 0.286,
-                h as f32 * 0.116,
+                (origin_y + ui_h * 0.286) as f32,
+                (ui_h * 0.116) as f32,
                 true,
             )
         });

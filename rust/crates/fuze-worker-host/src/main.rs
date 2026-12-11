@@ -87,6 +87,7 @@ fn lifecycle() -> Result<()> {
             height: 1,
             layout: fuze_contract::Layout::Three,
             pixels: vec![0; 12],
+            icons: None,
         };
         let result = child.run(req, Duration::from_millis(250));
         let expected = if mode == "ok" {
@@ -127,6 +128,7 @@ fn lifecycle() -> Result<()> {
         height: 1,
         layout: fuze_contract::Layout::Three,
         pixels: vec![0; 12],
+        icons: None,
     };
     for mode in ["recover", "crash", "startup-crash", "inference-error"] {
         let mut supervisor = Supervisor::start(
@@ -335,9 +337,21 @@ fn fixtures(args: &[String], wgc: bool) -> Result<()> {
                     uploaded.as_ref().ok_or("fixture-texture")?,
                     fuze_contract::Layout::Three,
                 )?;
-                pipeline
-                    .recognize(FrameKey { epoch: 1, sequence }, &atlas)?
-                    .ok_or("session-job-rejected")?
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if let Some(d) = pipeline.recognize(FrameKey { epoch: 1, sequence }, &atlas)? {
+                        break d;
+                    }
+                    if Instant::now() > deadline {
+                        return Err("session-job-rejected".into());
+                    }
+                    // `wake_at()` can wake early for retention expiry before the next
+                    // level-gate capture slot is due; wait cleanly for `session.begin`.
+                    let wait = pipeline
+                        .wake_at()
+                        .map_or(10, |wake| wake.saturating_sub(pipeline.now()).clamp(1, 25));
+                    std::thread::sleep(Duration::from_millis(wait));
+                }
             };
             let actual: Vec<Option<u32>> = delivery
                 .snapshot

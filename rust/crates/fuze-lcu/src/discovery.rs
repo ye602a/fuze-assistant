@@ -156,6 +156,25 @@ pub(crate) fn with_directory_fallback<T>(
         }
     }
 }
+fn process_image_path(process: HANDLE) -> Option<PathBuf> {
+    let mut path = [0u16; 1024];
+    let mut length = path.len() as u32;
+    unsafe {
+        if QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) != 0 {
+            return Some(PathBuf::from(String::from_utf16_lossy(
+                &path[..length as usize],
+            )));
+        }
+        if GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        let mut path = vec![0u16; 32768];
+        length = path.len() as u32;
+        (QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) != 0)
+            .then(|| PathBuf::from(String::from_utf16_lossy(&path[..length as usize])))
+    }
+}
+
 fn discover_command() -> Result<Option<Candidate>> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -188,12 +207,7 @@ fn discover_command() -> Result<Option<Candidate>> {
                     denied = true;
                 } else {
                     let process = Handle(p);
-                    let mut path = vec![0u16; 32768];
-                    let mut length = path.len() as u32;
-                    let readable =
-                        QueryFullProcessImageNameW(p, 0, path.as_mut_ptr(), &mut length) != 0;
-                    let image = readable
-                        .then(|| PathBuf::from(String::from_utf16_lossy(&path[..length as usize])));
+                    let image = process_image_path(p);
                     if image.is_none() {
                         denied = true;
                     }
@@ -283,13 +297,7 @@ fn discover_lockfile() -> Result<Option<Candidate>> {
                     denied = true;
                 } else {
                     let process = Handle(process);
-                    let mut path = vec![0u16; 32768];
-                    let mut length = path.len() as u32;
-                    let readable =
-                        QueryFullProcessImageNameW(process.0, 0, path.as_mut_ptr(), &mut length)
-                            != 0;
-                    let image = readable
-                        .then(|| PathBuf::from(String::from_utf16_lossy(&path[..length as usize])));
+                    let image = process_image_path(process.0);
                     if image.is_none() {
                         denied = true;
                     }
@@ -353,15 +361,41 @@ struct Connected {
     process: Watch,
     pid: u32,
     client: ReadOnlyClient,
+    locale: LocaleCache,
     root: PathBuf,
+}
+#[derive(Default)]
+struct LocaleCache {
+    value: Option<crate::locale::Locale>,
+    refresh_at: u64,
+}
+
+impl LocaleCache {
+    fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
+    fn refresh(
+        &mut self,
+        now: u64,
+        polling: bool,
+        read: impl FnOnce() -> Option<crate::locale::Locale>,
+    ) {
+        if now >= self.refresh_at && (self.value.is_none() || polling) {
+            self.value = read();
+            self.refresh_at = now.saturating_add(if self.value.is_some() { 30_000 } else { 5_000 });
+        }
+    }
 }
 /// Own this on a dedicated control/IO thread. `poll` is synchronous, bounded per WinHTTP
 /// operation, not hard-cancellable. Caller schedules `wake_at`; no UI/OCR thread invocation.
 pub struct AutoClient {
     manual: Option<PathBuf>,
-    locale: Option<crate::locale::Locale>,
     dirty: bool,
+    dirty_full: bool,
+    dirty_champ_select: bool,
     last_read: u64,
+    last_full_read: u64,
     verified_at: Option<Instant>,
     connection: Option<Connected>,
     retry: Reconnect,
@@ -372,9 +406,11 @@ impl Default for AutoClient {
     fn default() -> Self {
         Self {
             manual: None,
-            locale: None,
             dirty: false,
+            dirty_full: false,
+            dirty_champ_select: false,
             last_read: 0,
+            last_full_read: 0,
             verified_at: None,
             connection: None,
             retry: Reconnect::default(),
@@ -398,6 +434,36 @@ impl AutoClient {
             return Err("journal-context-changed");
         }
         Ok(result)
+    }
+    /// Read-only confirmation after a swap POST was already accepted by LCU:
+    /// checks whether ownership landed or the target left the bench without sending another POST.
+    pub fn check_bench_grab(&self, game: u64, hero: u32) -> Result<crate::bench::Attempt> {
+        let c = self.connection.as_ref().ok_or(Error::Discovery)?;
+        if !c.process.alive() {
+            return Err(Error::Discovery);
+        }
+        let phase = c.client.phase(c.pid)?;
+        if phase == fuze_runtime::session::Phase::Disconnected {
+            return Ok(crate::bench::Attempt::Retry);
+        }
+        if phase != fuze_runtime::session::Phase::ChampSelect {
+            return Ok(crate::bench::Attempt::Stop);
+        }
+        let (current_game, own, lobby) = c.client.current_bench(c.pid)?;
+        if current_game == 0 {
+            return Ok(crate::bench::Attempt::Retry);
+        }
+        if current_game != game {
+            return Ok(crate::bench::Attempt::Stop);
+        }
+        if own == Some(hero) {
+            return Ok(crate::bench::Attempt::Acquired);
+        }
+        match lobby {
+            Some(l) if l.offers(game, hero) => Ok(crate::bench::Attempt::Retry),
+            Some(_) => Ok(crate::bench::Attempt::Stop),
+            None => Ok(crate::bench::Attempt::Retry),
+        }
     }
     /// Run on the existing LCU worker. Re-read the phase and bench before each POST to the verified lobby.
     pub fn grab_bench(
@@ -441,7 +507,7 @@ impl AutoClient {
         self.verified_at
     }
     pub fn locale(&self) -> Option<crate::locale::Locale> {
-        self.locale
+        self.connection.as_ref().and_then(|c| c.locale.value)
     }
     pub fn event_observed(&self) -> bool {
         self.connection
@@ -462,7 +528,6 @@ impl AutoClient {
         self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
     pub fn pause(&mut self) {
-        self.locale = None;
         self.context = None;
         self.verified_at = None;
         self.connection = None;
@@ -475,27 +540,47 @@ impl AutoClient {
         let now = self.now_ms();
         if let Some(connection) = &mut self.connection {
             if let Some(socket) = &mut connection.socket {
-                match socket.poll() {
-                    Ok(dirty) => self.dirty |= dirty,
+                let events = socket.poll();
+                if socket.take_locale_changed() {
+                    connection.locale.invalidate();
+                    self.dirty = true;
+                    self.dirty_full = true;
+                }
+                match events {
+                    Ok(dirty) => {
+                        if dirty {
+                            self.dirty = true;
+                            if socket.take_full_dirty() {
+                                self.dirty_full = true;
+                            }
+                            if socket.take_champ_select_dirty() {
+                                self.dirty_champ_select = true;
+                            }
+                        }
+                    }
                     Err(_) => {
                         connection.socket = None;
+                        connection.locale.invalidate();
                         connection.socket_retry = now.saturating_add(30000);
                         self.dirty = true;
+                        self.dirty_full = true;
                     }
                 }
             }
         }
         if self.dirty {
             self.retry
-                .refresh_at(now.max(self.last_read.saturating_add(100)));
+                .refresh_at(now.max(self.last_read.saturating_add(25)));
         }
         if !self.retry.due(self.now_ms()) {
             return self.retry.state();
         }
-        self.context = None;
+        let previous_context = self.context.take();
         self.verified_at = None;
-        self.locale = None;
+        let champ_select_only = self.dirty_champ_select && !self.dirty_full;
         self.dirty = false;
+        self.dirty_full = false;
+        self.dirty_champ_select = false;
         let result = (|| {
             if let Some(c) = &self.connection {
                 // Without a retained handle, do not retain credentials across polls.
@@ -504,6 +589,7 @@ impl AutoClient {
                     self.connection = None;
                 }
             }
+            let mut reconnected = false;
             if self.connection.is_none() {
                 let Some(c) = discover(self.manual.as_deref())? else {
                     return Ok(None);
@@ -515,15 +601,48 @@ impl AutoClient {
                     process: c.process,
                     pid: c.pid,
                     client: ReadOnlyClient::new(c.credentials)?,
+                    locale: LocaleCache::default(),
                     root: c.root,
                 });
+                reconnected = true;
             }
             let now = self.now_ms();
             let c = self.connection.as_mut().ok_or(Error::Discovery)?;
-            let mut context = c.client.context(c.pid)?;
-            if let Some(lobby) = context.bench_lobby.as_mut() {
-                // Lockfile auth can belong to LeagueClient.exe; its UX child owns the window.
-                if c.ux_pid.is_none() {
+            let mut did_full_read = false;
+            let mut context = if !reconnected
+                && champ_select_only
+                && now.saturating_sub(self.last_full_read) < 1000
+                && previous_context.is_some_and(|prev| {
+                    prev.phase == fuze_runtime::session::Phase::ChampSelect && prev.supported
+                }) {
+                let prev = previous_context.unwrap();
+                match c.client.refresh_champ_select(c.pid, &prev) {
+                    Ok(ctx) => ctx,
+                    Err(_) => {
+                        did_full_read = true;
+                        c.client.context(c.pid)?
+                    }
+                }
+            } else {
+                did_full_read = true;
+                c.client.context(c.pid)?
+            };
+            if did_full_read {
+                self.last_full_read = now;
+            }
+            if context.phase == fuze_runtime::session::Phase::ChampSelect {
+                let ux_alive = c.ux_pid.is_some_and(|pid| unsafe {
+                    let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                    if h.is_null() {
+                        false
+                    } else {
+                        let guard = Handle(h);
+                        WaitForSingleObject(guard.0, 0) == WAIT_TIMEOUT
+                    }
+                });
+                if !ux_alive {
+                    // Lockfile auth can belong to LeagueClient.exe; its UX child owns the window.
+                    // Re-resolve if the UX child process restarted mid-session.
                     c.ux_pid = crate::process_watch::observations(false)
                         .ok()
                         .and_then(|rows| {
@@ -535,19 +654,28 @@ impl AutoClient {
                             matches.next().is_none().then_some(pid)
                         });
                 }
+            }
+            if let Some(lobby) = context.bench_lobby.as_mut() {
                 lobby.ux_pid = c.ux_pid.unwrap_or(0);
             }
-            let locale = c.client.locale(c.pid).ok();
+            if c.socket.is_none() && now >= c.socket_retry {
+                c.socket = c.client.websocket().ok();
+                c.socket_retry = now.saturating_add(30_000);
+                if c.socket.is_some() {
+                    c.locale.invalidate();
+                }
+            }
+            let polling = !c
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.event_observed);
+            c.locale
+                .refresh(now, polling, || c.client.locale(c.pid).ok());
             if !c.process.alive() {
                 return Err(Error::Discovery);
             }
             self.context = Some(context);
             self.verified_at = Some(Instant::now());
-            self.locale = locale;
-            if c.socket.is_none() && now >= c.socket_retry {
-                c.socket = c.client.websocket().ok();
-                c.socket_retry = now.saturating_add(30000);
-            }
             Ok(Some(context.phase))
         })();
         if result.is_err() {
@@ -556,8 +684,38 @@ impl AutoClient {
         self.retry.finish(result, self.now_ms());
         self.last_read = self.now_ms();
         if self.event_observed() && matches!(self.retry.state(), State::Connected(_)) {
-            self.retry.refresh_at(self.last_read.saturating_add(5000));
+            let cap = if matches!(
+                self.retry.state(),
+                State::Connected(fuze_runtime::session::Phase::ChampSelect)
+            ) {
+                1000
+            } else {
+                5000
+            };
+            self.retry.refresh_at(self.last_read.saturating_add(cap));
         }
         self.retry.state()
+    }
+}
+
+#[cfg(test)]
+mod locale_cache_tests {
+    use super::*;
+    use crate::locale::Locale;
+
+    #[test]
+    fn polling_refreshes_infrequently_and_socket_transitions_invalidate_immediately() {
+        let mut locale = LocaleCache::default();
+        locale.refresh(0, true, || Some(Locale::ZhCn));
+        locale.refresh(29_999, true, || panic!("refreshed too soon"));
+        assert_eq!(locale.value, Some(Locale::ZhCn));
+        locale.refresh(30_000, true, || Some(Locale::EnUs));
+        assert_eq!(locale.value, Some(Locale::EnUs));
+        locale.refresh(60_000, false, || panic!("healthy socket uses its events"));
+        locale.invalidate(); // Socket disconnected.
+        locale.refresh(60_001, true, || Some(Locale::ZhCn));
+        locale.invalidate(); // Socket reconnected.
+        locale.refresh(60_002, false, || Some(Locale::ZhTw));
+        assert_eq!(locale.value, Some(Locale::ZhTw));
     }
 }

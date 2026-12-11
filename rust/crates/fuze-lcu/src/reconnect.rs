@@ -54,7 +54,11 @@ impl Reconnect {
             Ok(Some(phase)) if phase != Phase::Disconnected => {
                 self.failures = 0;
                 self.state = State::Connected(phase);
-                2000
+                if phase == Phase::ChampSelect {
+                    350
+                } else {
+                    2000
+                }
             }
             Ok(_) => {
                 self.failures = 0;

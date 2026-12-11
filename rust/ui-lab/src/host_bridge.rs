@@ -6,7 +6,16 @@ use fuze_worker_host::{
     preferences::Preferences,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
-use std::{cell::RefCell, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    path::Path,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 pub struct Binding {
     pub session: Rc<Session>,
@@ -68,7 +77,7 @@ fn notice(ui: &Workbench, result: Result<(), &'static str>) {
         );
     }
 }
-/// A queued operation is not a successful operation. Completion comes from the host poll.
+/// A queued operation is not a successful operation. Completion comes from the host snapshot.
 pub(crate) fn submitted(ui: &Workbench, result: Result<(), &'static str>, action: &str) {
     if result.is_ok() {
         let state = ui.global::<HostState>();
@@ -94,62 +103,67 @@ fn rows(p: &Preferences) -> ModelRc<PreferenceRow> {
         (
             "automatic",
             "自动识别强化符文",
-            "进入对局后自动识别。",
+            "进入海克斯大乱斗后自动开启识别。",
             p.automatic,
         ),
         (
             "level_gate",
-            "节能识别",
-            "等待强化期间降低检测频率。",
+            "节能识别模式",
+            "非选卡等级降低截屏频率以节省开销。",
             p.level_gate,
         ),
         (
             "augment_overlay",
-            "顶部三卡推荐",
-            "强化选择时显示三张卡的参考。",
+            "顶部三卡皇冠",
+            "选海克斯时在卡面正上方悬浮评分、本命爽局与克制提示。",
             p.augment_overlay,
         ),
         (
             "augment_side_panel",
             "局内海克斯侧栏",
-            "查看当前英雄的强化符文池。",
+            "局内展示当前英雄符文池与敌方阵容感知。",
             p.augment_side_panel,
         ),
         (
             "champ_select",
-            "选人英雄详情",
-            "选人时显示阵容、候选英雄与出装。",
+            "选人英雄浮窗",
+            "选人/加载时显示阵容缺口诊断、胜率与出装参考。",
             p.champ_select,
         ),
-        ("champ_topmost", "选人阶段窗口置顶", "", p.champ_topmost),
+        (
+            "champ_topmost",
+            "选人浮窗置顶",
+            "选人阶段保持浮窗置顶，避免被客户端遮挡。",
+            p.champ_topmost,
+        ),
         (
             "close_to_tray",
-            "最小化时收入托盘",
-            "关闭后最小化到任务栏。",
+            "关闭时收入托盘",
+            "点击关闭后留在后台托盘继续待命。",
             p.close_to_tray,
         ),
         (
             "icon_downloads",
-            "补充缺失图标",
-            "按需下载未缓存的图标。",
+            "按需补充缺失图标",
+            "自动拉取本地未缓存的英雄与符文图标。",
             p.icon_downloads,
         ),
         (
             "auto_item_sets",
-            "自动导入装备方案（本次运行）",
-            "选人时导入所选路线；重启后关闭，保留个人方案。",
+            "自动导入装备方案",
+            "选人确认后自动写入推荐路线；重启后关闭，保留个人方案。",
             p.auto_item_sets,
         ),
         (
             "pause_hotkey",
-            "暂停快捷键",
-            "Ctrl + Shift + F8",
+            "全局暂停热键",
+            "Ctrl + Shift + F8 快速暂停或恢复识别。",
             p.pause_hotkey,
         ),
         (
             "local_records",
             "保存本地观察记录",
-            "记录出现过的候选卡片，按账号分别保存。",
+            "按账号在本地记录出现过的候选卡片。",
             p.local_records,
         ),
     ];
@@ -303,13 +317,29 @@ pub fn attach_recovered(
     )));
     let unbound = crate::unbound_bridge::attach(ui, roots);
     let weak = ui.as_weak();
-    let session = Rc::new(Session::start_with_bench_events(
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    let wake_ui = Arc::new(move || {
+        if wake_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = wake_pending.clone();
+        if weak
+            .upgrade_in_event_loop(move |ui| {
+                // Let a publication during reconciliation schedule another wakeup.
+                pending.store(false, Ordering::Release);
+                ui.invoke_refresh_bench();
+            })
+            .is_err()
+        {
+            wake_pending.store(false, Ordering::Release);
+        }
+    });
+    let session = Rc::new(Session::start_with_events(
         config,
         offline,
         start_paused,
-        Some(std::sync::Arc::new(move || {
-            let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_refresh_bench());
-        })),
+        Some(wake_ui.clone()),
+        Some(wake_ui),
     )?);
     let diagnostics = crate::diagnostic_bridge::attach(ui, session.clone());
     let feedback =
@@ -482,65 +512,63 @@ pub fn attach_recovered(
             history(&ui, &service.snapshot().history, 0);
         }
     });
-    let previous = RefCell::new(None::<Status>);
-    if !offline {
-        let bench = RefCell::new(None);
-        let weak = ui.as_weak();
+    let mut previous = None::<Status>;
+    let mut bench = None;
+    let reconcile = Rc::new(RefCell::new({
         let service = session.clone();
-        ui.on_refresh_bench(move || {
-            if let Some(ui) = weak.upgrade() {
-                notice(
-                    &ui,
-                    crate::bench_strip::sync(&mut bench.borrow_mut(), &service),
-                );
-            }
-        });
-    }
-    let weak = ui.as_weak();
-    let service = session.clone();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(250),
-        move || {
-            let Some(ui) = weak.upgrade() else {
-                service.stop();
-                return;
-            };
+        move |ui: &Workbench| {
             // Read completion first: a completed request has published its result before this snapshot.
             let engine_busy = service.busy();
             let history_busy = service.history_busy();
             let mut next = service.snapshot();
-            // Last completed UI delivery, sampled by the existing diagnostic poll.
-            next.combo_diagnostics = if next.mode == 1 && matches!(next.connection, Some(fuze_lcu::reconnect::State::Connected(fuze_runtime::session::Phase::InProgress))) {
+            // Last completed UI delivery, sampled by diagnostics.
+            next.combo_diagnostics = if next.mode == 1
+                && matches!(
+                    next.connection,
+                    Some(fuze_lcu::reconnect::State::Connected(
+                        fuze_runtime::session::Phase::InProgress
+                    ))
+                ) {
                 popup.borrow().combo_diagnostics
-            } else { None };
-            unbound.borrow_mut().update(&ui, &next, offline);
-            diagnostics.borrow_mut().poll(&ui);
-            feedback.borrow_mut().poll(&ui, &next, offline);
-            if let Err(error) = popup.borrow_mut().placement() { notice(&ui, Err(error)); }
+            } else {
+                None
+            };
+            unbound.borrow_mut().update(ui, &next, offline);
+            diagnostics.borrow_mut().poll(ui);
+            feedback.borrow_mut().poll(ui, &next, offline);
+            if let Err(error) = popup.borrow_mut().placement() {
+                notice(ui, Err(error));
+            }
             let state = ui.global::<HostState>();
             let history_completed = state.get_history_busy() && !history_busy;
             state.set_history_busy(history_busy);
             let action = state.get_pending_action();
-            let operation_completed = !action.is_empty() && !engine_busy && match action.as_str() {
-                "pause" => next.mode == 0,
-                "resume" => next.mode == 1,
-                _ => true,
-            };
+            let operation_completed = !action.is_empty()
+                && !engine_busy
+                && match action.as_str() {
+                    "pause" => next.mode == 0,
+                    "resume" => next.mode == 1,
+                    _ => true,
+                };
             let completed = state.get_busy() && !engine_busy;
             state.set_busy(engine_busy || (!action.is_empty() && !operation_completed));
             // Also reconcile preference changes and freshness expiry when LCU is silent.
-            if !offline { ui.invoke_refresh_bench(); }
-            if previous.borrow().as_ref() == Some(&next) && !completed && !history_completed {
+            if !offline {
+                notice(ui, crate::bench_strip::sync(&mut bench, &service));
+            }
+            if previous.as_ref() == Some(&next) && !completed && !history_completed {
                 return;
             }
-            let old = previous.borrow();
-            if let Err(error)=popup.borrow_mut().update(&next){notice(&ui,Err(error));}
-            if old
-                .as_ref()
-                .is_none_or(|s| s.preferences != next.preferences || s.mode != next.mode || s.update_error != next.update_error || completed)
-            {
+            let old = &previous;
+            if let Err(error) = popup.borrow_mut().update(&next) {
+                notice(ui, Err(error));
+            }
+            if old.as_ref().is_none_or(|s| {
+                s.preferences != next.preferences
+                    || s.mode != next.mode
+                    || s.update_error != next.update_error
+                    || completed
+            }) {
                 let mut prefs = next.preferences.clone();
                 prefs.automatic = next.mode == 1;
                 state.set_preferences(rows(&prefs));
@@ -563,21 +591,34 @@ pub fn attach_recovered(
                     state.set_directory(prefs.manual_directory.into());
                 }
             }
-            if old.as_ref().is_none_or(|s| s.history != next.history) || history_completed || (operation_completed && action == "history") {
-                history(&ui, &next.history, 0);
+            if old.as_ref().is_none_or(|s| s.history != next.history)
+                || history_completed
+                || (operation_completed && action == "history")
+            {
+                history(ui, &next.history, 0);
             }
-            if history_completed && action.is_empty() { state.set_notice(state.get_history_note()); }
+            if history_completed && action.is_empty() {
+                state.set_notice(state.get_history_note());
+            }
             if operation_completed {
                 state.set_pending_action("".into());
                 let message = match action.as_str() {
-                    "pause" | "resume" if !offline && next.preferences.automatic != (action == "resume") => "识别状态已切换，但未能保存，下次启动可能恢复旧状态。",
+                    "pause" | "resume"
+                        if !offline && next.preferences.automatic != (action == "resume") =>
+                    {
+                        "识别状态已切换，但未能保存，下次启动可能恢复旧状态。"
+                    }
                     "pause" => "识别已暂停。",
                     "resume" => "自动识别已恢复。",
                     "history" => "",
                     _ if offline => "设置已在隔离会话中应用；未写入稳定版设置。",
                     _ => next.notice.unwrap_or(""),
                 };
-                state.set_notice(if action == "history" { state.get_history_note() } else { message.into() });
+                state.set_notice(if action == "history" {
+                    state.get_history_note()
+                } else {
+                    message.into()
+                });
             } else if old
                 .as_ref()
                 .is_none_or(|s| s.notice != next.notice || s.update_error != next.update_error)
@@ -598,37 +639,186 @@ pub fn attach_recovered(
             state.set_data_progress(next.data_progress.message.clone().into());
             state.set_data_completed(next.data_progress.completed as i32);
             state.set_data_total(next.data_progress.total as i32);
-            if old.as_ref().is_none_or(|s| s.available != next.available || s.data_label != next.data_label || s.recognition.reference != next.recognition.reference) {
-                let (compatibility, mismatch) = fuze_worker_host::data_update::compatibility(next.available.as_deref(), &next.recognition.reference);
+            if old.as_ref().is_none_or(|s| {
+                s.available != next.available
+                    || s.data_label != next.data_label
+                    || s.recognition.reference != next.recognition.reference
+            }) {
+                let (compatibility, mismatch) = fuze_worker_host::data_update::compatibility(
+                    next.available.as_deref(),
+                    &next.recognition.reference,
+                );
                 state.set_data_compatibility(compatibility.into());
                 state.set_data_mismatch(mismatch);
                 state.set_data_version(next.data_label.clone().into());
+                let patch_token = next
+                    .data_label
+                    .split_whitespace()
+                    .find(|tok| {
+                        tok.bytes().all(|b| b.is_ascii_digit() || b == b'.') && tok.contains('.')
+                    })
+                    .unwrap_or("—");
+                state.set_data_patch(patch_token.into());
             }
-            state.set_has_recent(
-                (offline || matches!(next.connection, Some(fuze_lcu::reconnect::State::Connected(fuze_runtime::session::Phase::InProgress))))
-                    && next.pipeline.recent.as_ref().is_some_and(|slots| slots.iter().any(|slot| matches!(slot, fuze_contract::Slot::Known { .. })))
+            state.set_has_live_overlay(next.pipeline.overlay.is_some());
+            state.set_can_show_reference(
+                offline || next.playing.is_some() || next.selection.is_some(),
             );
-            if old.as_ref().is_none_or(|s| s.pipeline.recent != next.pipeline.recent || s.pipeline.recent_tiers != next.pipeline.recent_tiers) {
-                state.set_slots(Rc::new(VecModel::from((0..next.pipeline.recent.as_ref().map_or(3, |slots| slots.len())).map(|i| {
-                    let (name, hint, known) = match next.pipeline.recent.as_ref().map(|slots| &slots[i]) {
-                        Some(fuze_contract::Slot::Known { name, .. }) => (name.clone(), next.pipeline.recent_tiers[i].map(|v| format!("梯队 T{v}")).unwrap_or_default(), true),
-                        _ => (String::new(), String::new(), false),
-                    }; crate::SlotRow { name: name.into(), hint: hint.into(), known }
-                }).collect::<Vec<_>>())).into());
+            state.set_has_recent(
+                (offline
+                    || matches!(
+                        next.connection,
+                        Some(fuze_lcu::reconnect::State::Connected(
+                            fuze_runtime::session::Phase::InProgress
+                        ))
+                    ))
+                    && (next.pipeline.overlay.is_some()
+                        || next.pipeline.recent.as_ref().is_some_and(|slots| {
+                            slots
+                                .iter()
+                                .any(|slot| matches!(slot, fuze_contract::Slot::Known { .. }))
+                        })),
+            );
+            if old.as_ref().is_none_or(|s| {
+                s.pipeline.recent != next.pipeline.recent
+                    || s.pipeline.recent_tiers != next.pipeline.recent_tiers
+                    || s.pipeline.overlay != next.pipeline.overlay
+            }) {
+                let overlay_ref = next.pipeline.overlay.as_deref();
+                let active_slots = overlay_ref
+                    .map(|f| &f.snapshot.slots)
+                    .or(next.pipeline.recent.as_deref());
+                let slot_count = active_slots.map_or(3, |slots| slots.len());
+                // Prefer the live overlay's real scored decision; never fabricate a winner
+                // when no valid score or tier evidence exists.
+                let has_scores = overlay_ref.is_some_and(|f| f.scores.iter().any(Option::is_some));
+                let best_slot = if has_scores {
+                    (0..slot_count)
+                        .filter(|&i| {
+                            matches!(
+                                active_slots.map(|s| &s[i]),
+                                Some(fuze_contract::Slot::Known { .. })
+                            )
+                        })
+                        .filter_map(|i| {
+                            let score = overlay_ref?.scores.get(i).copied().flatten()?;
+                            Some((i, score))
+                        })
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(i, _)| i)
+                } else {
+                    None
+                };
+                state.set_slots(
+                    Rc::new(VecModel::from(
+                        (0..slot_count)
+                            .map(|i| {
+                                let (name, hint, tier, known) = match active_slots
+                                    .map(|slots| &slots[i])
+                                {
+                                    Some(fuze_contract::Slot::Known { name, .. }) => {
+                                        let t_num = overlay_ref
+                                            .and_then(|f| {
+                                                f.cards
+                                                    .get(i)
+                                                    .and_then(|c| c.as_ref())
+                                                    .and_then(|c| c.tier)
+                                            })
+                                            .or_else(|| {
+                                                next.pipeline.recent_tiers.get(i).copied().flatten()
+                                            });
+                                        let tier_letter = match t_num {
+                                            Some(1) => "S",
+                                            Some(2) => "A",
+                                            Some(3) => "B",
+                                            Some(v) if v >= 4 => "C",
+                                            _ => "",
+                                        };
+                                        let hint_txt = overlay_ref
+                                            .and_then(|f| {
+                                                f.cards
+                                                    .get(i)
+                                                    .and_then(|c| c.as_ref())
+                                                    .and_then(|c| c.win)
+                                            })
+                                            .map(|w| format!("胜率 {:.1}%", w * 100.0))
+                                            .or_else(|| t_num.map(|v| format!("梯队 T{v}")))
+                                            .unwrap_or_else(|| "已识别".into());
+                                        (name.clone(), hint_txt, tier_letter.to_string(), true)
+                                    }
+                                    _ => (String::new(), String::new(), String::new(), false),
+                                };
+                                let icon_img = overlay_ref
+                                    .and_then(|f| f.cards.get(i).and_then(|c| c.as_ref()))
+                                    .filter(|c| !c.icon.is_empty())
+                                    .and_then(|c| crate::public_art::bytes(&c.icon))
+                                    .and_then(|bytes| image::load_from_memory(bytes).ok())
+                                    .map(|img| {
+                                        let rgba = img.into_rgba8();
+                                        let (w, h) = rgba.dimensions();
+                                        slint::Image::from_rgba8(slint::SharedPixelBuffer::<
+                                            slint::Rgba8Pixel,
+                                        >::clone_from_slice(
+                                            rgba.as_raw(), w, h
+                                        ))
+                                    });
+                                let has_icon = icon_img.is_some();
+                                crate::SlotRow {
+                                    name: name.into(),
+                                    hint: hint.into(),
+                                    tier: tier.into(),
+                                    preferred: known && best_slot == Some(i),
+                                    known,
+                                    icon: icon_img.unwrap_or_default(),
+                                    has_icon,
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                    .into(),
+                );
             }
-            if old.as_ref().is_none_or(|s| s.resources != next.resources || s.pipeline.analyses != next.pipeline.analyses || s.pipeline.analysis_ms != next.pipeline.analysis_ms) {
-                state.set_resources(Rc::new(VecModel::from(vec![
-                next.resources.cpu.map(|v| format!("{v:.1}%")).unwrap_or("—".into()).into(),
-                next.resources.memory_mb.map(|v| format!("{v:.0} MiB")).unwrap_or("—".into()).into(),
-                next.pipeline.analyses.to_string().into(),
-                next.pipeline.analysis_ms.map(|v| format!("{v:.0} ms")).unwrap_or("—".into()).into(),
-                ])).into());
-                state.set_sampled(next.resources.sampled.as_deref().unwrap_or("等待首次采样").into());
+            if old.as_ref().is_none_or(|s| {
+                s.resources != next.resources
+                    || s.pipeline.analyses != next.pipeline.analyses
+                    || s.pipeline.analysis_ms != next.pipeline.analysis_ms
+            }) {
+                state.set_resources(
+                    Rc::new(VecModel::from(vec![
+                        next.resources
+                            .cpu
+                            .map(|v| format!("{v:.1}%"))
+                            .unwrap_or("—".into())
+                            .into(),
+                        next.resources
+                            .memory_mb
+                            .map(|v| format!("{v:.0} MiB"))
+                            .unwrap_or("—".into())
+                            .into(),
+                        next.pipeline.analyses.to_string().into(),
+                        next.pipeline
+                            .analysis_ms
+                            .map(|v| format!("{v:.0} ms"))
+                            .unwrap_or("—".into())
+                            .into(),
+                    ]))
+                    .into(),
+                );
+                state.set_sampled(
+                    next.resources
+                        .sampled
+                        .as_deref()
+                        .unwrap_or("等待首次采样")
+                        .into(),
+                );
             }
-            if old.as_ref().is_none_or(|s| s.pipeline.level != next.pipeline.level || s.pipeline.skipped_frames != next.pipeline.skipped_frames) {
+            if old.as_ref().is_none_or(|s| {
+                s.pipeline.level != next.pipeline.level
+                    || s.pipeline.skipped_frames != next.pipeline.skipped_frames
+            }) {
                 state.set_schedule(format!("当前等级 {} · 跳过截图 {} 次\n等级不可读时恢复基础检测；等级不是实际领取轮次。",next.pipeline.level.map(|n|n.to_string()).unwrap_or("—".into()),next.pipeline.skipped_frames).into());
             }
-            let view=crate::status_view::present(&next,offline);
+            let view = crate::status_view::present(&next, offline);
             state.set_connection_value(view.connection.into());
             state.set_connection_hint(view.phase.into());
             state.set_connection_tone(view.connection_tone);
@@ -642,9 +832,31 @@ pub fn attach_recovered(
             state.set_status_active(view.busy);
             state.set_status_title(view.title.into());
             state.set_status_hint(view.hint.into());
-            ui.global::<crate::ShellState>().invoke_sync(next.preferences.pause_hotkey,next.mode==1);
-            drop(old);
-            *previous.borrow_mut() = Some(next);
+            ui.global::<crate::ShellState>()
+                .invoke_sync(next.preferences.pause_hotkey, next.mode == 1);
+            previous = Some(next);
+        }
+    }));
+    // Reuse the existing Slint callback to reach the UI-owned reconciliation closure.
+    let on_event = Rc::downgrade(&reconcile);
+    let weak = ui.as_weak();
+    ui.on_refresh_bench(move || {
+        if let (Some(ui), Some(reconcile)) = (weak.upgrade(), on_event.upgrade()) {
+            reconcile.borrow_mut()(&ui);
+        }
+    });
+    let weak = ui.as_weak();
+    let service = session.clone();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(500),
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                reconcile.borrow_mut()(&ui);
+            } else {
+                service.stop();
+            }
         },
     );
     Ok(Binding {

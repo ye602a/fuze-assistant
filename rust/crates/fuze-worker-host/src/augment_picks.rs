@@ -1,4 +1,5 @@
 use fuze_capture::pick_pixels::{PickPixels, PickProbe};
+use fuze_capture::target::ClientViewport;
 use fuze_contract::{
     selection_pixels::Evidence, titles::pick_regions, wire::TitleKind, CardSlots, Slot,
 };
@@ -7,7 +8,7 @@ use std::sync::{
     Arc, Mutex,
 };
 
-mod hud;
+pub(crate) mod hud;
 mod native;
 #[cfg(test)]
 mod tests;
@@ -43,21 +44,24 @@ pub type Owned = Arc<Vec<(u32, String)>>;
 struct Offer {
     cards: CardSlots<Option<(u32, String)>>,
     visual: Option<hud::Offer>,
+    origin: (i32, i32),
     screen: (u32, u32),
     at: u64,
 }
 impl Offer {
     fn slot(&self, x: i32, y: i32) -> Option<usize> {
+        let local_x = x.checked_sub(self.origin.0)?;
+        let local_y = y.checked_sub(self.origin.1)?;
         pick_regions(self.screen.0, self.screen.1, self.cards.layout())
             .ok()?
             .iter()
             .enumerate()
             .find(|(i, r)| {
                 self.cards[*i].is_some()
-                    && x >= r.x as i32
-                    && x < (r.x + r.width) as i32
-                    && y >= r.y as i32
-                    && y < (r.y + r.height) as i32
+                    && local_x >= r.x as i32
+                    && local_x < (r.x + r.width) as i32
+                    && local_y >= r.y as i32
+                    && local_y < (r.y + r.height) as i32
             })
             .map(|(i, _)| i)
     }
@@ -113,10 +117,22 @@ impl Tracker {
         self.diagnostics.cancelled = self.diagnostics.cancelled.saturating_add(1);
         self.diagnostics.reason = reason;
     }
+    #[cfg(test)]
     fn show(
         &mut self,
         slots: &CardSlots<Slot>,
         kind: TitleKind,
+        screen: (u32, u32),
+        at: u64,
+        visual: Option<hud::Offer>,
+    ) {
+        self.show_at(slots, kind, (0, 0), screen, at, visual);
+    }
+    fn show_at(
+        &mut self,
+        slots: &CardSlots<Slot>,
+        kind: TitleKind,
+        origin: (i32, i32),
         screen: (u32, u32),
         at: u64,
         visual: Option<hud::Offer>,
@@ -149,6 +165,7 @@ impl Tracker {
         self.offer = Some(Arc::new(Offer {
             cards,
             visual,
+            origin,
             screen,
             at,
         }));
@@ -229,13 +246,13 @@ impl Tracker {
         // A capture already in flight when the click arrived cannot confirm its result.
         self.pending.as_ref().filter(|p| at > p.at).cloned()
     }
-    fn confirm(&mut self, pending: &Arc<Pending>) {
+    fn confirm(&mut self, pending: &Arc<Pending>) -> bool {
         if self
             .pending
             .as_ref()
             .is_none_or(|live| !Arc::ptr_eq(live, pending))
         {
-            return;
+            return false;
         }
         self.pending = None;
         let card = pending.card();
@@ -245,6 +262,7 @@ impl Tracker {
             Arc::make_mut(&mut self.owned).push(card.clone());
         }
         self.diagnostics.reason = Reason::None;
+        true
     }
 }
 
@@ -258,15 +276,27 @@ pub struct Recorder {
     input: Option<native::Observer>,
     pub error: Option<&'static str>,
 }
+pub(crate) struct VisualSnapshot {
+    viewport: ClientViewport,
+    visual: Option<hud::Offer>,
+}
+
 fn now() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }
 impl Recorder {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, Tracker> {
+        self.shared.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.cancel();
+            guard
+        })
+    }
     pub fn configure(&mut self, root: std::path::PathBuf) {
         self.root = Some(root);
     }
     pub fn diagnostics(&self) -> Diagnostics {
-        let s = self.shared.lock().unwrap();
+        let s = self.lock_state();
         Diagnostics {
             owned: s.owned.len().min(u16::MAX as usize) as u16,
             observer_failed: self.error.is_some(),
@@ -274,21 +304,24 @@ impl Recorder {
         }
     }
     pub fn owned(&self) -> Owned {
-        self.shared.lock().unwrap().owned.clone()
+        self.lock_state().owned.clone()
     }
     pub fn restore(&mut self, owned: Owned) {
-        self.shared.lock().unwrap().owned = owned;
+        self.lock_state().owned = owned;
     }
     pub fn cancel(&mut self) {
-        self.shared.lock().unwrap().cancel();
+        self.lock_state().cancel();
     }
     pub fn clear_offer(&mut self) {
-        self.shared.lock().unwrap().clear_offer();
+        self.lock_state().clear_offer();
+    }
+    pub fn invalidated_at(&self) -> u64 {
+        self.lock_state().invalidated_at
     }
     pub fn probe(&self) -> PickProbe {
         if self.root.is_none() || self.error.is_some() {
             PickProbe::Off
-        } else if self.shared.lock().unwrap().pending.is_some() {
+        } else if self.lock_state().pending.is_some() {
             PickProbe::Click
         } else {
             PickProbe::Offer
@@ -297,43 +330,92 @@ impl Recorder {
     /// Finish the observed click even if closing the popup already slowed recognition.
     /// None still means paused/disconnected/faulted; this never starts recognition.
     pub fn capture_at(&self, scheduled: Option<u64>, next_capture: u64) -> Option<u64> {
-        self.shared
-            .lock()
-            .unwrap()
-            .capture_at(scheduled, next_capture, now())
+        self.lock_state().capture_at(scheduled, next_capture, now())
     }
     pub fn frame(
         &mut self,
         evidence: Option<Evidence>,
         pixels: Option<PickPixels<'_>>,
         captured: u64,
-    ) {
+    ) -> bool {
         let pending = {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = self.lock_state();
             state.lost_input(self.input_lost.load(Ordering::Acquire));
             state.frame(evidence, captured)
         };
-        let Some(pending) = pending else { return };
-        let client = self.target.as_ref().and_then(|w| w.primary_client());
-        if client.map(|(_, w, h)| (w, h)) != Some(pending.press.offer.screen) {
+        let Some(pending) = pending else {
+            return false;
+        };
+        let client = self.target.as_ref().and_then(|w| w.client_viewport());
+        if client.map(|vp| (vp.left, vp.top, vp.width, vp.height))
+            != Some((
+                pending.press.offer.origin.0,
+                pending.press.offer.origin.1,
+                pending.press.offer.screen.0,
+                pending.press.offer.screen.1,
+            ))
+        {
             self.cancel();
-            return;
+            return false;
         }
         // Keep pixel work outside the input lock. If another input cancelled
         // this attempt while we compared images, its result is now stale.
         if pixels.is_some_and(|pixels| pending.matches(pixels)) {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = self.lock_state();
             state.lost_input(self.input_lost.load(Ordering::Acquire));
-            state.confirm(&pending);
+            return state.confirm(&pending);
         }
+        false
     }
-    pub fn offer(
+    pub(crate) fn snapshot_visual(
+        &mut self,
+        layout: fuze_contract::Layout,
+        screen: (u32, u32),
+        pixels: Option<PickPixels<'_>>,
+    ) -> Option<VisualSnapshot> {
+        let root = self.root.as_ref()?;
+        if self.error.is_some() {
+            return None;
+        }
+        let at = now();
+        if self.target.as_ref().is_some_and(|w| !w.valid()) {
+            self.target = None;
+        }
+        if self.target.is_none() && at >= self.next_discovery {
+            self.next_discovery = at + 5000;
+            self.target = fuze_capture::target::discover(root).ok().flatten();
+        }
+        let viewport = self.target.as_ref()?.client_viewport()?;
+        if screen != (viewport.width, viewport.height) {
+            return None;
+        }
+        let previous = {
+            let state = self.lock_state();
+            state
+                .offer
+                .as_ref()
+                .filter(|offer| {
+                    state.hwnd == viewport.hwnd
+                        && offer.origin == (viewport.left, viewport.top)
+                        && offer.screen == screen
+                })
+                .cloned()
+        };
+        let visual = pixels.and_then(|pixels| {
+            hud::Offer::read(
+                pixels,
+                layout,
+                previous.as_ref().and_then(|offer| offer.visual.as_ref()),
+            )
+        });
+        Some(VisualSnapshot { viewport, visual })
+    }
+    pub(crate) fn offer_visual(
         &mut self,
         slots: &CardSlots<Slot>,
         kind: TitleKind,
         captured: u64,
-        screen: (u32, u32),
-        pixels: Option<PickPixels<'_>>,
+        snapshot: Option<VisualSnapshot>,
     ) {
         let at = now();
         if self.root.is_none() || self.error.is_some() || kind != TitleKind::Candidate {
@@ -342,26 +424,23 @@ impl Recorder {
         }
         if at.saturating_sub(captured) > FRESH_MS {
             self.clear_offer();
-            self.shared.lock().unwrap().diagnostics.reason = Reason::StaleOffer;
+            self.lock_state().diagnostics.reason = Reason::StaleOffer;
             return;
         }
-        if self.target.as_ref().is_some_and(|w| !w.valid()) {
-            self.target = None;
-        }
-        if self.target.is_none() && at >= self.next_discovery {
-            self.next_discovery = at + 5000;
-            self.target = self
-                .root
-                .as_ref()
-                .and_then(|r| fuze_capture::target::discover(r).ok().flatten());
-        }
-        let Some((hwnd, width, height)) = self.target.as_ref().and_then(|w| w.primary_client())
-        else {
+        let live_viewport = self.target.as_ref().and_then(|w| w.client_viewport());
+        let Some((VisualSnapshot { viewport, visual }, live)) = snapshot.zip(live_viewport) else {
             self.cancel();
-            self.shared.lock().unwrap().diagnostics.reason = Reason::WindowUnavailable;
+            self.lock_state().diagnostics.reason = Reason::WindowUnavailable;
             return;
         };
-        if screen != (width, height) {
+        // Focus can change without moving the client area. A changed window or
+        // geometry would pair the captured pixels with the wrong click regions.
+        if live
+            != (ClientViewport {
+                foreground: live.foreground,
+                ..viewport
+            })
+        {
             self.cancel();
             return;
         }
@@ -374,19 +453,17 @@ impl Recorder {
                 }
             }
         }
-        let previous = self.shared.lock().unwrap().offer.clone();
-        let previous = previous.as_ref().filter(|offer| offer.screen == screen);
-        let visual = pixels.and_then(|pixels| {
-            hud::Offer::read(
-                pixels,
-                slots.layout(),
-                previous.and_then(|offer| offer.visual.as_ref()),
-            )
-        });
-        let mut state = self.shared.lock().unwrap();
+        let mut state = self.lock_state();
         state.lost_input(self.input_lost.load(Ordering::Acquire));
-        state.hwnd = hwnd;
-        state.show(slots, kind, screen, captured, visual);
+        state.hwnd = viewport.hwnd;
+        state.show_at(
+            slots,
+            kind,
+            (viewport.left, viewport.top),
+            (viewport.width, viewport.height),
+            captured,
+            visual,
+        );
     }
     pub(crate) fn timestamp() -> u64 {
         now()

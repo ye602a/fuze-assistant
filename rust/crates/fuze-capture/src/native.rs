@@ -1,5 +1,6 @@
 //! Bounded WGC for screens, owned test windows or validated game targets, plus GPU ROI readback.
 //! No capture picker, image encoder or input simulation.
+use fuze_contract::titles::{MAX_FRAME_HEIGHT, MAX_FRAME_WIDTH};
 use std::{
     sync::mpsc::sync_channel,
     time::{Duration, Instant},
@@ -85,7 +86,7 @@ mod stream;
 pub use stream::{failure_details, FrameStatus, OwnedWindowStream};
 #[path = "duplication.rs"]
 mod duplication;
-pub use duplication::DesktopStream;
+pub use duplication::{game_client_rect, game_monitor_rect, DesktopStream};
 
 struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Apartment {
@@ -176,8 +177,8 @@ impl Device {
 }
 
 pub use fuze_contract::titles::Region;
-fn validate_regions(width: u32, height: u32, regions: &[Region]) -> Result<(u32, u32)> {
-    if width == 0 || height == 0 || width > 4096 || height > 2160 {
+pub(crate) fn validate_regions(width: u32, height: u32, regions: &[Region]) -> Result<(u32, u32)> {
+    if width == 0 || height == 0 || width > MAX_FRAME_WIDTH || height > MAX_FRAME_HEIGHT {
         return Err("frame-size".into());
     }
     let mut atlas_width = 0u32;
@@ -250,6 +251,7 @@ impl RoiReader {
                     .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
                 self.staging = staging;
                 self.size = size;
+                self.bytes.clear();
                 self.bytes.resize((size.0 * size.1 * 4) as usize, 0);
             }
             let staging = self.staging.as_ref().ok_or("staging-missing")?;
@@ -268,9 +270,11 @@ impl RoiReader {
                 x += region.width;
             }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            // Submit once, then wait briefly without blocking inside Map or busy-spinning.
+            // Submit once and retry briefly before yielding to the Windows sleep granularity.
             self.context.Flush();
-            let deadline = Instant::now() + Duration::from_millis(20);
+            let wait_started = Instant::now();
+            let spin_until = wait_started + Duration::from_micros(200);
+            let deadline = wait_started + Duration::from_millis(20);
             loop {
                 match self.context.Map(
                     staging,
@@ -281,10 +285,15 @@ impl RoiReader {
                 ) {
                     Ok(()) => break,
                     Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
-                        if Instant::now() >= deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
                             return Err(Box::new(ReadbackBusy));
                         }
-                        std::thread::sleep(Duration::from_millis(1));
+                        if now < spin_until {
+                            std::hint::spin_loop();
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -293,8 +302,7 @@ impl RoiReader {
             let stride = size.0 as usize * 4;
             let valid = !mapped.pData.is_null() && mapped.RowPitch as usize >= stride;
             if valid {
-                // Copy only initialized ROI rows; no uninitialized atlas padding is exposed.
-                self.bytes.fill(0);
+                // Copy only initialized ROI rows. Consumers read only the planned rectangles.
                 let mut x = 0usize;
                 for region in regions {
                     for y in 0..region.height as usize {
@@ -336,6 +344,15 @@ impl SelectionReader {
         active_layout: fuze_contract::Layout,
     ) -> Result<()> {
         let regions = crate::selection_frame::CaptureRegions::new(size)?;
+        self.read_regions(source, &regions, active_layout)
+    }
+
+    fn read_regions(
+        &mut self,
+        source: &ID3D11Texture2D,
+        regions: &crate::selection_frame::CaptureRegions,
+        active_layout: fuze_contract::Layout,
+    ) -> Result<()> {
         self.reader.read(source, &regions.areas)?;
         let mut offsets = [0; 8];
         for i in 1..regions.areas.len() {
@@ -343,7 +360,7 @@ impl SelectionReader {
         }
         let stride = self.reader.size.0 as usize * 4;
         let bytes = &self.reader.bytes;
-        self.frame.read(&regions, active_layout, |area, y| {
+        self.frame.read(regions, active_layout, |area, y| {
             let start = y * stride + offsets[area];
             &bytes[start..start + regions.areas[area].width as usize * 4]
         })
@@ -392,7 +409,11 @@ pub fn probe_hidden_own_window(handle: isize) -> serde_json::Value {
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
         phase.set("item_size");
         let size = item.Size()?;
-        if size.Width <= 0 || size.Height <= 0 || size.Width > 4096 || size.Height > 2160 {
+        if size.Width <= 0
+            || size.Height <= 0
+            || size.Width as u32 > MAX_FRAME_WIDTH
+            || size.Height as u32 > MAX_FRAME_HEIGHT
+        {
             return Err("item-size".into());
         }
         phase.set("frame_pool");
@@ -576,6 +597,14 @@ mod tests {
             height: 16,
         };
         assert_eq!(validate_regions(1920, 1080, &[valid; 3]).unwrap(), (48, 16));
+        let edge = Region {
+            x: 7664,
+            y: 4304,
+            ..valid
+        };
+        assert_eq!(validate_regions(7680, 4320, &[edge]).unwrap(), (16, 16));
+        assert!(validate_regions(7681, 4320, &[edge]).is_err());
+        assert!(validate_regions(7680, 4321, &[edge]).is_err());
         assert!(validate_regions(
             1920,
             1080,

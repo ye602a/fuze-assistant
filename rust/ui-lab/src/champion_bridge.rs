@@ -18,6 +18,8 @@ struct Work {
     stop: bool,
     invalidate: bool,
     reload: bool,
+    roles: Arc<HashMap<u32, Vec<String>>>,
+    enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
     reply: Option<(u64, Result<Arc<Loaded>, &'static str>, bool)>,
 }
 struct Worker {
@@ -66,6 +68,7 @@ impl Worker {
                                             version: local.version.clone(),
                                             display_version: local.display_version.clone(),
                                             detail: v.detail,
+                                            signatures: local.signatures.clone(),
                                         })
                                     })
                                     .unwrap_or_else(|_| local.clone())),
@@ -106,7 +109,15 @@ impl Worker {
                         {
                             cache = None;
                             match Cache::prepare(&roots, &expected) {
-                                Ok(next) => cache = Some(next),
+                                Ok(next) => {
+                                    let roles = next.roles();
+                                    let enemy_index = next.enemy_index();
+                                    cache = Some(next);
+                                    if let Ok(mut guard) = task.0.lock() {
+                                        guard.roles = roles;
+                                        guard.enemy_index = enemy_index;
+                                    }
+                                }
                                 Err(error) => failure = error,
                             }
                         }
@@ -128,7 +139,15 @@ impl Worker {
                         .is_some_and(|c| expected.is_empty() || c.identity() == expected)
                     {
                         match Cache::prepare(&roots, &expected) {
-                            Ok(next) => cache = Some(next),
+                            Ok(next) => {
+                                let roles = next.roles();
+                                let enemy_index = next.enemy_index();
+                                cache = Some(next);
+                                if let Ok(mut guard) = task.0.lock() {
+                                    guard.roles = roles;
+                                    guard.enemy_index = enemy_index;
+                                }
+                            }
                             Err(error) => failure = error,
                         }
                     }
@@ -208,6 +227,35 @@ impl Binding {
     pub fn automatic(&self, ui: &ChampionWindow, enabled: bool) {
         self.actions.automatic(ui, enabled);
     }
+    pub fn set_owned(&self, ui: &ChampionWindow, owned: &[(u32, String)]) {
+        let mut p = self.state.borrow_mut();
+        if p.owned.as_slice() == owned {
+            return;
+        }
+        p.owned = owned.to_vec();
+        update_synergy(ui, &p);
+    }
+    pub fn set_enemies(&self, ui: &ChampionWindow, enemies: &[String]) {
+        {
+            let mut p = self.state.borrow_mut();
+            if p.enemies.as_slice() == enemies {
+                return;
+            }
+            p.enemies = enemies.to_vec();
+        }
+        let enemy_index = self
+            ._worker
+            .shared
+            .0
+            .lock()
+            .ok()
+            .map(|s| s.enemy_index.clone())
+            .unwrap_or_default();
+        let summary = fuze_data::enemy_comp::analyze(enemies, &enemy_index)
+            .map(|profile| profile.summary)
+            .unwrap_or_default();
+        ui.set_enemy_summary(summary.into());
+    }
     /// Every changed selection snapshot replaces both models; never retain an obsolete bench.
     pub fn selection(
         &self,
@@ -234,28 +282,71 @@ impl Binding {
             ui.set_expanded_augment(-1);
             ui.set_augments(Default::default());
             ui.set_build_lines(Default::default());
+            ui.set_build_synergy_hint("".into());
+            ui.set_suggested_route(-1);
             ui.set_local_id(0);
             ui.set_inspected_games(Default::default());
             ui.set_inspected_id(0);
             ui.set_inspected_name("等待选择英雄".into());
+            ui.set_inspected_title("".into());
+            ui.set_team_summary("".into());
+            ui.set_comp_advice("".into());
+            ui.set_comp_warning(false);
+            ui.set_enemy_summary("".into());
             ui.set_inspected_icon(Default::default());
             ui.set_inspected_win("—".into());
             ui.set_inspected_pick("—".into());
             ui.set_detail_status("选人阶段已结束或连接暂不可用".into());
             return;
         };
-        let model =
-            |heroes: &[fuze_worker_host::champ_select::Hero]| -> slint::ModelRc<ChampionChoice> {
-                Rc::new(VecModel::from(
-                    heroes
-                        .iter()
-                        .map(|h| ChampionChoice {
+        let roles = self
+            ._worker
+            .shared
+            .0
+            .lock()
+            .ok()
+            .map(|s| s.roles.clone())
+            .unwrap_or_default();
+        let team_roles: Vec<Vec<String>> = view
+            .team
+            .iter()
+            .map(|h| roles.get(&h.id).cloned().unwrap_or_default())
+            .collect();
+        let advice = fuze_data::team_comp::analyze(&team_roles);
+        ui.set_comp_advice(
+            advice
+                .as_ref()
+                .map(|a| a.summary.clone())
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_comp_warning(advice.as_ref().is_some_and(|a| a.warning));
+        let model = |heroes: &[fuze_worker_host::champ_select::Hero],
+                     mark_gap: bool|
+         -> slint::ModelRc<ChampionChoice> {
+            Rc::new(VecModel::from(
+                heroes
+                    .iter()
+                    .map(|h| {
+                        let fills_gap = mark_gap
+                            && advice.as_ref().is_some_and(|a| {
+                                roles
+                                    .get(&h.id)
+                                    .is_some_and(|r| fuze_data::team_comp::fills_gap(r, a))
+                            });
+                        ChampionChoice {
                             id: h.id as i32,
                             name: h.name.clone().into(),
                             title: h.title.clone().into(),
                             win: rate(h.win),
                             pick: rate(h.pick),
                             games: h.games.map(|n| n.to_string()).unwrap_or_default().into(),
+                            win_tone: match h.win {
+                                Some(w) if w >= 0.53 => 1,
+                                Some(w) if w < 0.48 => -1,
+                                _ => 0,
+                            },
+                            fills_gap,
                             icon: self
                                 .state
                                 .borrow()
@@ -264,11 +355,12 @@ impl Binding {
                                 .cloned()
                                 .or_else(|| self.known_icons.get(&(h.id as i32)).cloned())
                                 .unwrap_or_default(),
-                        })
-                        .collect::<Vec<_>>(),
-                ))
-                .into()
-            };
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+            .into()
+        };
         {
             let mut p = self.state.borrow_mut();
             p.heroes = view
@@ -304,9 +396,16 @@ impl Binding {
             .chain(&view.bench)
             .chain(view.choices.iter().flatten())
             .any(|h| h.id as i32 == ui.get_inspected_id());
-        ui.set_team(model(&view.team));
-        ui.set_bench(model(&view.bench));
-        ui.set_choices(model(view.choices.as_deref().unwrap_or(&[])));
+        ui.set_team(model(&view.team, false));
+        let team_wins: Vec<f64> = view.team.iter().filter_map(|h| h.win).collect();
+        ui.set_team_summary(if team_wins.is_empty() {
+            "".into()
+        } else {
+            let avg = team_wins.iter().sum::<f64>() / team_wins.len() as f64;
+            format!("我方均胜率 {:.1}%", avg * 100.).into()
+        });
+        ui.set_bench(model(&view.bench, true));
+        ui.set_choices(model(view.choices.as_deref().unwrap_or(&[]), true));
         ui.set_subset_active(view.choices.is_some());
         ui.set_local_slot(view.local_slot.map(|i| i as i32).unwrap_or(-1));
         ui.set_local_id(local);
@@ -318,6 +417,7 @@ impl Binding {
             .find(|h| h.id as i32 == ui.get_inspected_id())
         {
             ui.set_inspected_name(hero.name.clone().into());
+            ui.set_inspected_title(hero.title.clone().into());
             ui.set_inspected_win(rate(hero.win));
             ui.set_inspected_pick(rate(hero.pick));
             ui.set_inspected_games(hero.games.map(|n| n.to_string()).unwrap_or_default().into());
@@ -346,6 +446,7 @@ impl Binding {
                 ui.set_detail_failed(false);
                 ui.set_inspected_games(Default::default());
                 ui.set_inspected_name("等待选择英雄".into());
+                ui.set_inspected_title("".into());
                 ui.set_inspected_icon(Default::default());
                 ui.set_inspected_win("—".into());
                 ui.set_inspected_pick("—".into());
@@ -373,6 +474,24 @@ struct Presentation {
     download: bool,
     loaded: Option<Arc<Loaded>>,
     icons: HashMap<String, slint::Image>,
+    owned: Vec<(u32, String)>,
+    enemies: Vec<String>,
+}
+fn update_synergy(ui: &ChampionWindow, p: &Presentation) {
+    let hint = p
+        .loaded
+        .as_ref()
+        .and_then(|loaded| fuze_data::build_synergy::analyze(&p.owned, &loaded.detail));
+    match hint {
+        Some(h) => {
+            ui.set_build_synergy_hint(h.summary.into());
+            ui.set_suggested_route(h.matched_route.map(|r| r as i32).unwrap_or(-1));
+        }
+        None => {
+            ui.set_build_synergy_hint("".into());
+            ui.set_suggested_route(-1);
+        }
+    }
 }
 fn request_art(ui: &ChampionWindow, p: &Presentation, art: &crate::champion_art::Binding) {
     ui.set_portraits_missing(p.heroes.iter().any(|(_, u)| !p.icons.contains_key(u)));
@@ -455,15 +574,38 @@ fn apply(ui: &ChampionWindow, p: &Presentation) {
                 .into_iter()
                 .skip(offset)
                 .take(12)
-                .map(|a| DetailRow {
-                    title: a.name.clone().into(),
-                    icon_url: a.icon.clone().into(),
-                    description: a.description_with_evidence().into(),
-                    win: rate(a.win),
-                    pick: rate(a.pick),
-                    rarity: a.rarity.map(i32::from).unwrap_or(-1),
-                    tier: a.tier.map(|v| format!("T{v}")).unwrap_or_default().into(),
-                    icon: p.icons.get(&a.icon).cloned().unwrap_or_default(),
+                .map(|a| {
+                    let sig = loaded.signatures.get(&a.id);
+                    let description = if let Some(s) = sig {
+                        format!(
+                            "✦ {} · {}\n\n{}",
+                            s.badge,
+                            s.callout,
+                            a.description_with_evidence()
+                        )
+                    } else {
+                        a.description_with_evidence()
+                    };
+                    DetailRow {
+                        title: a.name.clone().into(),
+                        icon_url: a.icon.clone().into(),
+                        description: description.into(),
+                        win: rate(a.win),
+                        pick: rate(a.pick),
+                        rarity: a.rarity.map(i32::from).unwrap_or(-1),
+                        tier: a.tier.map(|v| format!("T{v}")).unwrap_or_default().into(),
+                        tier_badge: match a.tier {
+                            Some(1) => "S",
+                            Some(2) => "A",
+                            Some(3) => "B",
+                            Some(v) if v >= 4 => "C",
+                            _ => "",
+                        }
+                        .into(),
+                        signature_badge: sig.map(|s| s.badge.clone()).unwrap_or_default().into(),
+                        signature_gem: sig.is_some_and(|s| s.hidden_gem),
+                        icon: p.icons.get(&a.icon).cloned().unwrap_or_default(),
+                    }
                 })
                 .collect::<Vec<_>>(),
         ))
@@ -526,6 +668,7 @@ fn builds(ui: &ChampionWindow, p: &Presentation) {
         })
         .collect::<Vec<_>>();
     ui.set_build_lines(Rc::new(VecModel::from(lines)).into());
+    update_synergy(ui, p);
 }
 pub fn attach(ui: &ChampionWindow, data: &Path) -> Result<Binding, &'static str> {
     attach_roots(
@@ -555,6 +698,8 @@ pub fn attach_shared(
         version: String::new(),
         download: false,
         icons: HashMap::new(),
+        owned: Vec::new(),
+        enemies: Vec::new(),
     }));
     let weak = ui.as_weak();
     let artwork_state = state.clone();
@@ -654,6 +799,7 @@ pub fn attach_shared(
                 ui.set_detail_champion(0);
                 ui.set_expanded_augment(-1);
                 ui.set_inspected_name(hero.name);
+                ui.set_inspected_title(hero.title);
                 ui.set_inspected_win(hero.win);
                 ui.set_inspected_pick(hero.pick);
                 ui.set_inspected_games(hero.games);
@@ -781,6 +927,44 @@ pub fn attach_shared(
                     );
                     current.borrow_mut().loaded = Some(loaded);
                     let p = current.borrow();
+                    if let Ok(guard) = service.shared.0.lock() {
+                        let roles = guard.roles.clone();
+                        let enemy_index = guard.enemy_index.clone();
+                        drop(guard);
+                        if !roles.is_empty() && ui.get_comp_advice().is_empty() {
+                            let team_roles: Vec<Vec<String>> = ui
+                                .get_team()
+                                .iter()
+                                .map(|h| roles.get(&(h.id as u32)).cloned().unwrap_or_default())
+                                .collect();
+                            if let Some(advice) = fuze_data::team_comp::analyze(&team_roles) {
+                                ui.set_comp_advice(advice.summary.clone().into());
+                                ui.set_comp_warning(advice.warning);
+                                let mark = |m: slint::ModelRc<ChampionChoice>| -> slint::ModelRc<ChampionChoice> {
+                                    Rc::new(VecModel::from(
+                                        m.iter()
+                                            .map(|mut h| {
+                                                h.fills_gap = roles
+                                                    .get(&(h.id as u32))
+                                                    .is_some_and(|r| fuze_data::team_comp::fills_gap(r, &advice));
+                                                h
+                                            })
+                                            .collect::<Vec<_>>(),
+                                    ))
+                                    .into()
+                                };
+                                ui.set_bench(mark(ui.get_bench()));
+                                ui.set_choices(mark(ui.get_choices()));
+                            }
+                        }
+                        if !p.enemies.is_empty() && ui.get_enemy_summary().is_empty() {
+                            if let Some(profile) =
+                                fuze_data::enemy_comp::analyze(&p.enemies, &enemy_index)
+                            {
+                                ui.set_enemy_summary(profile.summary.into());
+                            }
+                        }
+                    }
                     request_art(&ui, &p, &art_result);
                     apply(&ui, &p);
                     builds(&ui, &p);

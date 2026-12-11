@@ -44,6 +44,46 @@ struct Attempt {
     smoke_ok: bool,
 }
 
+fn relay_output(stdout: impl Read, tx: mpsc::SyncSender<String>) {
+    for line in BufReader::new(stdout.take(4096)).lines() {
+        let Ok(line) = line else { break };
+        // The updater can still hold the renderer's pipe open while it waits for us.
+        let finished = matches!(
+            line.as_str(),
+            "FUZE_RENDER_DONE"
+                | "FUZE_RENDER_GRAPHICS"
+                | "FUZE_RENDER_FAILED"
+                | "FUZE_RENDER_UPDATE_PUBLIC"
+                | "FUZE_RENDER_UPDATE_PRIVATE"
+        );
+        if tx.send(line).is_err() || finished {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_handoff_finishes_without_waiting_for_the_updaters_pipe() {
+        let (read, mut write) = std::io::pipe().unwrap();
+        let (tx, rx) = mpsc::sync_channel(16);
+        let reader = std::thread::spawn(move || relay_output(read, tx));
+        write
+            .write_all(b"FUZE_RENDER_STOPPING\nFUZE_RENDER_DONE\n")
+            .unwrap();
+        let timeout = Duration::from_secs(2);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), "FUZE_RENDER_STOPPING");
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), "FUZE_RENDER_DONE");
+        let end = rx.recv_timeout(timeout);
+        drop(write);
+        reader.join().unwrap();
+        assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+}
+
 fn attempt(
     config: &Path,
     smoke: bool,
@@ -79,14 +119,7 @@ fn attempt(
         .write_all(b"F")?;
     let stdout = owned.child.stdout.take().ok_or("desktop-session-output")?;
     let (tx, rx) = mpsc::sync_channel(16);
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stdout.take(4096)).lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    let reader = std::thread::spawn(move || relay_output(stdout, tx));
     let started = Instant::now();
     let mut state = Attempt::default();
     let mut terminal_at = None;
@@ -167,8 +200,9 @@ fn attempt(
     // Close the process job before considering a replacement or update handoff.
     drop(owned);
     drop(rx);
-    let _ = reader.join();
+    // A timed-out child may have left another writer alive. Do not wait on its pipe.
     outcome?;
+    let _ = reader.join();
     Ok(state)
 }
 

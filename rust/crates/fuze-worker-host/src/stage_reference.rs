@@ -334,6 +334,10 @@ pub struct Reply {
     pub routes: Option<Arc<fuze_data::combination_routes::Index>>,
     pub names: Arc<HashMap<u32, String>>,
     pub icons: Arc<HashMap<u32, String>>,
+    pub signatures: Arc<HashMap<u32, fuze_data::signature_augments::SignatureTag>>,
+    pub mechanisms: Option<Arc<fuze_data::mechanism_reference::Rules>>,
+    pub pool: Arc<fuze_data::reroll_ev::ChampionPool>,
+    pub enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
     pub cached: bool,
     pub issue: Option<&'static str>,
     pub serial: u64,
@@ -397,13 +401,13 @@ impl Store {
             .cloned()
     }
 
-    fn routes_for(
+    fn references_for(
         &self,
         roots: &[fuze_data::Root],
         data: &fuze_data::Prepared,
         access: Access,
         cancel: &dyn Fn() -> bool,
-    ) -> Option<Arc<fuze_data::combination_routes::Index>> {
+    ) -> Option<FullReferences> {
         let key = RoutesKey {
             dataset: data.identity(),
             source: data.source(),
@@ -411,13 +415,13 @@ impl Store {
             manifest: data.document("manifest.json")?.clone(),
         };
         let mut cache = self.routes.lock().ok()?;
-        cached_routes(
+        cached_references(
             &mut cache,
             key,
             matches!(access, Access::Prepare | Access::Refresh)
                 && self.network.load(Ordering::Acquire),
             cancel,
-            || prepare_routes(roots, data, cancel),
+            || prepare_references(roots, data, cancel),
         )
     }
 }
@@ -431,46 +435,55 @@ struct RoutesKey {
 }
 struct RoutesCache {
     key: RoutesKey,
-    /// None remembers a missing/unsupported local index for this immutable batch.
-    index: Option<Arc<fuze_data::combination_routes::Index>>,
+    /// None remembers a missing/unsupported local bundle for this immutable batch.
+    references: Option<FullReferences>,
 }
 
-fn cached_routes(
+#[derive(Clone, Default)]
+struct FullReferences {
+    routes: Option<Arc<fuze_data::combination_routes::Index>>,
+    enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
+}
+
+fn cached_references(
     cache: &mut Option<RoutesCache>,
     key: RoutesKey,
     prepare: bool,
     cancel: &dyn Fn() -> bool,
-    load: impl FnOnce() -> Option<fuze_data::combination_routes::Index>,
-) -> Option<Arc<fuze_data::combination_routes::Index>> {
+    load: impl FnOnce() -> Option<FullReferences>,
+) -> Option<FullReferences> {
     if cancel() {
         return None;
     }
     if let Some(old) = cache.as_ref().filter(|old| old.key == key) {
-        return old.index.clone();
+        return old.references.clone();
     }
     if !prepare {
         return None;
     }
-    let index = load()
-        .filter(|index| index.dataset == key.dataset)
-        .map(Arc::new);
+    let references = load().map(|mut references| {
+        references.routes = references
+            .routes
+            .filter(|index| index.dataset == key.dataset);
+        references
+    });
     if cancel() {
         return None;
     }
     *cache = Some(RoutesCache {
         key,
-        index: index.clone(),
+        references: references.clone(),
     });
-    index
+    references
 }
 
 /// Reuse the already prepared consumer identity. Only a single matching root can
 /// supply Full; incomplete roots cannot silently fall back to another source.
-fn prepare_routes(
+fn prepare_references(
     roots: &[fuze_data::Root],
     data: &fuze_data::Prepared,
     cancel: &dyn Fn() -> bool,
-) -> Option<fuze_data::combination_routes::Index> {
+) -> Option<FullReferences> {
     let manifest = data.document("manifest.json")?;
     if manifest["source"] != fuze_data::aramkit::SOURCE || cancel() {
         return None;
@@ -511,7 +524,10 @@ fn prepare_routes(
         {
             return None;
         }
-        return fuze_data::combination_routes::from_prepared(&full);
+        return Some(FullReferences {
+            routes: fuze_data::combination_routes::from_prepared(&full).map(Arc::new),
+            enemy_index: Arc::new(fuze_data::enemy_comp::champion_index(&full)),
+        });
     }
     None
 }
@@ -776,6 +792,11 @@ impl Service {
                                 .map(|card| (card.id, card.icon))
                                 .collect(),
                         );
+                        reply.signatures =
+                            Arc::new(fuze_data::signature_augments::for_champion(&data, req.id));
+                        reply.mechanisms = data.mechanisms().cloned();
+                        reply.pool = Arc::new(fuze_data::reroll_ev::champion_pool(&data, req.id));
+                        reply.enemy_index = Arc::new(fuze_data::enemy_comp::champion_index(&data));
                         let preparing = matches!(req.access, Access::Prepare | Access::Refresh);
                         let routes_cancelled = || {
                             cancel()
@@ -784,10 +805,15 @@ impl Service {
                                         || store.network_epoch.load(Ordering::Acquire)
                                             != prepare_epoch)
                         };
-                        reply.routes =
-                            store.routes_for(&roots, &data, req.access, &routes_cancelled);
-                        if routes_cancelled() {
-                            reply.routes = None;
+                        let references =
+                            store.references_for(&roots, &data, req.access, &routes_cancelled);
+                        if let Some(references) = references.filter(|_| !routes_cancelled()) {
+                            reply.routes = references.routes;
+                            // Champion scope omits champions.json. Reuse the catalogue from
+                            // the existing Full route preparation, including on CacheOnly hits.
+                            if data.document("champions.json").is_none() {
+                                reply.enemy_index = references.enemy_index;
+                            }
                         }
                     }
                     let Ok(mut s) = lock.lock() else { return };
@@ -872,26 +898,37 @@ mod tests {
             champions: 2,
         }
     }
+    fn references_with_routes(
+        index: fuze_data::combination_routes::Index,
+    ) -> Option<FullReferences> {
+        Some(FullReferences {
+            routes: Some(Arc::new(index)),
+            ..Default::default()
+        })
+    }
     #[test]
     fn route_cache_reuses_one_identity_and_remembers_absent_data_without_gameplay_scan() {
         let mut cache = None;
         let key = routes_key();
         assert!(
-            cached_routes(&mut cache, key.clone(), false, &|| false, || {
+            cached_references(&mut cache, key.clone(), false, &|| false, || {
                 panic!("CacheOnly must not load Full")
             })
             .is_none()
         );
-        let first = cached_routes(&mut cache, key.clone(), true, &|| false, || {
-            Some(routes_index())
+        let first = cached_references(&mut cache, key.clone(), true, &|| false, || {
+            references_with_routes(routes_index())
         })
         .unwrap();
         for prepare in [false, true] {
-            let next = cached_routes(&mut cache, key.clone(), prepare, &|| false, || {
+            let next = cached_references(&mut cache, key.clone(), prepare, &|| false, || {
                 panic!("same identity must not rescan")
             })
             .unwrap();
-            assert!(Arc::ptr_eq(&first, &next));
+            assert!(Arc::ptr_eq(
+                first.routes.as_ref().unwrap(),
+                next.routes.as_ref().unwrap()
+            ));
         }
         for change in 0..4 {
             let mut changed = key.clone();
@@ -901,15 +938,17 @@ mod tests {
                 2 => changed.roots[0].0 = PathBuf::from("other-root"),
                 _ => changed.manifest["dataDate"] = serde_json::json!("2026-11-13"),
             }
-            assert!(cached_routes(&mut cache, changed, false, &|| false, || {
-                panic!("a new gameplay context must not build or borrow old routes")
-            })
-            .is_none());
+            assert!(
+                cached_references(&mut cache, changed, false, &|| false, || {
+                    panic!("a new gameplay context must not build or borrow old routes")
+                })
+                .is_none()
+            );
         }
         let mut missing = key.clone();
         missing.dataset = "zh-CN@16.22.2".into();
-        assert!(cached_routes(&mut cache, missing.clone(), true, &|| false, || None).is_none());
-        assert!(cached_routes(&mut cache, missing, true, &|| false, || {
+        assert!(cached_references(&mut cache, missing.clone(), true, &|| false, || None).is_none());
+        assert!(cached_references(&mut cache, missing, true, &|| false, || {
             panic!("unsupported batch must be remembered")
         })
         .is_none());
@@ -919,14 +958,14 @@ mod tests {
     fn cancelled_route_build_never_publishes_or_replaces_previous_identity() {
         let mut cache = None;
         let key = routes_key();
-        let previous = cached_routes(&mut cache, key.clone(), true, &|| false, || {
-            Some(routes_index())
+        let previous = cached_references(&mut cache, key.clone(), true, &|| false, || {
+            references_with_routes(routes_index())
         })
         .unwrap();
         let cancelled = AtomicBool::new(false);
         let mut next = key.clone();
         next.dataset = "zh-CN@16.22.2".into();
-        let result = cached_routes(
+        let result = cached_references(
             &mut cache,
             next.clone(),
             true,
@@ -935,14 +974,17 @@ mod tests {
                 cancelled.store(true, Ordering::Release);
                 let mut index = routes_index();
                 index.dataset = next.dataset.clone();
-                Some(index)
+                references_with_routes(index)
             },
         );
         assert!(result.is_none());
-        assert!(cache
-            .as_ref()
-            .is_some_and(|c| c.key == key && Arc::ptr_eq(c.index.as_ref().unwrap(), &previous)));
-        assert!(cached_routes(&mut cache, key, true, &|| true, || {
+        let cached = cache.as_ref().unwrap();
+        assert!(cached.key == key);
+        assert!(Arc::ptr_eq(
+            &cached.references.as_ref().unwrap().enemy_index,
+            &previous.enemy_index,
+        ));
+        assert!(cached_references(&mut cache, key, true, &|| true, || {
             panic!("cancelled preparation must not start")
         })
         .is_none());
@@ -968,7 +1010,14 @@ mod tests {
                     {"id":3086,"name":"蛋白粉奶昔","rarity":1}
                 ]}),
             );
-            documents.insert("champions.json".into(), serde_json::json!({"data":[]}));
+            documents.insert(
+                "champions.json".into(),
+                serde_json::json!({"data":[
+                    {"id":17,"alias":"Teemo","name":"提莫","roles":["Mage"]},
+                    {"id":145,"alias":"Kaisa","name":"卡莎","roles":["Marksman"]},
+                    {"id":412,"alias":"Thresh","name":"锤石","roles":["Tank"]}
+                ]}),
+            );
             documents.insert("items.json".into(), serde_json::json!({"data":[]}));
             documents.insert(
                 "champion-shards/index.json".into(),
@@ -980,7 +1029,8 @@ mod tests {
             for id in [17, 145] {
                 documents.insert(format!("champion-shards/{id}.json"), serde_json::json!({
                     "champions":{id.to_string():{
-                        "champion":{"id":id},
+                        "champion":{"id":id,"stats":{"winRate":0.5}},
+                        "augments":[{"id":1004,"stats":{"winRate":0.52,"games":1000}}],
                         "aramkitReference":{
                             "patch":"16.22","date":"2026-11-12",
                             "dataPath":"data/16.22-20261112-bfae7c1ce948",
@@ -1044,19 +1094,28 @@ mod tests {
         let hero = snapshot_from_prepared(&data, 145, now()).unwrap().unwrap();
         assert_eq!(hero.combinations.as_ref().unwrap()[0].win, 0.64);
         assert!(store
-            .routes_for(&roots, &data, Access::CacheOnly, &|| false)
+            .references_for(&roots, &data, Access::CacheOnly, &|| false)
             .is_none());
-        let routes = store
-            .routes_for(&roots, &data, Access::Prepare, &|| false)
+        let references = store
+            .references_for(&roots, &data, Access::Prepare, &|| false)
             .unwrap();
+        let routes = references.routes.as_ref().unwrap();
         assert_eq!(routes.rows[0].champions, [17, 145]);
+        let enemies = ["Teemo", "卡莎", "Thresh"].map(String::from);
+        assert_eq!(
+            fuze_data::enemy_comp::analyze(&enemies, &references.enemy_index)
+                .unwrap()
+                .matched_count,
+            3
+        );
         // A Full re-read would now fail; the already built identity remains usable.
         std::fs::remove_file(bundle.0.join("versions/16.22.1/champion-shards/17.json")).unwrap();
         store.allow_network(false);
         let cached = store
-            .routes_for(&roots, &data, Access::CacheOnly, &|| false)
+            .references_for(&roots, &data, Access::CacheOnly, &|| false)
             .unwrap();
-        assert!(Arc::ptr_eq(&routes, &cached));
+        assert!(Arc::ptr_eq(routes, cached.routes.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&references.enemy_index, &cached.enemy_index));
         assert_eq!(
             snapshot_from_prepared(&data, 145, now())
                 .unwrap()
@@ -1068,8 +1127,57 @@ mod tests {
         let untouched = Store::default();
         untouched.allow_network(false);
         assert!(untouched
-            .routes_for(&roots, &data, Access::Prepare, &|| false)
+            .references_for(&roots, &data, Access::Prepare, &|| false)
             .is_none());
+    }
+
+    #[test]
+    fn service_exposes_hero_pool_and_cached_enemy_index() {
+        let bundle = RoutesBundle::new();
+        let roots = vec![bundle.root()];
+        let store = Arc::new(Store::default());
+        let service = Service::with_store(roots.clone(), true, store.clone()).unwrap();
+        let fetch = |access| {
+            service.request(Some(Request {
+                id: 145,
+                locale: fuze_data::Locale::ZhCn,
+                access,
+            }));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if let Some(reply) = service.changed(0).filter(|r| r.snapshot.is_some()) {
+                    return reply;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "stage reference worker did not reply"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let prepared = fetch(Access::Prepare);
+        let enemies = ["Teemo", "卡莎", "Thresh"].map(String::from);
+        let profile = fuze_data::enemy_comp::analyze(&enemies, &prepared.enemy_index).unwrap();
+        assert_eq!(profile.matched_count, 3);
+        assert_eq!(prepared.pool.baseline, 0.5);
+        assert_eq!(prepared.pool.cards[0].id, 1004);
+
+        let mut detail = fuze_data::detail_cache::Cache::prepare(&roots, "").unwrap();
+        let detail_index = detail.enemy_index();
+        while detail.warming() {
+            detail.warm_next();
+        }
+        assert!(Arc::ptr_eq(&detail_index, &detail.enemy_index()));
+        assert_eq!(
+            fuze_data::enemy_comp::analyze(&enemies, &detail_index),
+            Some(profile)
+        );
+
+        store.allow_network(false);
+        std::fs::remove_file(bundle.0.join("versions/16.22.1/champions.json")).unwrap();
+        let cache_only = fetch(Access::CacheOnly);
+        assert!(Arc::ptr_eq(&prepared.enemy_index, &cache_only.enemy_index));
+        assert_eq!(cache_only.pool, prepared.pool);
     }
 
     #[test]
@@ -1085,7 +1193,7 @@ mod tests {
         )
         .unwrap();
         assert!(snapshot_from_prepared(&data, 145, now()).unwrap().is_some());
-        assert!(prepare_routes(&roots, &data, &|| false).is_none());
+        assert!(prepare_references(&roots, &data, &|| false).is_none());
         assert!(fuze_data::current_augments::prepare_identity(
             &roots,
             fuze_data::Locale::ZhCn,

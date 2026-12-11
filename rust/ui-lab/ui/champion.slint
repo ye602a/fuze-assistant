@@ -1,32 +1,38 @@
-import { Palette } from "std-widgets.slint";
-import { LineEdit } from "std-widgets.slint";
+import { Palette, LineEdit } from "std-widgets.slint";
 import { DetailRow, BuildRow } from "host-state.slint";
-import { Theme, UiMotion, Label, Action, Panel, SectionTitle, Scrollbar, NoticeBar, Tabs } from "components.slint";
+import { Theme, UiMotion, Label, NumLabel, TierDiamondCrest, Action, Panel, SectionTitle, Scrollbar, NoticeBar, Tabs, SegmentBar } from "components.slint";
 import { ChampionFixture, ChampionChoice } from "champion-fixture.slint";
 
 export struct StageRow { name: string, win: string, pick: string, samples: string }
 
 export component ChampionWindow inherits Window {
-    title: root.side-mode ? "符择 · 局内符文资料" : "符择 · 英雄详情";
+    title: root.side-mode ? "符择 · 局内符文" : root.loading-mode ? "符择 · 加载速查" : "符择 · 选人参考";
     icon: @image-url("../../../public/fuze.png");
     init => { Palette.color-scheme = ColorScheme.dark; }
     no-frame: true;
-    preferred-width: 420px; preferred-height: root.side-mode ? 640px : 800px; min-width: 380px; min-height: 600px;
+    preferred-width: 420px; preferred-height: root.side-mode ? 640px : 760px; min-width: 380px; min-height: 420px;
     background: Theme.background;
     default-font-family: "Microsoft YaHei UI"; default-font-size: 12px;
+
     in-out property <length> scroll-y <=> scroll.viewport-y;
     changed scroll-y => { if root.scroll-y < -root.scroll-limit || root.scroll-y > 0px { root.scroll-y = clamp(root.scroll-y, -root.scroll-limit, 0px); } }
     out property <length> scroll-limit: max(0px, scroll.viewport-height - scroll.height);
-    out property <length> detail-offset: hero-summary.y + 13px;
+    out property <length> detail-offset: hero-summary.y + 12px;
     in-out property <int> detail-tab: 0;
     changed detail-tab => { root.expanded-augment = -1; root.scroll-y = -min(root.detail-offset, root.scroll-limit); }
-    in-out property <bool> side-mode:false;
-    in-out property <bool> offline:true;
+    in-out property <bool> side-mode: false;
+    in-out property <bool> loading-mode: false;
+    in-out property <bool> offline: true;
+    in-out property <string> team-summary: "";
+    in-out property <string> comp-advice: "";
+    in-out property <bool> comp-warning: false;
+    in-out property <string> enemy-summary: "";
+    private property <length> comp-height: root.comp-advice != "" ? 28px : 0px;
     callback drag-window;
     in-out property <bool> stage-open: false;
     in-out property <int> stage-index: 0;
     in-out property <bool> stage-busy: false;
-    in-out property <string> stage-status: "手动参考，不改变三卡推荐";
+    in-out property <string> stage-status: "历史分阶段参考";
     in-out property <[StageRow]> stage-rows;
     callback stage-request(bool);
     callback stage-select(int);
@@ -38,13 +44,15 @@ export component ChampionWindow inherits Window {
     in-out property <int> local-slot: 1;
     in-out property <[ChampionChoice]> choices;
     in-out property <bool> subset-active: false;
-    private property <length> subset-height: root.subset-active ? (root.choices.length > 0 ? 164px : 38px) : 0px;
+    private property <length> subset-height: root.subset-active ? (root.choices.length > 0 ? 156px : 38px) : 0px;
     in-out property <[DetailRow]> augments;
     in-out property <[BuildRow]> build-lines;
     in-out property <[string]> build-routes;
     in-out property <int> build-route: 0;
+    in-out property <string> build-synergy-hint: "";
+    in-out property <int> suggested-route: -1;
     callback route-changed(int);
-    in-out property <string> detail-status: "正在读取英雄资料…";
+    in-out property <string> detail-status: "读取中…";
     in-out property <bool> detail-failed: false;
     in-out property <string> augment-query;
     in-out property <int> rarity: -1;
@@ -59,6 +67,7 @@ export component ChampionWindow inherits Window {
     callback artwork-refresh;
     in-out property <int> inspected-id: 4;
     in-out property <string> inspected-name: "崔斯特";
+    in-out property <string> inspected-title: "卡牌大师";
     in-out property <string> inspected-win: "56.0%";
     in-out property <string> inspected-pick: "11.6%";
     in-out property <string> inspected-games;
@@ -79,217 +88,542 @@ export component ChampionWindow inherits Window {
     private property <bool> has-pick: root.inspected-pick != "" && root.inspected-pick != "—";
     private property <bool> has-games: root.inspected-games != "" && root.inspected-games != "—";
     private property <bool> show-item-footer: root.can-configure-items && root.detail-tab == 1;
-    private property <length> footer-height: root.show-item-footer ? 64px : 0px;
-    private property <length> footer-top: root.height - root.footer-height - (root.action-notice == "" ? 0px : 60px);
-    private property <length> description-height: 228px;
+    private property <length> footer-height: root.show-item-footer ? 58px : 0px;
+    private property <length> footer-top: root.height - root.footer-height - (root.action-notice == "" ? 0px : 56px);
+    private property <length> description-height: 224px;
     private property <length> description-top: root.footer-top - root.description-height - 6px;
     out property <float> description-bottom: (root.description-top + root.description-height) / 1px;
     out property <float> feedback-top: root.footer-top / 1px;
-    private property <bool> can-configure-items: !root.offline && !root.side-mode && root.item-count > 0 && root.inspected-id == root.local-id && root.detail-champion == root.local-id;
+    private property <bool> can-configure-items: !root.offline && !root.side-mode && !root.loading-mode && root.item-count > 0 && root.inspected-id == root.local-id && root.detail-champion == root.local-id;
     callback player-action(string, int);
-    changed item-confirm => { if root.item-confirm { cancel-items.focus(); } else { content-focus.focus(); } }
-    content-focus := FocusScope { focus-on-click: false; enabled: !root.item-confirm;
-    key-pressed(event) => {
-        if event.text == Key.Escape && root.expanded-augment >= 0 { root.expanded-augment = -1; return accept; }
-        return reject;
-    }
-    Rectangle { x: 0px; y: 0px; height: 42px; background: Theme.background;
-        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.stroke; }
-        Label { x: 15px; y: 0px; height: 42px; text: "FUZE"; color: Theme.gold; font-size: 12px; letter-spacing: 2px; }
-        Label { x: 76px; y: 0px; height: 42px; text: root.side-mode ? "局内符文资料" : root.offline ? "英雄详情 · 离线预览" : "选人英雄详情"; font-weight: 600; }
-        TouchArea { width: parent.width - 42px; pointer-event(event) => { if event.kind == PointerEventKind.down { root.drag-window(); } } }
-        Action { x: parent.width - 42px; y: 0px; width: 42px; height: 42px; icon-only: true; icon: @image-url("assets/x.svg"); description: "关闭英雄详情"; quiet: true; clicked => { root.close-requested(); } }
-    }
-    scroll := Flickable {
-        x: 0px; y: 42px; width: root.width; height: root.footer-top - self.y;
-        viewport-width: self.width; viewport-height: body.height + 26px;
-        changed viewport-height => { self.viewport-y = clamp(self.viewport-y, -max(0px, self.viewport-height - self.height), 0px); }
-        body := VerticalLayout {
-            x: 13px; y: 13px; width: scroll.width - 33px; height: self.preferred-height; spacing: 13px;
-            if !root.side-mode: Panel { height: (root.bench.length > 0 ? 197px : 174px) + root.subset-height + ceil(root.bench.length / 3) * 64px;
-                SectionTitle { x: 12px; y: 10px; height: 24px; text: "选人参考"; font-size: 13px; }
-                if root.portraits-missing: Action { x: parent.width - 104px; y: 8px; width: 92px; height: 26px; label: "重试头像"; clicked => { root.retry-portraits(); } }
-                Label { x: 12px; y: 36px; height: 20px; text: "我方阵容"; color: Theme.gold; font-size: 12px; }
-                // The longest current Chinese title has seven glyphs. Two lines at
-                // 11px keep it readable even at the 380px minimum window width.
-                HorizontalLayout { x: 12px; y: 60px; width: parent.width - 24px; height: 100px; spacing: 5px;
-                    for hero[index] in root.team: Rectangle {
-                        Image { x: (parent.width - 43px)/2; y: 0px; width: 43px; height: 43px; source: hero.icon; image-fit: cover; }
-                        Rectangle { x: (parent.width - 47px)/2; y: -2px; width: 47px; height: 47px; background: transparent; border-width: 1px; border-color: hero.id > 0 && hero.id == root.inspected-id ? Theme.blue : index == root.local-slot ? Theme.gold : transparent;
-                            animate border-color { duration: UiMotion.quick; easing: ease-out; }
-                        }
-                        if index == root.local-slot: Rectangle { x: (parent.width - 43px)/2; y: 25px; width: 43px; height: 18px; background: #172732e8;
-                            Label { width: parent.width; height: parent.height; text: hero.id > 0 ? "当前" : "本人"; horizontal-alignment: center; font-size: 12px; color: Theme.gold; }
-                        }
-                        Label { x: 0px; y: 45px; width: parent.width; height: 32px; text: hero.title != "" ? hero.title : hero.name; wrap: word-wrap; horizontal-alignment: center; font-size: 11px; }
-                        Label { x: 0px; y: 80px; width: parent.width; height: 18px; text: hero.win; horizontal-alignment: center; color: #a8c9d5; font-size: 12px; }
-                        accessible-role: button; accessible-label: "查看" + (hero.title != "" ? hero.title + "（" + hero.name + "）" : hero.name); forward-focus: ally-focus;
-                        ally-focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.inspect(hero.id); return accept; } return reject; } }
-                        TouchArea { clicked => { ally-focus.focus(); root.inspect(hero.id); } }
-                        if ally-focus.has-focus: Rectangle { border-width: 1px; border-color: Theme.ivory; background: transparent; }
-                    }
-                }
-                if root.bench.length > 0: Label { x: 12px; y: 159px + root.subset-height; height: 20px; text: "公共候选池 · 胜率排序"; color: Theme.gold; font-size: 12px; }
-                if root.subset-active: Rectangle {
-                    x: 12px; y: 163px; width: parent.width - 24px; height: root.subset-height - 12px;
-                    background: #20251e; border-width: 1px; border-color: #77633b;
-                    Label { x: 10px; y: 4px; width: parent.width - 20px; height: 24px;
-                        text: root.choices.length == 2 ? "本次二选一" : root.choices.length == 3 ? "本次三选一" : "正在读取本次选择…";
-                        color: Theme.gold; font-size: 13px; font-weight: 600;
-                    }
-                    if root.choices.length > 0: HorizontalLayout {
-                        x: 8px; y: 33px; width: parent.width - 16px; height: 109px; spacing: 8px;
-                        for hero in root.choices: Rectangle {
-                            background: hero.id == root.inspected-id ? #263a40 : choice-touch.has-hover ? #30382c : #151f20;
-                            border-width: 1px; border-color: hero.id == root.inspected-id ? Theme.blue : #685936;
-                            animate background, border-color { duration: UiMotion.quick; easing: ease-out; }
-                            Image { x: (parent.width - 44px)/2; y: 7px; width: 44px; height: 44px; source: hero.icon; image-fit: cover; }
-                            Label { x: 3px; y: 54px; width: parent.width - 6px; height: 23px; text: hero.title != "" ? hero.title : hero.name; horizontal-alignment: center; font-size: 11px; }
-                            Label { x: 3px; y: 79px; width: parent.width - 6px; height: 23px; text: hero.win; horizontal-alignment: center; font-size: 16px; font-weight: 600; color: Theme.gold; }
-                            accessible-role: button; accessible-label: "查看" + (hero.title != "" ? hero.title + "（" + hero.name + "）" : hero.name) + "，胜率 " + hero.win; forward-focus: choice-focus;
-                            choice-focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.inspect(hero.id); return accept; } return reject; } }
-                            choice-touch := TouchArea { clicked => { choice-focus.focus(); root.inspect(hero.id); } }
-                            if choice-focus.has-focus: Rectangle { border-width: 1px; border-color: Theme.ivory; background: transparent; }
-                        }
-                    }
-                }
-                Rectangle { x: 12px; y: 185px + root.subset-height; width: parent.width - 24px; height: ceil(root.bench.length / 3) * 64px;
-                    for hero[index] in root.bench: Rectangle {
-                        x: mod(index, 3) * (self.width + 6px); y: floor(index / 3) * 64px;
-                        width: (parent.width - 12px)/3; height: 58px;
-                        background: hero.id == root.inspected-id ? #183340 : candidate-touch.has-hover ? #152a37 : #0a1925;
-                        border-width: 1px; border-color: hero.id == root.inspected-id ? Theme.blue : #2b414e;
-                        animate background, border-color { duration: UiMotion.quick; easing: ease-out; }
-                        Image { x: 6px; y: 7px; width: 26px; height: 26px; source: hero.icon; }
-                        Label { x: 38px; y: 2px; width: parent.width - 42px; height: 31px; text: hero.title != "" ? hero.title : hero.name; wrap: word-wrap; font-size: 11px; }
-                        Label { x: 6px; y: 33px; width: 44px; height: 21px; text: hero.win; font-weight: 600; font-size: 14px; color: index == 0 ? Theme.gold : Theme.ivory; }
-                        Label { x: 50px; y: 34px; width: parent.width - 55px; height: 20px; horizontal-alignment: right; text: "选" + hero.pick; font-size: 12px; color: Theme.muted; }
-                        accessible-role: button; accessible-label: (hero.title != "" ? hero.title + "（" + hero.name + "）" : hero.name) + "，胜率 " + hero.win; forward-focus: candidate-focus;
-                        candidate-focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.inspect(hero.id); return accept; } return reject; } }
-                        candidate-touch := TouchArea { x: 0px; y: 0px; clicked => { candidate-focus.focus(); root.inspect(hero.id); } }
-                        if candidate-focus.has-focus: Rectangle { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; border-width: 1px; border-color: Theme.ivory; background: transparent; }
-                    }
-                }
-            }
-            hero-summary := Panel { height: 86px;
-                Image { x: 16px; y: 16px; width: 54px; height: 54px; source: root.inspected-icon; }
-                Label { x: 84px; y: 16px; width: parent.width - 100px; height: 32px; vertical-alignment: top; text: root.inspected-name; font-size: 23px; font-weight: 700; }
-                if !root.offline: Label { x: 84px; y: 52px; width: parent.width - 100px; height: 18px; text: root.inspected-id == 0 ? "等待选择英雄" : root.inspected-id == root.local-id ? "当前英雄" : "候选英雄"; color: root.inspected-id == root.local-id ? Theme.gold : Theme.muted; font-size: 12px; }
-            }
-            if root.has-win || root.has-pick || root.has-games: HorizontalLayout { height: 68px; spacing: 8px;
-                if root.has-win: Panel {
-                    Label { x: 12px; y: 9px; height: 17px; text: "历史胜率"; color: Theme.muted; font-size: 11px; }
-                    Label { x: 12px; y: 30px; width: parent.width - 24px; height: 28px; text: root.inspected-win; font-size: 22px; font-weight: 700; }
-                }
-                if root.has-pick: Panel {
-                    Label { x: 12px; y: 9px; height: 17px; text: "选取率"; color: Theme.muted; font-size: 11px; }
-                    Label { x: 12px; y: 30px; width: parent.width - 24px; height: 28px; text: root.inspected-pick; font-size: 22px; font-weight: 700; }
-                }
-                if root.has-games: Panel {
-                    Label { x: 12px; y: 9px; height: 17px; text: "场次"; color: Theme.muted; font-size: 11px; }
-                    Label { x: 12px; y: 30px; width: parent.width - 24px; height: 28px; text: root.inspected-games; font-size: 20px; font-weight: 600; }
-                }
-            }
-            Tabs { labels: ["海克斯", "出装", "资料"]; current <=> root.detail-tab; }
-            if root.detail-tab == 2 && root.guides.length > 0: VerticalLayout { spacing: 6px;
-                SectionTitle { height: 25px; text: "相关攻略"; font-size: 13px; }
-                for title[index] in root.guides: Action { label: title; description: "在默认浏览器打开攻略：" + title; enabled: !root.offline && !root.action-busy; clicked => { root.player-action("guide", index); } }
-            }
 
-            if root.detail-status != "" && (root.detail-failed || !root.detail-ready || root.detail-tab == 2): Label { height: max(24px, self.preferred-height); wrap: word-wrap; text: root.detail-status; color: root.detail-failed ? Theme.yellow : Theme.muted; font-size: 12px; }
-            if root.detail-failed: Action { label: "重新加载"; clicked => { root.inspect(root.inspected-id); } }
-            if root.detail-tab == 0: VerticalLayout { spacing: 10px;
-                LineEdit { accessible-label: "搜索强化符文"; text <=> root.augment-query; placeholder-text: "搜索强化符文"; height: 34px; edited(value) => { root.filter(value, root.rarity); } }
-                HorizontalLayout { height: 32px; spacing: 5px;
-                    for title[index] in ["全部", "白银", "黄金", "棱彩"]: Action { min-width: 0px; height: 32px; label: title; primary: root.rarity == index - 1; clicked => { root.rarity = index - 1; root.filter(root.augment-query, root.rarity); } }
+    changed item-confirm => { if root.item-confirm { cancel-items.focus(); } else { content-focus.focus(); } }
+
+    // Atmospheric Riot petrol-obsidian backdrop
+    Rectangle {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        background: @linear-gradient(180deg, #0e222a 0%, #08151b 30%, #061015 100%);
+    }
+
+    content-focus := FocusScope {
+        focus-on-click: false; enabled: !root.item-confirm;
+        key-pressed(event) => {
+            if event.text == Key.Escape && root.expanded-augment >= 0 { root.expanded-augment = -1; return accept; }
+            return reject;
+        }
+
+        // =====================================================================
+        // 1. SLIM HEXTECH TITLEBAR (36px)
+        // =====================================================================
+        Rectangle {
+            x: 0px; y: 0px; width: root.width; height: 36px; background: #061015;
+            Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.gold-deep; }
+            TouchArea { x: 0px; y: 0px; width: parent.width - 42px; height: parent.height; pointer-event(event) => { if event.kind == PointerEventKind.down { root.drag-window(); } } }
+            HorizontalLayout {
+                x: 12px; y: 0px; height: parent.height - 1px; spacing: 8px; alignment: start;
+                Rectangle {
+                    width: 16px; background: transparent;
+                    Image { x: 0px; y: (parent.height - 16px) / 2; width: 16px; height: 16px; source: @image-url("../../../public/fuze.png"); image-fit: contain; }
                 }
-                if root.augment-total > 12: HorizontalLayout { height: 32px; spacing: 8px;
-                    Action { label: "上一页"; enabled: root.augment-offset > 0; clicked => { root.augment-page(-1); } }
-                    Label { text: (floor(root.augment-offset / 12) + 1) + " / " + ceil(root.augment-total / 12); horizontal-alignment: center; }
-                    Action { label: "下一页"; enabled: root.augment-offset + 12 < root.augment-total; clicked => { root.augment-page(1); } }
+                Label { text: "符择"; color: Theme.gold-bright; font-size: 12.5px; font-weight: 700; letter-spacing: 0.8px; }
+                Label {
+                    text: root.side-mode ? "局内符文" : root.loading-mode ? "加载速查" : root.offline ? "选人预览" : "选人参考";
+                    color: Theme.muted; font-size: 11px; letter-spacing: 0.6px;
                 }
-                if root.augments.length > 0: VerticalLayout { spacing: 6px;
-                    for a[index] in root.augments: Panel {
-                        height: 86px;
-                        Image { x: 12px; y: 14px; width: 44px; height: 44px; source: a.icon; }
-                        Label { x: 68px; y: 14px; width: parent.width - ((a.win != "" && a.win != "—") ? 163px : 82px); height: 38px; vertical-alignment: top; text: a.title; wrap: word-wrap; font-size: 15px; font-weight: 600; color: a.rarity == 2 ? #bf9ee9 : a.rarity == 1 ? Theme.gold : Theme.ivory; }
-                        if a.tier != "" || (a.pick != "" && a.pick != "—"): Label { x: 68px; y: 57px; width: parent.width - ((a.win != "" && a.win != "—") ? 163px : 82px); height: 18px; text: a.tier + (a.tier != "" && (a.pick != "" && a.pick != "—") ? " · " : "") + ((a.pick != "" && a.pick != "—") ? "选 " + a.pick : ""); color: Theme.muted; font-size: 11px; }
-                        if (a.win != "" && a.win != "—"): Label { x: parent.width - 84px; y: 14px; width: 70px; height: 17px; text: "历史胜率"; horizontal-alignment: right; color: Theme.muted; font-size: 11px; }
-                        if (a.win != "" && a.win != "—"): Label { x: parent.width - 89px; y: 36px; width: 75px; height: 29px; text: a.win; horizontal-alignment: right; font-size: 22px; font-weight: 700; }
-                        accessible-role: button; accessible-label: "查看" + a.title + "的说明"; forward-focus: card-focus;
-                        card-focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.expanded-augment = root.expanded-augment == index ? -1 : index; return accept; } return reject; } }
-                        card-touch := TouchArea { clicked => { card-focus.focus(); root.expanded-augment = root.expanded-augment == index ? -1 : index; } }
-                        if card-focus.has-focus: Rectangle { background: transparent; border-width: 1px; border-color: Theme.blue; }
-                    }
-                }
-                if root.augments.length == 0 && root.detail-ready && !root.detail-failed: Label { accessible-role: text; accessible-label: root.augment-query != "" || root.rarity >= 0 ? "没有符合条件的强化符文" : "符文资料待更新"; height: 40px; text: root.augment-query != "" || root.rarity >= 0 ? "试试其他关键词或品阶。" : "可在设置中检查符文资料更新。"; color: Theme.muted; }
             }
-            if root.detail-tab == 1: VerticalLayout {
-                spacing: 10px;
-                if root.build-lines.length > 0: SectionTitle { height: 26px; text: "出装路线"; font-size: 14px; }
-                if root.build-lines.length == 0 && root.detail-ready && !root.detail-failed: Label { height: 42px; text: "此英雄暂未提供出装路线。"; color: Theme.muted; }
-                if root.build-routes.length > 1: VerticalLayout { spacing: 6px;
-                    for route[index] in root.build-routes: Action { label: route; primary: root.build-route == index; clicked => { root.build-route = index; root.route-changed(index); } }
-                }
-                for line in root.build-lines: Panel { height: line.skills.length > 0 ? 170px : build-text.preferred-height + (line.icons.length > 0 ? 65px : 24px);
-                    build-text := Label { x: 12px; y: 8px; width: parent.width - 24px; height: line.skills.length > 0 ? 30px : self.preferred-height; text: line.skills.length > 0 ? "1–18 级加点" : line.text; wrap: word-wrap; font-size: 12px; }
-                    if line.skills.length > 0: Rectangle { x: 12px; y: 43px; width: parent.width - 24px; height: 119px;
-                        for key[index] in line.skills: Rectangle { x: mod(index, 6) * (self.width + 4px); y: floor(index / 6) * 39px; width: (parent.width - 20px) / 6; height: 34px; background: #0a1925; border-width: 1px; border-color: Theme.stroke;
-                            Label { x: 4px; y: 0px; width: 15px; height: 34px; text: index + 1; color: Theme.muted; font-size: 12px; }
-                            Label { x: 17px; y: 0px; width: parent.width - 19px; height: 34px; text: key; color: key == "R" ? Theme.gold : Theme.ivory; horizontal-alignment: center; font-weight: 700; }
+            Action {
+                x: parent.width - 40px; y: 0px; width: 40px; min-width: 0px; height: 35px;
+                icon-only: true; danger: true; quiet: true; icon: @image-url("assets/x.svg");
+                description: "关闭英雄详情"; clicked => { root.close-requested(); }
+            }
+        }
+
+        // =====================================================================
+        // 2. MAIN SCROLLABLE BODY
+        // =====================================================================
+        scroll := Flickable {
+            x: 0px; y: 36px; width: root.width; height: root.footer-top - self.y;
+            viewport-width: self.width; viewport-height: body.height + 24px;
+            changed viewport-height => { self.viewport-y = clamp(self.viewport-y, -max(0px, self.viewport-height - self.height), 0px); }
+
+            body := VerticalLayout {
+                x: 12px; y: 12px; width: scroll.width - 30px; height: self.preferred-height; spacing: 11px;
+
+                // ----- A. TEAM & BENCH SELECTION PANEL -----
+                if !root.side-mode && !root.loading-mode: Panel {
+                    height: (root.bench.length > 0 ? 182px : 158px) + root.comp-height + root.subset-height + ceil(root.bench.length / 3) * 60px;
+
+                    // Header row: 我方阵容 + right-aligned team avg win pill
+                    SectionTitle { x: 12px; y: 10px; font-size: 12.5px; text: "我方阵容"; }
+                    if root.team-summary != "" && !root.portraits-missing: Rectangle {
+                        x: parent.width - 134px; y: 11px; width: 122px; height: 20px; border-radius: 2px;
+                        background: #0d1d24; border-width: 1px; border-color: #21574c;
+                        Label { width: parent.width; height: parent.height; text: root.team-summary; horizontal-alignment: center; color: Theme.green; font-size: 10.5px; font-weight: 600; }
+                    }
+                    if root.portraits-missing: Action {
+                        x: parent.width - 96px; y: 8px; width: 84px; min-width: 0px; height: 24px;
+                        label: "重试头像"; clicked => { root.retry-portraits(); }
+                    }
+
+                    // 5-Column Ally Strip (clean portrait frame, non-occluding bottom badge, tight rhythm)
+                    HorizontalLayout {
+                        x: 12px; y: 40px; width: parent.width - 24px; height: 96px; spacing: 6px;
+                        for hero[index] in root.team: ally-cell := Rectangle {
+                            private property <bool> selected: hero.id > 0 && hero.id == root.inspected-id;
+                            private property <bool> is-me: index == root.local-slot;
+                            background: ally-cell.selected ? #162b42 : ally-touch.has-hover ? #132030 : transparent;
+                            border-radius: 3px;
+                            // Portrait frame
+                            Rectangle {
+                                x: (parent.width - 46px) / 2; y: 4px; width: 46px; height: 46px; border-radius: 2px;
+                                background: #0a1019;
+                                border-width: ally-cell.selected || ally-cell.is-me ? 1.5px : 1px;
+                                border-color: ally-cell.selected ? Theme.blue : ally-cell.is-me ? Theme.gold : Theme.gold-deep;
+                                clip: true;
+                                Image { x: 2px; y: 2px; width: 42px; height: 42px; source: hero.icon; image-fit: cover; }
+                            }
+                            // Crisp compact pill tucked neatly along bottom edge (never covers champion face!)
+                            if ally-cell.is-me: Rectangle {
+                                x: (parent.width - 34px) / 2; y: 40px; width: 34px; height: 14px; border-radius: 2px;
+                                background: #09101a; border-width: 1px; border-color: Theme.gold;
+                                Label { width: parent.width; height: parent.height; text: hero.id > 0 ? "当前" : "本人"; horizontal-alignment: center; font-size: 9px; font-weight: 700; color: Theme.gold-bright; }
+                            }
+                            Label {
+                                x: 1px; y: 56px; width: parent.width - 2px; height: 18px;
+                                text: hero.title != "" ? hero.title : hero.name;
+                                horizontal-alignment: center; font-size: 10.5px; color: ally-cell.selected ? Theme.gold-bright : Theme.ivory;
+                            }
+                            NumLabel {
+                                x: 0px; y: 74px; width: parent.width; height: 18px;
+                                text: hero.win; horizontal-alignment: center;
+                                color: hero.win-tone > 0 ? Theme.green : hero.win-tone < 0 ? Theme.red : #8db9c4;
+                                font-size: 12.5px; font-weight: 700;
+                            }
+                            accessible-role: button; accessible-label: "查看" + (hero.title != "" ? hero.title + "（" + hero.name + "）" : hero.name); forward-focus: ally-focus;
+                            ally-focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.inspect(hero.id); return accept; } return reject; } }
+                            ally-touch := TouchArea { clicked => { ally-focus.focus(); root.inspect(hero.id); } }
+                            if ally-focus.has-focus: Rectangle { border-width: 1px; border-color: Theme.blue; border-radius: 3px; background: transparent; }
                         }
                     }
-                    HorizontalLayout { x: 12px; y: build-text.y + build-text.height + 10px; height: 35px; width: min(parent.width - 24px, line.icons.length * 42px); spacing: 7px; for icon in line.icons: Image { source: icon; width: 35px; height: 35px; image-fit: contain; } }
+
+                    // Team Comp Gap Diagnostic Pill (dynamically shown when 3+ allies have role metadata)
+                    if root.comp-advice != "": Rectangle {
+                        x: 12px; y: 140px; width: parent.width - 24px; height: 22px; border-radius: 3px;
+                        background: root.comp-warning ? #1f1514 : #0b1e21;
+                        border-width: 1px;
+                        border-color: root.comp-warning ? #7c4738 : #1d4e4f;
+                        Rectangle {
+                            x: 8px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
+                            background: root.comp-warning ? Theme.red : Theme.blue;
+                        }
+                        Label {
+                            x: 20px; y: 0px; width: parent.width - 28px; height: parent.height;
+                            text: "阵容诊断 · " + root.comp-advice;
+                            color: root.comp-warning ? #f5cba7 : #7cebe0;
+                            font-size: 11px; font-weight: 600;
+                        }
+                    }
+
+                    // Subset Pick Card (2-pick / 3-pick mode)
+                    if root.subset-active: Rectangle {
+                        x: 12px; y: 144px + root.comp-height; width: parent.width - 24px; height: root.subset-height - 10px;
+                        background: #131d29; border-width: 1px; border-color: Theme.gold-dim; border-radius: 3px;
+                        Label {
+                            x: 10px; y: 5px; width: parent.width - 20px; height: 22px;
+                            text: root.choices.length == 2 ? "本次二选一" : root.choices.length == 3 ? "本次三选一" : "读取候选中…";
+                            color: Theme.gold-bright; font-size: 12px; font-weight: 700; letter-spacing: 0.6px;
+                        }
+                        if root.choices.length > 0: HorizontalLayout {
+                            x: 8px; y: 31px; width: parent.width - 16px; height: 106px; spacing: 8px;
+                            for hero in root.choices: sub-card := Rectangle {
+                                private property <bool> selected: hero.id == root.inspected-id;
+                                background: sub-card.selected ? #163047 : choice-touch.has-hover ? #19283a : #0d1622;
+                                border-width: 1px; border-color: sub-card.selected ? Theme.blue : Theme.gold-dim; border-radius: 3px;
+                                animate background, border-color { duration: UiMotion.quick; easing: ease-out; }
+                                Rectangle {
+                                    x: (parent.width - 46px) / 2; y: 7px; width: 46px; height: 46px; border-radius: 2px;
+                                    border-width: 1px; border-color: sub-card.selected ? Theme.blue : Theme.gold-deep; clip: true;
+                                    Image { x: 1px; y: 1px; width: 44px; height: 44px; source: hero.icon; image-fit: cover; }
+                                }
+                                Label { x: 3px; y: 57px; width: parent.width - 6px; height: 18px; text: hero.title != "" ? hero.title : hero.name; horizontal-alignment: center; font-size: 11px; color: Theme.ivory; }
+                                NumLabel { x: 3px; y: 77px; width: parent.width - 6px; height: 22px; text: hero.win; horizontal-alignment: center; font-size: 16px; font-weight: 700; color: Theme.gold-bright; }
+                                accessible-role: button; accessible-label: "查看" + (hero.title != "" ? hero.title + "（" + hero.name + "）" : hero.name) + "，胜率 " + hero.win; forward-focus: choice-focus;
+                                choice-focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.inspect(hero.id); return accept; } return reject; } }
+                                choice-touch := TouchArea { clicked => { choice-focus.focus(); root.inspect(hero.id); } }
+                                if choice-focus.has-focus: Rectangle { border-width: 1px; border-color: Theme.blue; border-radius: 3px; background: transparent; }
+                            }
+                        }
+                    }
+
+                    // Divider + Bench Section
+                    if root.bench.length > 0: Rectangle { x: 12px; y: 141px + root.comp-height + root.subset-height; width: parent.width - 24px; height: 1px; background: Theme.gold-deep; }
+                    if root.bench.length > 0: Label { x: 12px; y: 148px + root.comp-height + root.subset-height; height: 18px; text: "候选池 · 按胜率排序"; color: Theme.gold; font-size: 11px; font-weight: 600; letter-spacing: 0.6px; }
+                    Rectangle {
+                        x: 12px; y: 171px + root.comp-height + root.subset-height; width: parent.width - 24px; height: ceil(root.bench.length / 3) * 60px;
+                        for hero[index] in root.bench: bench-card := Rectangle {
+                            private property <bool> selected: hero.id == root.inspected-id;
+                            x: mod(index, 3) * (self.width + 6px); y: floor(index / 3) * 60px;
+                            width: (parent.width - 12px) / 3; height: 54px;
+                            background: bench-card.selected ? #103238 : candidate-touch.has-hover ? #0f242c : #08151b;
+                            border-width: 1px;
+                            border-color: bench-card.selected ? Theme.blue : hero.fills-gap ? #247873 : index == 0 ? Theme.gold-dim : #1f353f;
+                            border-radius: 3px;
+                            animate background, border-color { duration: UiMotion.quick; easing: ease-out; }
+                            if index == 0 || hero.fills-gap: Rectangle { x: 0px; y: 0px; width: 2px; height: parent.height; background: hero.fills-gap ? Theme.blue : Theme.gold; }
+                            Rectangle {
+                                x: 6px; y: 6px; width: 24px; height: 24px; border-radius: 2px;
+                                border-width: 1px; border-color: hero.fills-gap ? Theme.blue : Theme.gold-deep; clip: true;
+                                Image { x: 1px; y: 1px; width: 22px; height: 22px; source: hero.icon; image-fit: cover; }
+                            }
+                            Label {
+                                x: 35px; y: 6px; width: parent.width - (hero.fills-gap ? 68px : 40px); height: 24px;
+                                text: hero.title != "" ? hero.title : hero.name;
+                                font-size: 11px; font-weight: bench-card.selected ? 600 : 400; color: Theme.ivory;
+                            }
+                            if hero.fills-gap: Rectangle {
+                                x: parent.width - 31px; y: 5px; width: 26px; height: 15px; border-radius: 2px;
+                                background: #0a2528; border-width: 1px; border-color: Theme.blue;
+                                Label { width: parent.width; height: parent.height; text: "补位"; horizontal-alignment: center; font-size: 9px; font-weight: 700; color: #4df2e4; }
+                            }
+                            NumLabel {
+                                x: 6px; y: 31px; width: 52px; height: 19px;
+                                text: hero.win; font-weight: 700; font-size: 13.5px;
+                                color: index == 0 ? Theme.gold-bright : hero.win-tone > 0 ? Theme.green : hero.win-tone < 0 ? Theme.red : Theme.ivory;
+                            }
+                            NumLabel {
+                                x: 56px; y: 32px; width: parent.width - 62px; height: 17px;
+                                horizontal-alignment: right; text: hero.pick; font-size: 10.5px; font-weight: 500; color: Theme.muted;
+                            }
+                            accessible-role: button; accessible-label: (hero.title != "" ? hero.title + "（" + hero.name + "）" : hero.name) + "，胜率 " + hero.win; forward-focus: candidate-focus;
+                            candidate-focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.inspect(hero.id); return accept; } return reject; } }
+                            candidate-touch := TouchArea { x: 0px; y: 0px; clicked => { candidate-focus.focus(); root.inspect(hero.id); } }
+                            if candidate-focus.has-focus: Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-width: 1px; border-color: Theme.blue; border-radius: 3px; background: transparent; }
+                        }
+                    }
                 }
-            }
-            if root.detail-tab == 2: Action { label: root.stage-open ? "收起分阶段胜率参考" : "查看分阶段胜率参考"; clicked => { if root.stage-open { root.stage-reset(); } else { root.stage-open = true; root.stage-request(false); } } }
-            if root.detail-tab == 2 && root.stage-open: VerticalLayout { spacing: 9px;
-                Label { height: 26px; wrap: word-wrap; text: "手动查看历史次数，不代表当前轮次。"; color: Theme.muted; font-size: 12px; }
-                HorizontalLayout { height: 32px; spacing: 4px;
-                    for title[index] in ["整体", "第 1 次", "第 2 次", "第 3 次", "第 4 次"]: Action { min-width: 0px; label: title; primary: root.stage-index == index; clicked => { root.stage-select(index); } }
+
+                // ----- B. UNIFIED HERO SUMMARY + INLINE KPI BANNER (84px — saves 76px height!) -----
+                hero-summary := Panel {
+                    height: 84px;
+                    Rectangle { x: 0px; y: 12px; width: 3px; height: parent.height - 24px; background: root.loading-mode ? Theme.green : root.inspected-id == root.local-id ? Theme.gold : Theme.blue; }
+                    // Double-gold framed portrait
+                    Rectangle {
+                        x: 14px; y: 13px; width: 56px; height: 56px; border-radius: 3px;
+                        background: #0a1019; border-width: 1.5px; border-color: Theme.gold; clip: true;
+                        Image { x: 2px; y: 2px; width: 52px; height: 52px; source: root.inspected-icon; image-fit: cover; }
+                    }
+                    // Name + #Title (compact 1-line identity)
+                    HorizontalLayout {
+                        x: 82px; y: 14px;
+                        width: parent.width - (root.can-configure-items && !root.loading-mode ? 186px : 96px);
+                        height: 24px; spacing: 6px; alignment: start;
+                        Label { text: root.inspected-name; color: Theme.gold-bright; font-size: 17px; font-weight: 700; }
+                        if root.inspected-title != "" && root.inspected-title != root.inspected-name: Label {
+                            text: "#" + root.inspected-title; color: Theme.muted; font-size: 11.5px;
+                        }
+                    }
+                    // Inline Win / Pick / Games KPI strip directly below name (no wasted 68px stat boxes!)
+                    HorizontalLayout {
+                        x: 82px; y: 44px;
+                        width: parent.width - (root.can-configure-items && !root.loading-mode ? 186px : 96px);
+                        height: 24px; spacing: 14px; alignment: start;
+                        if root.has-win: HorizontalLayout {
+                            spacing: 4px; alignment: start;
+                            Label { text: "胜率"; color: Theme.muted; font-size: 11px; }
+                            NumLabel { text: root.inspected-win; color: Theme.green; font-size: 15px; font-weight: 700; }
+                        }
+                        if root.has-pick: HorizontalLayout {
+                            spacing: 4px; alignment: start;
+                            Label { text: "选取"; color: Theme.muted; font-size: 11px; }
+                            NumLabel { text: root.inspected-pick; color: Theme.gold-bright; font-size: 14px; font-weight: 600; }
+                        }
+                        if root.has-games: HorizontalLayout {
+                            spacing: 4px; alignment: start;
+                            Label { text: "场次"; color: Theme.muted; font-size: 11px; }
+                            Label { text: root.inspected-games; color: Theme.ivory; font-size: 12.5px; font-weight: 600; }
+                        }
+                        if !root.has-win && !root.has-pick && !root.offline: Label {
+                            text: root.loading-mode ? "加载中 · 本局速查" : root.inspected-id == 0 ? "等待选择" : root.inspected-id == root.local-id ? "当前英雄" : "候选英雄";
+                            color: root.loading-mode ? Theme.green : Theme.muted; font-size: 11.5px;
+                        }
+                    }
+                    // Quick 1-click Build Import button (right-anchored)
+                    if root.can-configure-items && !root.loading-mode: Action {
+                        x: parent.width - 98px; y: 26px; width: 86px; min-width: 0px; height: 32px;
+                        primary: true; busy: root.action-busy;
+                        label: root.action-busy ? "导入中" : "一键出装";
+                        enabled: !root.action-busy;
+                        clicked => { root.player-action("quick-items", 0); }
+                    }
                 }
-                if root.stage-status != "": Label { height: max(24px, self.preferred-height); wrap: word-wrap; text: root.stage-status; color: Theme.muted; font-size: 12px; }
-                if !root.side-mode: Action { busy: root.stage-busy; label: root.stage-busy ? "正在读取…" : "刷新公开统计"; enabled: !root.stage-busy && !root.side-mode; clicked => { root.stage-request(true); } }
-                VerticalLayout { spacing: 6px;
-                    for row in root.stage-rows: Panel { height: 66px;
-                        Label { x: 10px; y: 6px; width: parent.width - 92px; height: 24px; text: row.name; }
-                        Label { x: 10px; y: 34px; width: parent.width - 20px; height: 20px; text: "选 " + row.pick + " · 样本 " + row.samples; color: Theme.muted; font-size: 12px; }
-                        Label { x: parent.width - 82px; y: 6px; width: 70px; height: 28px; text: row.win; color: Theme.gold; font-size: 20px; horizontal-alignment: right; }
+
+                // ----- C. DETAIL TABS + ENEMY MATCHUP + SYNERGY NOTICE -----
+                if root.side-mode && root.enemy-summary != "": Rectangle {
+                    height: 26px; border-radius: 3px;
+                    background: #0d1d24; border-width: 1px; border-color: #245760;
+                    Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: Theme.blue; }
+                    Label {
+                        x: 11px; y: 0px; width: parent.width - 18px; height: parent.height;
+                        text: "对局感知 · " + root.enemy-summary;
+                        color: #7cebe0; font-size: 11px; font-weight: 600;
+                    }
+                }
+                Tabs { labels: ["海克斯", "出装", "资料"]; current <=> root.detail-tab; }
+
+                if root.build-synergy-hint != "" && root.detail-tab != 2: Rectangle {
+                    height: max(38px, synergy-label.preferred-height + 14px);
+                    background: #1a1810; border-width: 1px; border-color: Theme.gold-dim; border-radius: 3px;
+                    Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: Theme.gold; }
+                    synergy-label := Label {
+                        x: 12px; y: 7px;
+                        width: parent.width - (root.suggested-route >= 0 && root.detail-tab != 1 ? 84px : 22px);
+                        text: root.build-synergy-hint; color: Theme.gold-bright; font-size: 11.5px; wrap: word-wrap;
+                    }
+                    if root.suggested-route >= 0 && root.detail-tab != 1: Action {
+                        x: parent.width - 72px; y: (parent.height - 26px) / 2; width: 64px; min-width: 0px; height: 26px;
+                        primary: true; label: "看路线";
+                        clicked => {
+                            root.detail-tab = 1;
+                            root.build-route = root.suggested-route;
+                            root.route-changed(root.suggested-route);
+                        }
+                    }
+                }
+
+                if root.detail-status != "" && (root.detail-failed || !root.detail-ready || root.detail-tab == 2): Label {
+                    height: max(22px, self.preferred-height); wrap: word-wrap;
+                    text: root.detail-status; color: root.detail-failed ? Theme.yellow : Theme.muted; font-size: 11.5px;
+                }
+                if root.detail-failed: Action { label: "重新加载"; clicked => { root.inspect(root.inspected-id); } }
+
+                // ----- TAB 0: AUGMENTS -----
+                if root.detail-tab == 0: VerticalLayout {
+                    spacing: 9px;
+                    LineEdit {
+                        accessible-label: "搜索强化符文"; text <=> root.augment-query;
+                        placeholder-text: "搜索海克斯名称…"; height: 32px;
+                        edited(value) => { root.filter(value, root.rarity); }
+                    }
+                    // Sleek square Hextech rarity switcher instead of 4 clunky giant buttons
+                    SegmentBar {
+                        labels: ["全部", "白银", "黄金", "棱彩"];
+                        current: root.rarity + 1;
+                        changed current => { root.rarity = self.current - 1; root.filter(root.augment-query, root.rarity); }
+                    }
+                    if root.augment-total > 12: HorizontalLayout {
+                        height: 30px; spacing: 8px;
+                        Action { height: 30px; label: "上一页"; enabled: root.augment-offset > 0; clicked => { root.augment-page(-1); } }
+                        Label { text: (floor(root.augment-offset / 12) + 1) + " / " + ceil(root.augment-total / 12); horizontal-alignment: center; color: Theme.muted; font-size: 11.5px; }
+                        Action { height: 30px; label: "下一页"; enabled: root.augment-offset + 12 < root.augment-total; clicked => { root.augment-page(1); } }
+                    }
+                    if root.augments.length > 0: VerticalLayout {
+                        spacing: 6px;
+                        for a[index] in root.augments: aug-row := Panel {
+                            private property <color> rarity-color: a.rarity == 2 ? #c084fc : a.rarity == 1 ? Theme.gold : #94a3b8;
+                            private property <bool> has-row-win: a.win != "" && a.win != "—";
+                            private property <bool> has-sig: a.signature-badge != "";
+                            height: 72px;
+                            // Left 3px rarity or hero-signature bar
+                            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: aug-row.has-sig ? (a.signature-gem ? #4df2e4 : Theme.gold-bright) : aug-row.rarity-color; }
+                            // Framed augment icon
+                            Rectangle {
+                                x: 12px; y: 14px; width: 44px; height: 44px; border-radius: 3px;
+                                background: #0a1019; border-width: aug-row.has-sig ? 1.5px : 1px;
+                                border-color: aug-row.has-sig ? (a.signature-gem ? #4df2e4 : Theme.gold-bright) : aug-row.rarity-color;
+                                clip: true;
+                                Image { x: 2px; y: 2px; width: 40px; height: 40px; source: a.icon; image-fit: contain; }
+                            }
+                            Label {
+                                x: 66px; y: 13px;
+                                width: parent.width - (aug-row.has-row-win ? 154px : 78px); height: 22px;
+                                text: a.title; font-size: 14px; font-weight: 700; color: a.rarity == 2 ? #d8b4fe : a.rarity == 1 ? Theme.gold-bright : Theme.ivory;
+                            }
+                            if aug-row.has-sig: Rectangle {
+                                x: 66px; y: 40px; width: 52px; height: 17px; border-radius: 2px;
+                                background: a.signature-gem ? #0a2528 : #261e0f;
+                                border-width: 1px;
+                                border-color: a.signature-gem ? #28d4c5 : Theme.gold;
+                                Label {
+                                    width: parent.width; height: parent.height;
+                                    text: a.signature-gem ? "✦ 伪彩" : "✦ 爽局";
+                                    horizontal-alignment: center; font-size: 9.5px; font-weight: 700;
+                                    color: a.signature-gem ? #4df2e4 : Theme.gold-bright;
+                                }
+                            }
+                            if a.tier != "" || (a.pick != "" && a.pick != "—"): Label {
+                                x: aug-row.has-sig ? 124px : 66px; y: 40px;
+                                width: parent.width - (aug-row.has-row-win ? (aug-row.has-sig ? 212px : 154px) : (aug-row.has-sig ? 136px : 78px)); height: 18px;
+                                text: a.tier + (a.tier != "" && (a.pick != "" && a.pick != "—") ? " · " : "") + ((a.pick != "" && a.pick != "—") ? "选 " + a.pick : "");
+                                color: Theme.muted; font-size: 11px;
+                            }
+                            private property <bool> has-letter-tier: a.tier-badge != "";
+                            if aug-row.has-letter-tier: TierDiamondCrest {
+                                x: parent.width - 118px; y: 18px; size: 34px;
+                                tier: a.tier-badge;
+                            }
+                            if aug-row.has-row-win: Label {
+                                x: parent.width - 80px; y: 14px; width: 68px; height: 15px;
+                                text: "胜率"; horizontal-alignment: right; color: Theme.muted; font-size: 10.5px;
+                            }
+                            if aug-row.has-row-win: NumLabel {
+                                x: parent.width - 84px; y: 31px; width: 72px; height: 26px;
+                                text: a.win; horizontal-alignment: right; font-size: 19px; font-weight: 700; color: Theme.gold-bright;
+                            }
+                            accessible-role: button; accessible-label: "查看" + a.title + "的说明"; forward-focus: card-focus;
+                            card-focus := FocusScope { focus-on-click: false; key-pressed(event) => { if event.text == " " || event.text == "\n" { root.expanded-augment = root.expanded-augment == index ? -1 : index; return accept; } return reject; } }
+                            card-touch := TouchArea { clicked => { card-focus.focus(); root.expanded-augment = root.expanded-augment == index ? -1 : index; } }
+                            if card-focus.has-focus: Rectangle { background: transparent; border-width: 1px; border-color: Theme.blue; border-radius: 3px; }
+                        }
+                    }
+                    if root.augments.length == 0 && root.detail-ready && !root.detail-failed: Label {
+                        accessible-role: text;
+                        accessible-label: root.augment-query != "" || root.rarity >= 0 ? "没有符合条件的强化符文" : "符文资料待更新";
+                        height: 36px;
+                        text: root.augment-query != "" || root.rarity >= 0 ? "无匹配海克斯" : "暂无符文数据";
+                        color: Theme.muted; font-size: 12px;
+                    }
+                }
+
+                // ----- TAB 1: BUILDS & COLOR-CODED SKILL ORDER -----
+                if root.detail-tab == 1: VerticalLayout {
+                    spacing: 9px;
+                    if root.build-lines.length > 0: SectionTitle { font-size: 13px; text: "出装与加点"; }
+                    if root.build-lines.length == 0 && root.detail-ready && !root.detail-failed: Label { height: 36px; text: "暂无出装方案"; color: Theme.muted; }
+                    if root.build-routes.length > 1: VerticalLayout {
+                        spacing: 6px;
+                        for route[index] in root.build-routes: Action {
+                            height: 30px; label: route; primary: root.build-route == index;
+                            clicked => { root.build-route = index; root.route-changed(index); }
+                        }
+                    }
+                    for line in root.build-lines: Panel {
+                        height: line.skills.length > 0 ? 162px : build-text.preferred-height + (line.icons.length > 0 ? 60px : 22px);
+                        build-text := Label {
+                            x: 12px; y: 9px; width: parent.width - 24px;
+                            height: line.skills.length > 0 ? 22px : self.preferred-height;
+                            text: line.skills.length > 0 ? "1–18 级技能加点" : line.text;
+                            wrap: word-wrap; color: line.skills.length > 0 ? Theme.gold : Theme.ivory;
+                            font-size: 11.5px; font-weight: 600;
+                        }
+                        if line.skills.length > 0: Rectangle {
+                            x: 12px; y: 38px; width: parent.width - 24px; height: 114px;
+                            for key[index] in line.skills: Rectangle {
+                                x: mod(index, 6) * (self.width + 4px); y: floor(index / 6) * 38px;
+                                width: (parent.width - 20px) / 6; height: 32px;
+                                background: key == "R" ? #261e10 : #08151b;
+                                border-radius: 2px; border-width: 1px;
+                                border-color: key == "R" ? Theme.gold : #1e353f;
+                                NumLabel { x: 4px; y: 0px; width: 15px; height: 32px; text: index + 1; color: Theme.muted; font-size: 10.5px; font-weight: 500; }
+                                NumLabel {
+                                    x: 17px; y: 0px; width: parent.width - 19px; height: 32px;
+                                    text: key; horizontal-alignment: center; font-size: 13.5px; font-weight: 800;
+                                    color: key == "R" ? Theme.gold-bright : key == "Q" ? Theme.blue : key == "W" ? Theme.green : Theme.yellow;
+                                }
+                            }
+                        }
+                        if line.icons.length > 0: HorizontalLayout {
+                            x: 12px; y: build-text.y + build-text.height + 8px;
+                            height: 36px; width: min(parent.width - 24px, line.icons.length * 42px); spacing: 6px;
+                            for icon in line.icons: Rectangle {
+                                width: 36px; height: 36px; background: #0a1019; border-width: 1px; border-color: Theme.gold-deep; border-radius: 2px; clip: true;
+                                Image { x: 1px; y: 1px; width: 34px; height: 34px; source: icon; image-fit: contain; }
+                            }
+                        }
+                    }
+                }
+
+                // ----- TAB 2: GUIDES & STAGE REFERENCE -----
+                if root.detail-tab == 2 && root.guides.length > 0: VerticalLayout {
+                    spacing: 6px;
+                    SectionTitle { font-size: 13px; text: "外部攻略"; }
+                    for title[index] in root.guides: Action {
+                        height: 32px; has-icon: true; icon: @image-url("assets/book.svg");
+                        label: title; description: "打开攻略：" + title;
+                        enabled: !root.offline && !root.action-busy;
+                        clicked => { root.player-action("guide", index); }
+                    }
+                }
+                if root.detail-tab == 2: Action {
+                    height: 32px; label: root.stage-open ? "收起分阶段胜率" : "分阶段胜率参考";
+                    clicked => { if root.stage-open { root.stage-reset(); } else { root.stage-open = true; root.stage-request(false); } }
+                }
+                if root.detail-tab == 2 && root.stage-open: VerticalLayout {
+                    spacing: 8px;
+                    SegmentBar {
+                        labels: ["整体", "第 1 次", "第 2 次", "第 3 次", "第 4 次"];
+                        current: root.stage-index;
+                        changed current => { root.stage-select(self.current); }
+                    }
+                    if root.stage-status != "": Label { height: max(20px, self.preferred-height); wrap: word-wrap; text: root.stage-status; color: Theme.muted; font-size: 11px; }
+                    if !root.side-mode: Action {
+                        height: 30px; has-icon: true; icon: @image-url("assets/refresh.svg");
+                        busy: root.stage-busy; label: root.stage-busy ? "读取中…" : "刷新分阶段统计";
+                        enabled: !root.stage-busy && !root.side-mode; clicked => { root.stage-request(true); }
+                    }
+                    VerticalLayout {
+                        spacing: 6px;
+                        for row in root.stage-rows: Panel {
+                            height: 58px;
+                            Label { x: 12px; y: 8px; width: parent.width - 96px; height: 22px; text: row.name; font-size: 13px; font-weight: 600; color: Theme.gold-bright; }
+                            Label { x: 12px; y: 32px; width: parent.width - 96px; height: 18px; text: "选 " + row.pick + " · 样本 " + row.samples; color: Theme.muted; font-size: 11px; }
+                            NumLabel { x: parent.width - 84px; y: 15px; width: 72px; height: 26px; text: row.win; color: Theme.gold-bright; font-size: 18px; font-weight: 700; horizontal-alignment: right; }
+                        }
                     }
                 }
             }
         }
-    }
-    if root.expanded-augment >= 0 && root.expanded-augment < root.augments.length && root.detail-tab == 0: Panel {
-        x: 12px; y: root.description-top; width: root.width - 24px; height: root.description-height;
-        TouchArea { }
-        SectionTitle { x: 14px; y: 10px; width: parent.width - 62px; height: 28px; text: root.augments[root.expanded-augment].title; }
-        Action { x: parent.width - 40px; y: 5px; width: 34px; min-width: 0px; height: 34px; icon-only: true; icon: @image-url("assets/x.svg"); description: "关闭符文说明"; quiet: true; clicked => { root.expanded-augment = -1; } }
-        desc-scroll := Flickable { x: 14px; y: 50px; width: parent.width - 28px; height: 162px; viewport-width: self.width; viewport-height: description-text.preferred-height;
-            description-text := Text { width: desc-scroll.width; height: self.preferred-height; text: root.augments[root.expanded-augment].description; color: Theme.ivory; font-size: 12px; wrap: word-wrap; }
+
+        // Expanded Augment Description Drawer
+        if root.expanded-augment >= 0 && root.expanded-augment < root.augments.length && root.detail-tab == 0: Panel {
+            x: 12px; y: root.description-top; width: root.width - 24px; height: root.description-height;
+            TouchArea { }
+            SectionTitle { x: 14px; y: 10px; width: parent.width - 56px; text: root.augments[root.expanded-augment].title; }
+            Action { x: parent.width - 38px; y: 6px; width: 32px; min-width: 0px; height: 32px; icon-only: true; icon: @image-url("assets/x.svg"); description: "关闭符文说明"; quiet: true; clicked => { root.expanded-augment = -1; } }
+            Rectangle { x: 14px; y: 42px; width: parent.width - 28px; height: 1px; background: Theme.gold-deep; }
+            desc-scroll := Flickable {
+                x: 14px; y: 50px; width: parent.width - 28px; height: 162px;
+                viewport-width: self.width; viewport-height: description-text.preferred-height;
+                description-text := Text { width: desc-scroll.width; height: self.preferred-height; text: root.augments[root.expanded-augment].description; color: Theme.ivory; font-size: 12px; wrap: word-wrap; }
+            }
+        }
+
+        Scrollbar { x: root.width - 11px; y: scroll.y; height: scroll.height; content-height: scroll.viewport-height; offset <=> scroll.viewport-y; }
+
+        if root.action-notice != "": NoticeBar {
+            x: 10px; y: root.footer-top; width: root.width - 20px;
+            message: root.action-notice; dismissed => { root.action-notice = ""; }
+        }
+        if root.show-item-footer: Rectangle {
+            x: 0px; y: root.height - root.footer-height; width: root.width; height: root.footer-height; background: #0c1420;
+            Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: Theme.gold-deep; }
+            Action {
+                x: 12px; y: 12px; width: parent.width - 24px; height: 34px; primary: true; busy: root.action-busy;
+                label: root.action-busy ? "正在导入…" : "一键导入方案 " + (root.build-route + 1);
+                enabled: !root.action-busy; clicked => { root.player-action("quick-items", 0); }
+            }
         }
     }
-    Scrollbar { x: root.width - 13px; y: scroll.y; height: scroll.height; content-height: scroll.viewport-height; offset <=> scroll.viewport-y; }
-    if root.action-notice != "": NoticeBar { x: 10px; y: root.footer-top; width: root.width - 20px;
-        message: root.action-notice; dismissed => { root.action-notice = ""; }
-    }
-    if root.show-item-footer: Rectangle { x: 0px; y: root.height - root.footer-height; height: root.footer-height; background: Theme.surface;
-        Rectangle { height: 1px; background: Theme.stroke; }
-        Action { x: 12px; y: 13px; width: parent.width - 24px; primary: true; busy: root.action-busy; label: root.action-busy ? "正在配置装备方案…" : "导入路线 " + (root.build-route + 1) + " 到游戏商店"; enabled: !root.action-busy; clicked => { root.player-action("prepare-items",0); } }
-    }
-    }
-    Rectangle { visible: root.item-confirm; x: 0px; y: 0px; background: #000000b8;
-        TouchArea { clicked => { root.player-action("cancel",0); } }
-        FocusScope { focus-on-click: false; enabled: root.item-confirm;
-            key-pressed(event) => { if event.text == Key.Escape { root.player-action("cancel",0); return accept; }
-                if event.text == Key.Tab || event.text == Key.Backtab { if cancel-items.focused { confirm-items.focus(); } else { cancel-items.focus(); } return accept; } return reject; }
-            Panel { x: 12px; y: (root.height - 260px)/2; width: root.width - 24px; height: 260px;
+
+    // Item Import Confirmation Modal
+    Rectangle {
+        visible: root.item-confirm; x: 0px; y: 0px; background: #060c14c8;
+        TouchArea { clicked => { root.player-action("cancel", 0); } }
+        FocusScope {
+            focus-on-click: false; enabled: root.item-confirm;
+            key-pressed(event) => {
+                if event.text == Key.Escape { root.player-action("cancel", 0); return accept; }
+                if event.text == Key.Tab || event.text == Key.Backtab { if cancel-items.focused { confirm-items.focus(); } else { cancel-items.focus(); } return accept; }
+                return reject;
+            }
+            Panel {
+                x: 12px; y: (root.height - 252px) / 2; width: root.width - 24px; height: 252px;
                 TouchArea { }
-                SectionTitle { x: 20px; y: 16px; height: 28px; text: "确认配置装备方案"; }
-                Label { x: 20px; y: 57px; width: parent.width - 40px; height: 126px; wrap: word-wrap; text: root.item-summary; }
-                HorizontalLayout { x: 20px; y: 204px; width: parent.width - 40px; height: 36px; spacing: 12px;
-                    cancel-items := Action { label: "取消"; clicked => { root.player-action("cancel",0); } }
-                    confirm-items := Action { label: "确认配置"; primary: true; clicked => { root.player-action("confirm-items",0); } }
+                SectionTitle { x: 18px; y: 16px; text: "确认导入装备方案"; }
+                Label { x: 18px; y: 52px; width: parent.width - 36px; height: 126px; wrap: word-wrap; text: root.item-summary; color: Theme.muted; font-size: 12px; }
+                HorizontalLayout {
+                    x: 18px; y: 198px; width: parent.width - 36px; height: 34px; spacing: 10px;
+                    cancel-items := Action { label: "取消"; clicked => { root.player-action("cancel", 0); } }
+                    confirm-items := Action { label: "确认导入"; primary: true; clicked => { root.player-action("confirm-items", 0); } }
                 }
             }
         }

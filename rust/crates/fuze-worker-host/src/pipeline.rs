@@ -10,10 +10,21 @@ use fuze_contract::{
 use fuze_data::Prepared;
 use fuze_native_overlay::native::HiddenOverlay;
 use fuze_runtime::{
-    gate::Selection,
+    gate::{Mode, Selection},
     session::{FrameKey, Phase, Session, Ticket},
 };
 use std::time::{Duration, Instant};
+struct InFlightOcr {
+    ticket: Ticket,
+    identity: Identity,
+    layout: fuze_contract::Layout,
+    roi_bytes: usize,
+    started: Instant,
+    captured: u64,
+    evidence: Option<fuze_contract::selection_pixels::Evidence>,
+    pick_visual: Option<crate::augment_picks::VisualSnapshot>,
+    discarded: bool,
+}
 pub struct Pipeline {
     pub(crate) picks: crate::augment_picks::Recorder,
     pub(crate) tencent: Option<crate::tencent_data::Pending>,
@@ -31,6 +42,7 @@ pub struct Pipeline {
     pub last_capture: Option<Instant>,
     session: Session,
     pub worker: Supervisor,
+    in_flight: Option<InFlightOcr>,
     pub overlay: HiddenOverlay,
     capture: Option<Box<dyn CaptureFeed>>,
     dataset: String,
@@ -67,6 +79,21 @@ fn finish_session(
         Ok(snapshot)
     }
 }
+
+fn capture_delay(source: &str, fast_active: bool, mode: Mode, interval: u64) -> Option<u64> {
+    if !fast_active {
+        Some(500)
+    } else if source.starts_with("screen-") {
+        Some(if matches!(mode, Mode::Pending | Mode::Selection) {
+            interval
+        } else {
+            500
+        })
+    } else {
+        None
+    }
+}
+
 impl Pipeline {
     pub fn scheduling(&self) -> (fuze_runtime::gate::Mode, u64, Option<u8>) {
         let (d, next) = self.session.level_schedule(self.now());
@@ -161,6 +188,7 @@ impl Pipeline {
             last_capture: None,
             session,
             worker,
+            in_flight: None,
             overlay,
             capture: None,
             dataset,
@@ -181,10 +209,16 @@ impl Pipeline {
             return Ok(false);
         }
         self.capture = None;
+        self.in_flight = None;
         self.worker.stop()?;
         self.closed = true;
         self.frames.clear();
         Ok(true)
+    }
+    fn discard_in_flight(&mut self) {
+        if let Some(job) = &mut self.in_flight {
+            job.discarded = true;
+        }
     }
     pub fn dataset(&self) -> &str {
         &self.dataset
@@ -199,10 +233,17 @@ impl Pipeline {
         if self.closed {
             None
         } else {
+            let now = self.now();
             self.picks
-                .capture_at(self.session.wake_at(self.now()), self.next_capture_at)
+                .capture_at(self.session.wake_at(now), self.next_capture_at)
                 .map(|at| {
-                    let at = at.max(self.next_capture_at);
+                    let at = if self.in_flight.is_some() {
+                        // Poll in-flight OCR every 25ms and never block fast pixel-gate dismissal.
+                        at.min(self.next_capture_at.max(now))
+                            .min(now.saturating_add(25))
+                    } else {
+                        at.max(self.next_capture_at)
+                    };
                     self.retention
                         .deadline()
                         .map_or(at, |deadline| at.min(deadline))
@@ -236,6 +277,7 @@ impl Pipeline {
     }
     pub fn phase(&mut self, phase: Phase) -> Result<()> {
         if let Some(cleanup) = self.session.update_phase(phase)? {
+            self.discard_in_flight();
             self.retention = Default::default();
             self.screen_gate = Default::default();
             self.frames.clear();
@@ -249,6 +291,7 @@ impl Pipeline {
                 return Err("overlay-reset");
             }
             if matches!(phase, Phase::Disconnected | Phase::PostGame) {
+                self.in_flight = None;
                 self.worker.stop()?;
                 self.closed = true;
                 self.frames.clear();
@@ -278,6 +321,7 @@ impl Pipeline {
             return Err("capture-phase");
         }
         self.capture = None;
+        self.discard_in_flight();
         self.retention = Default::default();
         self.screen_gate = Default::default();
         self.frames.clear();
@@ -294,41 +338,13 @@ impl Pipeline {
         self.next_capture_at = 0;
         Ok(())
     }
-    pub fn capture_game(&mut self, target: fuze_capture::target::GameWindow) -> Result<()> {
-        self.picks.cancel();
-        if self.closed || self.overlay.cancellation().cancelled() || self.wake_at().is_none() {
-            return Err("capture-phase");
-        }
-        self.capture = None;
-        self.retention = Default::default();
-        self.screen_gate = Default::default();
-        self.frames.clear();
-        let cleanup = self.session.capture_replaced()?;
-        if !self
-            .overlay
-            .reset(cleanup.generation, self.dataset.clone())?
-        {
-            return Err("overlay-reset");
-        }
-        self.capture_failure = None;
-        match OwnedWindowStream::start_game(target) {
-            Ok(stream) => {
-                self.capture = Some(Box::new(stream));
-                self.capture_state = "waiting-frame";
-            }
-            Err(error) => {
-                self.capture_failure = Some(fuze_capture::native::failure_details(&*error));
-                return Err("capture-start");
-            }
-        }
-        Ok(())
-    }
     pub fn capture_owned(&mut self, hwnd: isize, visible_ci: bool) -> Result<()> {
         self.picks.cancel();
         if self.closed || self.wake_at().is_none() {
             return Err("capture-phase");
         }
         self.capture = None;
+        self.discard_in_flight();
         self.retention = Default::default();
         self.screen_gate = Default::default();
         self.frames.clear();
@@ -353,6 +369,14 @@ impl Pipeline {
         Ok(())
     }
     pub fn recognize(&mut self, key: FrameKey, atlas: &Atlas<'_>) -> Result<Option<Delivery>> {
+        self.recognize_with_icons(key, atlas, None)
+    }
+    fn recognize_with_icons(
+        &mut self,
+        key: FrameKey,
+        atlas: &Atlas<'_>,
+        icons: Option<Vec<u8>>,
+    ) -> Result<Option<Delivery>> {
         if self.closed || self.cancel_if_requested()? {
             return Ok(None);
         }
@@ -360,12 +384,13 @@ impl Pipeline {
             return Ok(None);
         };
         let started = Instant::now();
-        let request = Request::from_atlas(
+        let request = Request::from_atlas_with_icons(
             Identity {
                 generation: ticket.generation,
                 sequence: ticket.sequence,
             },
             atlas,
+            icons,
         );
         let roi_bytes = request.pixels.len();
         if self.diagnostic_active {
@@ -470,10 +495,176 @@ impl Pipeline {
             total_ms: started.elapsed().as_secs_f64() * 1000.,
         }))
     }
+    fn begin_async_recognize(
+        &mut self,
+        key: FrameKey,
+        atlas: &Atlas<'_>,
+        icons: Option<Vec<u8>>,
+        captured: u64,
+        evidence: Option<fuze_contract::selection_pixels::Evidence>,
+        pick_visual: Option<crate::augment_picks::VisualSnapshot>,
+    ) -> Result<()> {
+        if self.closed || self.in_flight.is_some() || self.cancel_if_requested()? {
+            return Ok(());
+        }
+        let Some(ticket) = self.session.begin(key, self.now()) else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let request = Request::from_atlas_with_icons(
+            Identity {
+                generation: ticket.generation,
+                sequence: ticket.sequence,
+            },
+            atlas,
+            icons,
+        );
+        let roi_bytes = request.pixels.len();
+        let identity = match self.worker.submit(request) {
+            Ok(id) => id,
+            Err(error) => {
+                self.session.fail(ticket, self.now());
+                return Err(error);
+            }
+        };
+        self.in_flight = Some(InFlightOcr {
+            ticket,
+            identity,
+            layout: atlas.layout,
+            roi_bytes,
+            started,
+            captured,
+            evidence,
+            pick_visual,
+            discarded: false,
+        });
+        Ok(())
+    }
+    fn poll_in_flight(&mut self) -> Result<Option<Delivery>> {
+        let Some(job) = self.in_flight.take() else {
+            return Ok(None);
+        };
+        let reply = match self.worker.try_poll(job.identity) {
+            Some(Ok(reply)) => reply,
+            Some(Err(error)) => {
+                self.session.fail(job.ticket, self.now());
+                self.picks.cancel();
+                return Err(error);
+            }
+            None => {
+                if job.started.elapsed() >= Duration::from_secs(3) {
+                    let error = self.worker.fail_pending("worker-timeout");
+                    self.session.fail(job.ticket, self.now());
+                    self.picks.cancel();
+                    return Err(error);
+                }
+                self.in_flight = Some(job);
+                return Ok(None);
+            }
+        };
+        if job.discarded
+            || self.closed
+            || self.cancel_if_requested()?
+            || job.ticket.generation != self.session.generation()
+            || {
+                let invalidated_at = self.picks.invalidated_at();
+                invalidated_at != 0 && job.captured <= invalidated_at
+            }
+        {
+            self.session.discard(job.ticket);
+            return Ok(None);
+        }
+        let Reply::Result {
+            mut slots,
+            mut title_kind,
+            title_reads,
+            ocr_ms,
+            ..
+        } = reply
+        else {
+            self.session.fail(job.ticket, self.now());
+            return Err("worker-result");
+        };
+        if slots.layout() != job.layout || title_reads.layout() != job.layout {
+            self.session.fail(job.ticket, self.now());
+            return Err("worker-layout");
+        }
+        let accepted = self.screen_gate.accept_titles(&slots, title_kind);
+        if !accepted {
+            slots.fill(fuze_contract::Slot::Unreadable);
+            title_kind = TitleKind::Unknown;
+        }
+        let selection = match title_kind {
+            TitleKind::StatShard => Selection::StatShard,
+            TitleKind::SkillChoice => Selection::SkillChoice,
+            TitleKind::Candidate => Selection::Candidate,
+            TitleKind::Unknown => Selection::Unknown,
+        };
+        let now = self.now();
+        let Some(snapshot) = finish_session(&mut self.session, job.ticket, slots, selection, now)?
+        else {
+            return Ok(None);
+        };
+        self.title_reads = title_reads;
+        let display = self
+            .retention
+            .apply(&snapshot.slots, title_kind, self.now());
+        let mut shown = snapshot.clone();
+        self.capture_state = if title_kind == TitleKind::StatShard {
+            "stat-shards"
+        } else if display.retained {
+            "retaining"
+        } else {
+            "receiving"
+        };
+        shown.slots = display.slots;
+        self.frames.publish(
+            shown.clone(),
+            display.visible,
+            display.retained,
+            self.retention
+                .deadline()
+                .map(|ms| self.epoch + Duration::from_millis(ms)),
+        );
+        if let Some(art) = self.art.as_mut() {
+            art.request(&shown.slots);
+            art.poll(&self.overlay);
+        }
+        if !self.overlay.update_retained(
+            shown,
+            self.retention
+                .deadline()
+                .map(|ms| self.epoch + Duration::from_millis(ms)),
+        )? {
+            return Err("overlay-delivery");
+        }
+        if job.evidence == Some(fuze_contract::selection_pixels::Evidence::Visible) {
+            self.picks
+                .offer_visual(&snapshot.slots, title_kind, job.captured, job.pick_visual);
+        }
+        if job.evidence == Some(fuze_contract::selection_pixels::Evidence::Visible)
+            || title_kind == TitleKind::SkillChoice
+        {
+            self.session.screen_visible(self.now());
+        }
+        Ok(Some(Delivery {
+            title_kind,
+            display_visible: display.visible,
+            retained: display.retained,
+            snapshot,
+            roi_bytes: job.roi_bytes,
+            ocr_ms,
+            total_ms: job.started.elapsed().as_secs_f64() * 1000.,
+        }))
+    }
     /// At most one capture/readback/inference. Caller sleeps until wake_at or control event.
     pub fn tick_wgc(&mut self) -> Result<Option<Delivery>> {
         if self.cancel_if_requested()? {
             return Ok(None);
+        }
+        if let Some(delivery) = self.poll_in_flight()? {
+            self.expire_retained()?;
+            return Ok(Some(delivery));
         }
         if let Some(result) = self.tencent.as_ref().and_then(|p| p.poll()) {
             self.tencent = None;
@@ -496,17 +687,19 @@ impl Pipeline {
                 let _ = self.overlay.statistics(extra.statistics);
             }
         }
-        let saving = self.scheduling().0 == fuze_runtime::gate::Mode::Saving;
+        let saving = self.scheduling().0 == Mode::Saving;
         if let Some(capture) = self.capture.as_mut() {
             capture.saving(saving);
         }
-        let recognition_due = self.now() >= self.next_capture_at
+        let recognition_due = self.in_flight.is_none()
+            && self.now() >= self.next_capture_at
             && self
                 .session
                 .wake_at(self.now())
                 .is_some_and(|at| self.now() >= at);
-        let capture_due =
-            self.now() >= self.next_capture_at && self.wake_at().is_some_and(|at| self.now() >= at);
+        let fast_active = recognition_due || self.in_flight.is_some();
+        let capture_due = self.now() >= self.next_capture_at
+            && (self.in_flight.is_some() || self.wake_at().is_some_and(|at| self.now() >= at));
         let diagnostic_due = self.diagnostics.begin();
         if !capture_due && !diagnostic_due {
             self.expire_retained()?;
@@ -528,6 +721,7 @@ impl Pipeline {
         self.diagnostic_active = diagnostic_due;
         self.diagnostic_ocr = None;
         let mut diagnostic_sample = None;
+        let mut ready_at = None;
         capture.pick_probe(self.picks.probe());
         let captured = crate::augment_picks::Recorder::timestamp();
         let result = (|| match capture
@@ -548,11 +742,9 @@ impl Pipeline {
                     ));
                 }
                 self.last_capture = Some(Instant::now());
+                ready_at = Some(self.now());
                 self.capture_state = "receiving";
                 self.busy_streak = 0;
-                if capture.source().starts_with("screen-") || !recognition_due {
-                    self.next_capture_at = self.now().saturating_add(500);
-                }
                 let key = FrameKey {
                     epoch: capture.key().0,
                     sequence: capture.key().1,
@@ -564,7 +756,7 @@ impl Pipeline {
                 let pick_pixels = capture.pick_pixels();
                 // An immediate next offer, including a different layout or a
                 // champion skill choice, can share the frame that shows the new icon.
-                self.picks.frame(
+                let picked_now = self.picks.frame(
                     if black_absence { None } else { evidence },
                     pick_pixels,
                     captured,
@@ -580,13 +772,49 @@ impl Pipeline {
                     evidence
                 };
                 let now = self.now();
+                if picked_now {
+                    match evidence {
+                        Some(
+                            fuze_contract::selection_pixels::Evidence::Visible
+                            | fuze_contract::selection_pixels::Evidence::TitlesOnly,
+                        ) => {
+                            // A chained next offer is already visible on the same frame:
+                            // advance selection_cycle (unlocking any prior manual dismissal)
+                            // and discard any older round's in-flight OCR without closing the new screen.
+                            self.discard_in_flight();
+                            self.retention = Default::default();
+                            self.frames.clear();
+                            self.frames.advance_cycle();
+                            self.overlay.visible(false)?;
+                        }
+                        Some(fuze_contract::selection_pixels::Evidence::Partial) => {
+                            // Clear the finished round's cards immediately while keeping fast
+                            // Selection cadence in case a chained offer is animating in.
+                            self.clear_selection()?;
+                        }
+                        _ => {
+                            self.screen_gate.close_now();
+                            self.clear_selection()?;
+                            self.session.screen_probe(false, true, now);
+                            self.capture_state = "waiting-selection";
+                            return Ok(None);
+                        }
+                    }
+                }
                 let screen = evidence.map(|e| (e, self.screen_gate.observe(e, now)));
-                if screen.as_ref().is_some_and(|(_, decision)| decision.closed) {
+                let screen_closed = screen.as_ref().is_some_and(|(_, decision)| decision.closed);
+                if screen_closed {
                     self.clear_selection()?;
                 }
                 if !recognition_due {
-                    // Pending-click confirmation only: no OCR, level-gate input or new offers.
-                    self.capture_state = "waiting-selection";
+                    // Pending-click confirmation or fast pixel dismissal while OCR is in flight:
+                    // never start an overlapping OCR job.
+                    if screen_closed {
+                        self.session.screen_probe(false, true, now);
+                    }
+                    if self.in_flight.is_none() {
+                        self.capture_state = "waiting-selection";
+                    }
                     return Ok(None);
                 }
                 if let Some((evidence, decision)) = screen {
@@ -606,33 +834,61 @@ impl Pipeline {
                 if let Some(sample) = &mut diagnostic_sample {
                     sample.metadata["stage"] = serde_json::json!("ocr");
                 }
-                let delivery = self.recognize(key, &atlas)?;
-                if evidence == Some(fuze_contract::selection_pixels::Evidence::Visible) {
-                    if let (Some(d), Some(pixels)) = (&delivery, capture.diagnostic_pixels()) {
-                        // The raw snapshot identifies only freshly read slots. Never
-                        // pass the display retainer's substituted cards to the picker.
-                        self.picks.offer(
-                            &d.snapshot.slots,
-                            d.title_kind,
-                            captured,
-                            pixels.screen,
-                            pick_pixels,
-                        );
-                    } else {
-                        self.picks.clear_offer();
+                let visible = evidence == Some(fuze_contract::selection_pixels::Evidence::Visible);
+                let icons = (visible
+                    && std::env::var("FUZE_ENABLE_ICON_FASTPATH").as_deref() == Ok("1"))
+                .then(|| pick_pixels.and_then(|p| p.card_icons_rgb64(atlas.layout)))
+                .flatten();
+                let pick_visual = if visible {
+                    let screen_size = pick_pixels
+                        .map(|p| p.screen)
+                        .or_else(|| capture.diagnostic_pixels().map(|p| p.screen));
+                    screen_size.and_then(|screen| {
+                        self.picks
+                            .snapshot_visual(atlas.layout, screen, pick_pixels)
+                    })
+                } else {
+                    None
+                };
+                if diagnostic_due {
+                    let delivery = self.recognize_with_icons(key, &atlas, icons)?;
+                    if visible {
+                        if let Some(d) = &delivery {
+                            // The raw snapshot identifies only freshly read slots. Never
+                            // pass the display retainer's substituted cards to the picker.
+                            self.picks.offer_visual(
+                                &d.snapshot.slots,
+                                d.title_kind,
+                                captured,
+                                pick_visual,
+                            );
+                        } else {
+                            self.picks.clear_offer();
+                        }
                     }
+                    if visible
+                        || delivery
+                            .as_ref()
+                            .is_some_and(|d| d.title_kind == TitleKind::SkillChoice)
+                    {
+                        self.session.screen_visible(self.now());
+                    }
+                    Ok(delivery)
+                } else {
+                    self.begin_async_recognize(
+                        key,
+                        &atlas,
+                        icons,
+                        captured,
+                        evidence,
+                        pick_visual,
+                    )?;
+                    self.poll_in_flight()
                 }
-                if evidence == Some(fuze_contract::selection_pixels::Evidence::Visible)
-                    || delivery
-                        .as_ref()
-                        .is_some_and(|d| d.title_kind == TitleKind::SkillChoice)
-                {
-                    self.session.screen_visible(self.now());
-                }
-                Ok(delivery)
             }
             FrameStatus::Resized => {
                 self.picks.cancel();
+                self.discard_in_flight();
                 self.capture_state = "resizing";
                 self.retention = Default::default();
                 self.screen_gate = Default::default();
@@ -659,6 +915,7 @@ impl Pipeline {
             }
             FrameStatus::Suspended => {
                 self.picks.cancel();
+                self.discard_in_flight();
                 self.capture_state = "suspended";
                 self.retention = Default::default();
                 self.screen_gate = Default::default();
@@ -669,10 +926,20 @@ impl Pipeline {
             }
             FrameStatus::Timeout | FrameStatus::Duplicate => {
                 self.capture_state = "waiting-frame";
-                self.next_capture_at = self.now().saturating_add(500);
+                let (mode, interval, _) = self.scheduling();
+                let delay =
+                    capture_delay(capture.source(), fast_active, mode, interval).unwrap_or(500);
+                self.next_capture_at = self.now().saturating_add(delay);
                 Ok(None)
             }
         })();
+        if let Some(at) = ready_at {
+            // The first visible frame can move the gate into Selection while being processed.
+            let (mode, interval, _) = self.scheduling();
+            if let Some(delay) = capture_delay(capture.source(), fast_active, mode, interval) {
+                self.next_capture_at = at.saturating_add(delay);
+            }
+        }
         if diagnostic_due
             && self
                 .diagnostics
@@ -719,6 +986,7 @@ impl Pipeline {
         result
     }
     fn clear_selection(&mut self) -> Result<()> {
+        self.discard_in_flight();
         self.retention = Default::default();
         self.frames.end_selection();
         self.overlay.visible(false).map(|_| ())
@@ -754,6 +1022,40 @@ impl Drop for Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_screen_sources_preserve_the_level_gate_burst_cadence() {
+        for source in ["screen-stream", "screen-bitmap"] {
+            let mut session = Session::new("zh-CN@fixture".into()).unwrap();
+            session.update_phase(Phase::InProgress).unwrap();
+
+            let (fallback, _) = session.level_schedule(0);
+            assert_eq!(fallback.mode, Mode::Fallback);
+            assert_eq!(
+                capture_delay(source, true, fallback.mode, fallback.interval_ms),
+                Some(500)
+            );
+
+            session.update_level(3, 0);
+            for (at, mode) in [(0, Mode::Pending), (250, Mode::Selection)] {
+                session.screen_probe(mode == Mode::Selection, false, at);
+                let (decision, _) = session.level_schedule(at);
+                assert_eq!(decision.mode, mode);
+                let next = at + capture_delay(source, true, mode, decision.interval_ms).unwrap();
+                let expected_step = if mode == Mode::Selection { 120 } else { 250 };
+                assert_eq!(next.max(session.wake_at(at).unwrap()), at + expected_step);
+                assert_eq!(
+                    capture_delay(source, false, mode, decision.interval_ms),
+                    Some(500)
+                );
+            }
+        }
+        assert_eq!(
+            capture_delay("window-stream", true, Mode::Fallback, 1500),
+            None
+        );
+    }
+
     #[test]
     fn expired_completed_jobs_report_exhaustion_instead_of_silently_stopping() {
         let mut session = Session::new("zh-CN@fixture".into()).unwrap();

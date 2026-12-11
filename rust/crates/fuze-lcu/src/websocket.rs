@@ -1,6 +1,10 @@
 //! Async WinHTTP: only owner thread starts operations; CloseHandle cancels pending IO.
 //! Callback context/buffer remain owned until HANDLE_CLOSING, including failed handshakes.
-use crate::{events::Fragments, transport::Header, Credentials, Error, Result};
+use crate::{
+    events::{Fragments, Invalidation, SUBSCRIPTIONS},
+    transport::Header,
+    Credentials, Error, Result,
+};
 use std::{
     cell::UnsafeCell,
     ffi::c_void,
@@ -13,6 +17,9 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::Networking::WinHttp::*;
+const RECEIVE_BYTES: usize = 16 * 1024;
+const POLL_LIMIT: usize = 32;
+
 struct Handle(*mut c_void);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -31,7 +38,7 @@ struct State {
     send: SyncSender<Event>,
     wake: Thread,
     header: Header,
-    buffer: UnsafeCell<[u8; 4096]>,
+    buffer: UnsafeCell<[u8; RECEIVE_BYTES]>,
     overflow: std::sync::atomic::AtomicBool,
 }
 
@@ -115,12 +122,30 @@ mod tests {
                     .unwrap()
                     .trim_end_matches('\0');
                 stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).unwrap();
-                let mut subscription = [0u8; 128];
-                assert!(stream.read(&mut subscription).unwrap() > 0);
-                let event=br#"[8,"OnJsonApiEvent",{"uri":"/riotclient/region-locale","eventType":"Update","data":{"locale":"zh_CN"}}]"#;
+                for &(_, expected, _) in SUBSCRIPTIONS {
+                    let mut header = [0u8; 2];
+                    stream.read_exact(&mut header).unwrap();
+                    assert_eq!(header, [0x81, 0x80 | expected.len() as u8]);
+                    let mut mask = [0u8; 4];
+                    stream.read_exact(&mut mask).unwrap();
+                    let mut subscription = vec![0; expected.len()];
+                    stream.read_exact(&mut subscription).unwrap();
+                    for (i, byte) in subscription.iter_mut().enumerate() {
+                        *byte ^= mask[i % mask.len()];
+                    }
+                    assert_eq!(subscription, expected);
+                }
+                let event = serde_json::to_vec(&serde_json::json!([
+                    8,
+                    "OnJsonApiEvent_riotclient_region-locale",
+                    {"uri":"/riotclient/region-locale","eventType":"Update","data":{"locale":"zh_CN","padding":" ".repeat(20 * 1024)}}
+                ])).unwrap();
                 stream.write_all(&[1, 20]).unwrap();
                 stream.write_all(&event[..20]).unwrap();
-                stream.write_all(&[128, (event.len() - 20) as u8]).unwrap();
+                stream.write_all(&[128, 126]).unwrap();
+                stream
+                    .write_all(&((event.len() - 20) as u16).to_be_bytes())
+                    .unwrap();
                 stream.write_all(&event[20..]).unwrap();
                 // The client cancels a pending async receive; peer must observe closure.
                 let mut end = [0u8; 64];
@@ -139,6 +164,8 @@ mod tests {
                     std::thread::park_timeout(Duration::from_millis(20));
                 }
                 assert!(socket.event_observed);
+                assert!(socket.take_locale_changed());
+                assert!(!socket.take_locale_changed());
                 drop(socket);
                 while weak.upgrade().is_some() {
                     assert!(Instant::now() < deadline, "callback-context-not-released");
@@ -233,8 +260,12 @@ pub struct Socket {
     receive: Receiver<Event>,
     fragments: Fragments,
     pending: bool,
+    full_dirty: bool,
+    champ_select_dirty: bool,
+    locale_changed: bool,
     pub event_observed: bool,
 }
+
 impl Socket {
     pub(crate) fn connect(credentials: &Credentials) -> Result<Self> {
         Self::connect_inner(credentials, true)
@@ -287,12 +318,12 @@ impl Socket {
                 null(),
                 0,
             ))?;
-            let (send, receive) = mpsc::sync_channel(8);
+            let (send, receive) = mpsc::sync_channel(POLL_LIMIT);
             let state = Arc::new(State {
                 send,
                 wake: std::thread::current(),
                 header: Header::new(credentials),
-                buffer: UnsafeCell::new([0; 4096]),
+                buffer: UnsafeCell::new([0; RECEIVE_BYTES]),
                 overflow: std::sync::atomic::AtomicBool::new(false),
             });
             let mask = WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING
@@ -352,18 +383,18 @@ impl Socket {
                 return Err(Error::Transport);
             }
             let socket = Handle(raw);
-            // Match the existing LCU WAMP subscription. Only relevant events leave the parser.
-            static SUBSCRIPTION: &[u8] = br#"[5,"OnJsonApiEvent"]"#;
-            if WinHttpWebSocketSend(
-                socket.0,
-                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
-                SUBSCRIPTION.as_ptr().cast(),
-                SUBSCRIPTION.len() as u32,
-            ) != 0
-            {
-                return Err(Error::Transport);
+            for &(_, subscription, _) in SUBSCRIPTIONS {
+                if WinHttpWebSocketSend(
+                    socket.0,
+                    WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                    subscription.as_ptr().cast(),
+                    subscription.len() as u32,
+                ) != 0
+                {
+                    return Err(Error::Transport);
+                }
+                await_status(&receive, WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE)?;
             }
-            await_status(&receive, WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE)?;
             let mut this = Self {
                 socket,
                 _request: request,
@@ -373,6 +404,9 @@ impl Socket {
                 receive,
                 fragments: Fragments::default(),
                 pending: false,
+                full_dirty: false,
+                champ_select_dirty: false,
+                locale_changed: false,
                 event_observed: false,
             };
             this.start_receive()?;
@@ -387,7 +421,7 @@ impl Socket {
             WinHttpWebSocketReceive(
                 self.socket.0,
                 (*self.state.buffer.get()).as_mut_ptr().cast(),
-                4096,
+                RECEIVE_BYTES as u32,
                 null_mut(),
                 null_mut(),
             )
@@ -398,7 +432,7 @@ impl Socket {
         self.pending = true;
         Ok(())
     }
-    /// At most 8 completions per call; coalesced boolean, never an unbounded event queue.
+    /// Drain up to 32 completions and report whether any authenticated reads should refresh.
     pub fn poll(&mut self) -> Result<bool> {
         if self
             .state
@@ -408,11 +442,13 @@ impl Socket {
             return Err(Error::ResponseLimit);
         }
         let mut dirty = false;
-        for _ in 0..8 {
+        for _ in 0..POLL_LIMIT {
             let Ok(event) = self.receive.try_recv() else {
                 break;
             };
-            if event.status != WINHTTP_CALLBACK_STATUS_READ_COMPLETE || event.size > 4096 {
+            if event.status != WINHTTP_CALLBACK_STATUS_READ_COMPLETE
+                || event.size as usize > RECEIVE_BYTES
+            {
                 return Err(Error::Transport);
             }
             if !matches!(
@@ -424,14 +460,33 @@ impl Socket {
             }
             self.pending = false;
             let bytes = unsafe { &(&*self.state.buffer.get())[..event.size as usize] };
-            let relevant = self.fragments.push(
+            let invalidation = self.fragments.push_invalidation(
                 bytes,
                 event.kind == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
             )?;
-            dirty |= relevant;
-            self.event_observed |= relevant;
+            if let Some(kind) = invalidation {
+                dirty = true;
+                match kind {
+                    Invalidation::Context => self.full_dirty = true,
+                    Invalidation::ChampSelect => self.champ_select_dirty = true,
+                    Invalidation::Locale => self.locale_changed = true,
+                }
+                self.event_observed = true;
+            }
             self.start_receive()?;
         }
         Ok(dirty)
+    }
+
+    pub(crate) fn take_full_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.full_dirty)
+    }
+
+    pub(crate) fn take_champ_select_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.champ_select_dirty)
+    }
+
+    pub(crate) fn take_locale_changed(&mut self) -> bool {
+        std::mem::take(&mut self.locale_changed)
     }
 }

@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use fuze_contract::wire::{self, ActiveBackend, Reply, Request};
 use fuze_ocr::backend::{Backend, Preference, ResilientRecognizer};
 use std::{collections::HashMap, fs, io, io::Read, path::PathBuf};
@@ -42,6 +44,17 @@ fn run() -> fuze_ocr::Result<()> {
         Preference::parse(&args[4])?,
     )?;
     engine.warm_up()?;
+    // PaddleOCR stays authoritative by default. A missing experimental bundle
+    // also falls back to title recognition.
+    let mut icon_encoder = if std::env::var("FUZE_ENABLE_ICON_FASTPATH").as_deref() == Ok("1") {
+        PathBuf::from(&args[1])
+            .parent()
+            .map(|p| p.join("vision"))
+            .filter(|dir| dir.join("manifest.json").is_file())
+            .and_then(|dir| fuze_ocr::icon_encoder::IconEncoder::load(&dir).ok())
+    } else {
+        None
+    };
     let backend = |e: &ResilientRecognizer| {
         if e.status().active == Backend::Cpu {
             ActiveBackend::Cpu
@@ -61,36 +74,39 @@ fn run() -> fuze_ocr::Result<()> {
     )?;
     let mut last = None;
     let mut reuse = fuze_ocr::reuse::TitleReuse::default();
-    let mut last_reads = fuze_contract::CardSlots::default();
     while let Some(request) = Request::read(&mut input)? {
         let id = request.id;
         if last.is_some_and(|old: wire::Identity| {
-            id.generation < old.generation || id.sequence <= old.sequence
+            id.generation < old.generation
+                || (id.generation == old.generation && id.sequence <= old.sequence)
         }) {
             return Err("worker-stale-request".into());
         }
         last = Some(id);
-        if let Some((slots, title_kind)) = reuse.get(&request) {
-            wire::write_reply(
-                &mut out,
-                &Reply::Result {
-                    id,
-                    slots,
-                    title_kind,
-                    title_reads: last_reads,
-                    ocr_ms: 0.0,
-                    backend: backend(&engine),
-                    fallback_count: engine.status().fallback_count,
-                },
-            )?;
-            continue;
-        }
-        let atlas = request.atlas()?;
-        let result = engine.run("gpu_inference_failed", |e| e.recognize_atlas(&atlas));
+        let result = if let (Some(encoder), Some(icons)) =
+            (icon_encoder.as_mut(), request.icons.as_deref())
+        {
+            // TitleReuse only compares title pixels. Icon-derived decisions
+            // must neither use that cache nor seed it.
+            let atlas = request.atlas()?;
+            engine.run("gpu_inference_failed", |e| {
+                e.recognize_atlas_with_icons(&atlas, None, Some(icons), Some(&mut *encoder))
+            })
+        } else if let Some(result) = reuse.get(&request) {
+            Ok(result)
+        } else {
+            let cached = reuse.matching_slots(&request);
+            let atlas = request.atlas()?;
+            let result = engine.run("gpu_inference_failed", |e| {
+                e.recognize_atlas_reusing(&atlas, cached.as_ref())
+            });
+            if let Ok(result) = &result {
+                reuse.remember(request, result, cached.as_ref());
+            }
+            result
+        };
         match result {
             Ok(result) => {
-                last_reads = result.title_reads;
-                reuse.remember(request, result.slots.clone(), result.title_kind);
                 wire::write_reply(
                     &mut out,
                     &Reply::Result {
