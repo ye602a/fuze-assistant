@@ -26,8 +26,52 @@ fn timer_interval_ms(animating: bool) -> u32 {
     if animating {
         32
     } else {
-        200
+        80
     }
+}
+
+unsafe fn valid_client_window(hwnd: HWND) -> Option<(i32, i32, i32)> {
+    if hwnd.is_null() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return None;
+    }
+    let mut rect: RECT = zeroed();
+    let mut origin: POINT = zeroed();
+    if GetClientRect(hwnd, &mut rect) == 0
+        || ClientToScreen(hwnd, &mut origin) == 0
+        || rect.right < 640
+        // Allow two extra client pixels for border or DPI rounding.
+        || (i64::from(rect.right) * 9 - i64::from(rect.bottom) * 16).abs()
+            > i64::from(rect.right) / 8 + 32
+    {
+        return None;
+    }
+    Some((origin.x, origin.y, rect.right))
+}
+
+unsafe fn find_ux_window(ux_pid: u32) -> HWND {
+    if ux_pid == 0 {
+        return null_mut();
+    }
+    struct Search {
+        target_pid: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let search = &mut *(lparam as *mut Search);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == search.target_pid && valid_client_window(hwnd).is_some() {
+            search.found = hwnd;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search {
+        target_pid: ux_pid,
+        found: null_mut(),
+    };
+    EnumWindows(Some(enum_cb), (&mut search as *mut Search) as LPARAM);
+    search.found
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -230,7 +274,7 @@ impl Strip {
                 self.state.pointer.set(Pointer::default());
                 InvalidateRect(self.hwnd, null(), 0);
             }
-            self.state.feedback(self.hwnd);
+            self.state.place(self.hwnd);
         }
     }
 }
@@ -346,35 +390,35 @@ impl State {
     unsafe fn place(&self, hwnd: HWND) {
         // Retry a timer change if the previous SetTimer call failed.
         self.sync_timer(hwnd);
+        let ux_pid = self.lobby.get().ux_pid;
         let fg = GetForegroundWindow();
-        if fg != self.foreground.replace(fg) {
-            let mut pid = 0;
-            GetWindowThreadProcessId(fg, &mut pid);
-            self.anchor
-                .set(if pid != 0 && pid == self.lobby.get().ux_pid {
-                    fg
-                } else {
-                    null_mut()
-                });
+        let mut fg_pid = 0;
+        if !fg.is_null() {
+            GetWindowThreadProcessId(fg, &mut fg_pid);
         }
-        let mut rect: RECT = zeroed();
-        let mut origin: POINT = zeroed();
-        if self.anchor.get().is_null()
-            || GetClientRect(fg, &mut rect) == 0
-            || ClientToScreen(fg, &mut origin) == 0
-            || IsIconic(fg) != 0
-            || rect.right < 640
-            // Allow two extra client pixels for border or DPI rounding.
-            || (i64::from(rect.right) * 9 - i64::from(rect.bottom) * 16).abs()
-                > i64::from(rect.right) / 8 + 32
-        {
+        let own_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+        let target_anchor = if fg_pid != 0 && fg_pid == ux_pid {
+            fg
+        } else if fg_pid == own_pid {
+            // Keep the grab strip visible when FUZE's own Champ Select window holds focus!
+            let existing = self.anchor.get();
+            if valid_client_window(existing).is_some() {
+                existing
+            } else {
+                find_ux_window(ux_pid)
+            }
+        } else {
+            null_mut()
+        };
+        self.foreground.set(fg);
+        self.anchor.set(target_anchor);
+        let Some(pos) = valid_client_window(target_anchor) else {
             if self.geometry.take().is_some() {
                 // Window visibility does not cancel the player's target. F9 remains registered.
                 ShowWindow(hwnd, SW_HIDE);
             }
             return;
-        }
-        let pos = (origin.x, origin.y, rect.right);
+        };
         if self.geometry.replace(Some(pos)) != Some(pos) {
             SetWindowPos(
                 hwnd,
@@ -392,7 +436,7 @@ impl State {
             let offset = bob(start.elapsed());
             if self.arrow_offset.replace(offset) != offset {
                 if let Some((hero, _)) = self.active.borrow().as_ref() {
-                    if let Some(bounds) = arrow_bounds(self.lobby.get().slots, *hero, rect.right) {
+                    if let Some(bounds) = arrow_bounds(self.lobby.get().slots, *hero, pos.2) {
                         InvalidateRect(hwnd, &bounds, 0);
                     }
                 }
@@ -470,8 +514,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 s.repaint(hwnd);
             }
             if let Some(id) = clicked {
-                if !s.anchor.get().is_null() && GetForegroundWindow() == s.anchor.get() {
-                    s.start(hwnd, id);
+                if !s.anchor.get().is_null() {
+                    let fg = GetForegroundWindow();
+                    let mut fg_pid = 0;
+                    if !fg.is_null() {
+                        GetWindowThreadProcessId(fg, &mut fg_pid);
+                    }
+                    let own_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+                    if fg == s.anchor.get() || fg_pid == own_pid {
+                        s.start(hwnd, id);
+                    }
                 }
             }
             0
@@ -639,7 +691,7 @@ mod tests {
     #[test]
     fn timer_runs_fast_only_for_animation() {
         assert_eq!(timer_interval_ms(true), 32);
-        assert_eq!(timer_interval_ms(false), 200);
+        assert_eq!(timer_interval_ms(false), 80);
     }
     #[test]
     fn arrow_tracks_target_id_and_portraits_remain_click_through() {
