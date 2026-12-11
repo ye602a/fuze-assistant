@@ -7,7 +7,7 @@ use std::sync::{
     Arc, Mutex,
 };
 
-mod hud;
+pub(crate) mod hud;
 mod native;
 #[cfg(test)]
 mod tests;
@@ -43,21 +43,24 @@ pub type Owned = Arc<Vec<(u32, String)>>;
 struct Offer {
     cards: CardSlots<Option<(u32, String)>>,
     visual: Option<hud::Offer>,
+    origin: (i32, i32),
     screen: (u32, u32),
     at: u64,
 }
 impl Offer {
     fn slot(&self, x: i32, y: i32) -> Option<usize> {
+        let local_x = x.checked_sub(self.origin.0)?;
+        let local_y = y.checked_sub(self.origin.1)?;
         pick_regions(self.screen.0, self.screen.1, self.cards.layout())
             .ok()?
             .iter()
             .enumerate()
             .find(|(i, r)| {
                 self.cards[*i].is_some()
-                    && x >= r.x as i32
-                    && x < (r.x + r.width) as i32
-                    && y >= r.y as i32
-                    && y < (r.y + r.height) as i32
+                    && local_x >= r.x as i32
+                    && local_x < (r.x + r.width) as i32
+                    && local_y >= r.y as i32
+                    && local_y < (r.y + r.height) as i32
             })
             .map(|(i, _)| i)
     }
@@ -113,10 +116,22 @@ impl Tracker {
         self.diagnostics.cancelled = self.diagnostics.cancelled.saturating_add(1);
         self.diagnostics.reason = reason;
     }
+    #[cfg(test)]
     fn show(
         &mut self,
         slots: &CardSlots<Slot>,
         kind: TitleKind,
+        screen: (u32, u32),
+        at: u64,
+        visual: Option<hud::Offer>,
+    ) {
+        self.show_at(slots, kind, (0, 0), screen, at, visual);
+    }
+    fn show_at(
+        &mut self,
+        slots: &CardSlots<Slot>,
+        kind: TitleKind,
+        origin: (i32, i32),
         screen: (u32, u32),
         at: u64,
         visual: Option<hud::Offer>,
@@ -149,6 +164,7 @@ impl Tracker {
         self.offer = Some(Arc::new(Offer {
             cards,
             visual,
+            origin,
             screen,
             at,
         }));
@@ -321,8 +337,15 @@ impl Recorder {
         let Some(pending) = pending else {
             return false;
         };
-        let client = self.target.as_ref().and_then(|w| w.primary_client());
-        if client.map(|(_, w, h)| (w, h)) != Some(pending.press.offer.screen) {
+        let client = self.target.as_ref().and_then(|w| w.client_viewport());
+        if client.map(|vp| (vp.left, vp.top, vp.width, vp.height))
+            != Some((
+                pending.press.offer.origin.0,
+                pending.press.offer.origin.1,
+                pending.press.offer.screen.0,
+                pending.press.offer.screen.1,
+            ))
+        {
             self.cancel();
             return false;
         }
@@ -335,6 +358,22 @@ impl Recorder {
         }
         false
     }
+    pub(crate) fn snapshot_visual(
+        &self,
+        layout: fuze_contract::Layout,
+        screen: (u32, u32),
+        pixels: Option<PickPixels<'_>>,
+    ) -> Option<hud::Offer> {
+        let previous = self.lock_state().offer.clone();
+        let previous = previous.as_ref().filter(|offer| offer.screen == screen);
+        pixels.and_then(|pixels| {
+            hud::Offer::read(
+                pixels,
+                layout,
+                previous.and_then(|offer| offer.visual.as_ref()),
+            )
+        })
+    }
     pub fn offer(
         &mut self,
         slots: &CardSlots<Slot>,
@@ -342,6 +381,17 @@ impl Recorder {
         captured: u64,
         screen: (u32, u32),
         pixels: Option<PickPixels<'_>>,
+    ) {
+        let visual = self.snapshot_visual(slots.layout(), screen, pixels);
+        self.offer_visual(slots, kind, captured, screen, visual);
+    }
+    pub(crate) fn offer_visual(
+        &mut self,
+        slots: &CardSlots<Slot>,
+        kind: TitleKind,
+        captured: u64,
+        screen: (u32, u32),
+        visual: Option<hud::Offer>,
     ) {
         let at = now();
         if self.root.is_none() || self.error.is_some() || kind != TitleKind::Candidate {
@@ -363,13 +413,12 @@ impl Recorder {
                 .as_ref()
                 .and_then(|r| fuze_capture::target::discover(r).ok().flatten());
         }
-        let Some((hwnd, width, height)) = self.target.as_ref().and_then(|w| w.primary_client())
-        else {
+        let Some(viewport) = self.target.as_ref().and_then(|w| w.client_viewport()) else {
             self.cancel();
             self.lock_state().diagnostics.reason = Reason::WindowUnavailable;
             return;
         };
-        if screen != (width, height) {
+        if screen != (viewport.width, viewport.height) {
             self.cancel();
             return;
         }
@@ -382,19 +431,17 @@ impl Recorder {
                 }
             }
         }
-        let previous = self.lock_state().offer.clone();
-        let previous = previous.as_ref().filter(|offer| offer.screen == screen);
-        let visual = pixels.and_then(|pixels| {
-            hud::Offer::read(
-                pixels,
-                slots.layout(),
-                previous.and_then(|offer| offer.visual.as_ref()),
-            )
-        });
         let mut state = self.lock_state();
         state.lost_input(self.input_lost.load(Ordering::Acquire));
-        state.hwnd = hwnd;
-        state.show(slots, kind, screen, captured, visual);
+        state.hwnd = viewport.hwnd;
+        state.show_at(
+            slots,
+            kind,
+            (viewport.left, viewport.top),
+            screen,
+            captured,
+            visual,
+        );
     }
     pub(crate) fn timestamp() -> u64 {
         now()

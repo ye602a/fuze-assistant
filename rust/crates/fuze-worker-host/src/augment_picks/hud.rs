@@ -29,7 +29,7 @@ const CARD_MATCH: f32 = 0.74;
 const SAME_ICON: f32 = 0.78;
 const MARKER_MATCH: f32 = 0.82;
 
-pub(super) struct Offer {
+pub(crate) struct Offer {
     inventory: Inventory,
     cards: CardSlots<Option<Shape>>,
 }
