@@ -12,6 +12,46 @@ fn bounds(rect: RECT) -> (i32, i32, i32, i32) {
     (rect.left, rect.top, rect.right, rect.bottom)
 }
 
+/// Exact physical client-area bounds `(left, top, right, bottom)` of the visible League
+/// game window when non-minimized (supports borderless, windowed, and secondary monitors).
+pub fn game_client_rect() -> Option<(i32, i32, i32, i32)> {
+    use windows::{
+        core::w,
+        Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{FindWindowW, GetClientRect, IsIconic},
+        },
+    };
+    unsafe {
+        let window = FindWindowW(w!("RiotWindowClass"), None).ok()?;
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetClientRect(window, &mut rect).is_err() {
+            return None;
+        }
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        if w < 640 || h < 480 {
+            return None;
+        }
+        let mut tl = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut br = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        if !ClientToScreen(window, &mut tl).as_bool() || !ClientToScreen(window, &mut br).as_bool()
+        {
+            return None;
+        }
+        Some((tl.x, tl.y, br.x, br.y))
+    }
+}
+
 /// Full desktop bounds `(left, top, right, bottom)` for the visible game window's monitor.
 /// Coordinates are signed and may be negative on monitors left of or above the primary.
 pub fn game_monitor_rect() -> Option<(i32, i32, i32, i32)> {
@@ -25,8 +65,7 @@ pub fn game_monitor_rect() -> Option<(i32, i32, i32, i32)> {
         },
     };
     unsafe {
-        let window =
-            FindWindowW(w!("RiotWindowClass"), w!("League of Legends (TM) Client")).ok()?;
+        let window = FindWindowW(w!("RiotWindowClass"), None).ok()?;
         if !IsWindowVisible(window).as_bool() {
             return None;
         }
@@ -72,6 +111,8 @@ pub struct DesktopStream {
     pick_regions: Option<[Region; 2]>,
     regions: CaptureRegions,
     size: (u32, u32),
+    monitor_rect: (i32, i32, i32, i32),
+    last_monitor_check: std::time::Instant,
     on_primary_monitor: bool,
     ready: bool,
 }
@@ -144,6 +185,8 @@ impl DesktopStream {
             pick_regions: None,
             regions,
             size,
+            monitor_rect: (left, top, right, bottom),
+            last_monitor_check: std::time::Instant::now(),
             on_primary_monitor: (left, top) == (0, 0),
             ready: false,
         })
@@ -156,6 +199,16 @@ impl DesktopStream {
     ) -> Result<FrameStatus> {
         self.ready = false;
         self.pick_regions = None;
+        // Periodically verify the game hasn't moved to another monitor; if it moved,
+        // return an error so ScreenCapture rebinds DXGI onto the new output cleanly.
+        if self.last_monitor_check.elapsed() >= Duration::from_secs(2) {
+            self.last_monitor_check = std::time::Instant::now();
+            if let Some(current) = game_monitor_rect() {
+                if current != self.monitor_rect {
+                    return Err("desktop-output-moved".into());
+                }
+            }
+        }
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         unsafe {
@@ -187,13 +240,11 @@ impl DesktopStream {
             Err(e) if e.is::<ReadbackBusy>() => return Ok(FrameStatus::Busy),
             Err(e) => return Err(e),
         }
-        if self.on_primary_monitor {
-            if let Some(regions) = pick.regions(self.selection(), self.size) {
-                // The supplemental data comes from the same DXGI frame lease. A busy
-                // supplemental readback must not invalidate the title frame.
-                if self.pick_reader.read(&texture, &regions).is_ok() {
-                    self.pick_regions = Some(regions);
-                }
+        if let Some(regions) = pick.regions(self.selection(), self.size) {
+            // The supplemental data comes from the same DXGI frame lease. A busy
+            // supplemental readback must not invalidate the title frame.
+            if self.pick_reader.read(&texture, &regions).is_ok() {
+                self.pick_regions = Some(regions);
             }
         }
         self.ready = true;

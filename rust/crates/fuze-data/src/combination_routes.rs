@@ -224,6 +224,7 @@ mod tests {
             scope: Scope::Full,
             documents,
             catalog: HashMap::new(),
+            mechanisms: None,
             current_augments: false,
         }
     }

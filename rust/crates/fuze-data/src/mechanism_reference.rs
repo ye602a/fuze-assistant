@@ -87,7 +87,7 @@ pub fn notice(candidate: u32, owned: &[(u32, String)], patch: &str) -> Option<No
     })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConflictRule {
     ids: [u32; 2],
@@ -96,7 +96,7 @@ struct ConflictRule {
     detail: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CueRule {
     augment_id: u32,
@@ -108,7 +108,7 @@ struct CueRule {
     include_owned: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rules {
     #[serde(default)]
@@ -118,7 +118,7 @@ pub struct Rules {
 }
 
 impl Rules {
-    fn built_in() -> Self {
+    pub fn built_in() -> Self {
         let extra = [
             (1194, "精怪魔法", "效果依赖终极技能。"),
             (1211, "杀戮时间到了", "效果依赖终极技能。"),

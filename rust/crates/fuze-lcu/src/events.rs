@@ -4,6 +4,7 @@ use crate::{Error, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Invalidation {
     Context,
+    ChampSelect,
     Locale,
 }
 
@@ -20,8 +21,13 @@ macro_rules! subscription {
 pub(crate) const SUBSCRIPTIONS: &[(&str, &[u8], Invalidation)] = &[
     subscription!(Context, "lol-gameflow", "v1", "gameflow-phase"),
     subscription!(Context, "lol-gameflow", "v1", "session"),
-    subscription!(Context, "lol-champ-select", "v1", "session"),
-    subscription!(Context, "lol-champ-select", "v1", "pickable-champion-ids"),
+    subscription!(ChampSelect, "lol-champ-select", "v1", "session"),
+    subscription!(
+        ChampSelect,
+        "lol-champ-select",
+        "v1",
+        "pickable-champion-ids"
+    ),
     subscription!(Locale, "riotclient", "region-locale"),
 ];
 
@@ -112,10 +118,10 @@ mod tests {
         let expected = [
             ("lol-gameflow_v1_gameflow-phase", Invalidation::Context),
             ("lol-gameflow_v1_session", Invalidation::Context),
-            ("lol-champ-select_v1_session", Invalidation::Context),
+            ("lol-champ-select_v1_session", Invalidation::ChampSelect),
             (
                 "lol-champ-select_v1_pickable-champion-ids",
-                Invalidation::Context,
+                Invalidation::ChampSelect,
             ),
             ("riotclient_region-locale", Invalidation::Locale),
         ];

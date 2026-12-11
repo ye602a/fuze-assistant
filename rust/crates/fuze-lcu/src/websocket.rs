@@ -260,6 +260,8 @@ pub struct Socket {
     receive: Receiver<Event>,
     fragments: Fragments,
     pending: bool,
+    full_dirty: bool,
+    champ_select_dirty: bool,
     locale_changed: bool,
     pub event_observed: bool,
 }
@@ -402,6 +404,8 @@ impl Socket {
                 receive,
                 fragments: Fragments::default(),
                 pending: false,
+                full_dirty: false,
+                champ_select_dirty: false,
                 locale_changed: false,
                 event_observed: false,
             };
@@ -462,12 +466,24 @@ impl Socket {
             )?;
             if let Some(kind) = invalidation {
                 dirty = true;
-                self.locale_changed |= kind == Invalidation::Locale;
+                match kind {
+                    Invalidation::Context => self.full_dirty = true,
+                    Invalidation::ChampSelect => self.champ_select_dirty = true,
+                    Invalidation::Locale => self.locale_changed = true,
+                }
                 self.event_observed = true;
             }
             self.start_receive()?;
         }
         Ok(dirty)
+    }
+
+    pub(crate) fn take_full_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.full_dirty)
+    }
+
+    pub(crate) fn take_champ_select_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.champ_select_dirty)
     }
 
     pub(crate) fn take_locale_changed(&mut self) -> bool {

@@ -135,6 +135,7 @@ jobs:
         run: node scripts/check-rust-screen.mjs
       # The review-only flags above need gpu,ui-audit. Replace that executable only now.
       - name: Build and smoke test the normal frontend
+        id: production-build
         working-directory: rust/ui-lab
         run: |
           cargo +1.90.0 build --release --locked --features gpu -j 2

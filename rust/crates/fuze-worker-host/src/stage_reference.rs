@@ -335,6 +335,7 @@ pub struct Reply {
     pub names: Arc<HashMap<u32, String>>,
     pub icons: Arc<HashMap<u32, String>>,
     pub signatures: Arc<HashMap<u32, fuze_data::signature_augments::SignatureTag>>,
+    pub mechanisms: Option<Arc<fuze_data::mechanism_reference::Rules>>,
     pub pool: Arc<fuze_data::reroll_ev::ChampionPool>,
     pub enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
     pub cached: bool,
@@ -793,6 +794,7 @@ impl Service {
                         );
                         reply.signatures =
                             Arc::new(fuze_data::signature_augments::for_champion(&data, req.id));
+                        reply.mechanisms = data.mechanisms().cloned();
                         reply.pool = Arc::new(fuze_data::reroll_ev::champion_pool(&data, req.id));
                         reply.enemy_index = Arc::new(fuze_data::enemy_comp::champion_index(&data));
                         let preparing = matches!(req.access, Access::Prepare | Access::Refresh);

@@ -295,6 +295,29 @@ impl ReadOnlyClient {
         wipe(&mut flow);
         result
     }
+    /// Lightweight ChampSelect refresh triggered by champ-select WebSocket events.
+    /// Fetches only `/lol-champ-select/v1/session` (plus subset picks if active).
+    pub fn refresh_champ_select(
+        &self,
+        current_pid: u32,
+        previous: &crate::context::Context,
+    ) -> Result<crate::context::Context> {
+        let (_, mut player) = self.request(current_pid, Endpoint::ChampSelect)?;
+        let result = previous.update_champ_select(&player);
+        wipe(&mut player);
+        let mut context = result?;
+        if let Some(selection) = context.selection.as_mut().filter(|s| s.choices.is_some()) {
+            if let Ok((code, mut body)) = self.request(current_pid, Endpoint::SubsetChampions) {
+                selection.choices = Some(if code == 200 {
+                    crate::context::subset(&body).unwrap_or([0; 3])
+                } else {
+                    [0; 3]
+                });
+                wipe(&mut body);
+            }
+        }
+        Ok(context)
+    }
     pub fn new(credentials: Credentials) -> Result<Self> {
         unsafe {
             let session = Handle::new(WinHttpOpen(

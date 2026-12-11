@@ -59,6 +59,44 @@ impl Context {
             && next.game != 0
             && (self.game == 0 || self.same_game(next))
     }
+    /// Incremental ChampSelect update from `/lol-champ-select/v1/session` alone.
+    /// Avoids re-fetching gameflow/phase on rapid bench/swap WebSocket bursts while
+    /// preserving the verified queue and game identity.
+    pub fn update_champ_select(&self, player: &[u8]) -> Result<Self> {
+        if self.phase != Phase::ChampSelect || !self.supported {
+            return Err(Error::InvalidPhase);
+        }
+        let local = json(player)?;
+        let session_game = local["gameId"].as_u64().unwrap_or(0);
+        if self.game != 0 && session_game != 0 && session_game != self.game {
+            return Err(Error::InvalidPhase);
+        }
+        let cell = local["localPlayerCellId"].as_i64().filter(|v| *v >= 0);
+        let rows = local["myTeam"].as_array().ok_or(Error::InvalidPhase)?;
+        if rows.len() > 10 {
+            return Err(Error::ResponseLimit);
+        }
+        let matches: Vec<_> = rows
+            .iter()
+            .filter(|v| cell.is_some() && v["cellId"].as_i64() == cell)
+            .collect();
+        if matches.len() != 1 {
+            return Err(Error::InvalidPhase);
+        }
+        let key = if self.game != 0 {
+            self.game
+        } else {
+            session_game
+        };
+        Ok(Self {
+            phase: Phase::ChampSelect,
+            champion: champion(&matches[0]["championId"]),
+            supported: true,
+            selection: Some(selection(&local)?),
+            bench_lobby: crate::bench::Lobby::parse(&local, key),
+            game: key,
+        })
+    }
 }
 /// Public champion choices only. Never retain player names, account IDs or raw session bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,5 +387,37 @@ mod tests {
                 .unwrap()
                 .supported
         );
+    }
+
+    #[test]
+    fn incremental_champ_select_update_preserves_game_and_rejects_mismatch() {
+        let flow = br#"{"phase":"ChampSelect","gameData":{"queue":{"id":2400},"gameId":777}}"#;
+        let base = parse(
+            Phase::ChampSelect,
+            flow,
+            br#"{"gameId":777,"localPlayerCellId":2,"myTeam":[{"cellId":1,"championId":9},{"cellId":2,"championId":8}],"benchEnabled":true,"benchChampions":[{"championId":10}]}"#,
+        )
+        .unwrap();
+        let next = base
+            .update_champ_select(
+                br#"{"gameId":777,"localPlayerCellId":2,"myTeam":[{"cellId":1,"championId":9},{"cellId":2,"championId":10}],"benchEnabled":true,"benchChampions":[{"championId":8},{"championId":22}]}"#,
+            )
+            .unwrap();
+        assert_eq!(next.phase, Phase::ChampSelect);
+        assert!(next.supported);
+        assert_eq!(next.champion, Some(10));
+        assert!(base.same_game(&next));
+        assert_eq!(next.selection.unwrap().count, 2);
+        // Mismatched gameId or non-ChampSelect phase must force a full refresh.
+        assert!(base
+            .update_champ_select(
+                br#"{"gameId":888,"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#,
+            )
+            .is_err());
+        assert!(Context::idle(Phase::InProgress)
+            .update_champ_select(
+                br#"{"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#
+            )
+            .is_err());
     }
 }

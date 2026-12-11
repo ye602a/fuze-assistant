@@ -672,6 +672,7 @@ pub struct Reference {
     names: Arc<HashMap<u32, String>>,
     icons: Arc<HashMap<u32, String>>,
     signatures: Arc<HashMap<u32, fuze_data::signature_augments::SignatureTag>>,
+    mechanisms: Option<Arc<fuze_data::mechanism_reference::Rules>>,
     pool: Arc<fuze_data::reroll_ev::ChampionPool>,
     enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
     enemies: Arc<Vec<String>>,
@@ -732,6 +733,7 @@ impl Reference {
             names: Default::default(),
             icons: Default::default(),
             signatures: Default::default(),
+            mechanisms: None,
             pool: Default::default(),
             enemy_index: Default::default(),
             enemies: Default::default(),
@@ -794,6 +796,7 @@ impl Reference {
             self.names = Default::default();
             self.icons = Default::default();
             self.signatures = Default::default();
+            self.mechanisms = None;
             self.pool = Default::default();
             self.rendered = None;
         }
@@ -820,6 +823,10 @@ impl Reference {
             }
             if !same_arc(Some(&self.signatures), Some(&reply.signatures)) {
                 self.signatures = reply.signatures.clone();
+                self.rendered = None;
+            }
+            if !same_arc(self.mechanisms.as_ref(), reply.mechanisms.as_ref()) {
+                self.mechanisms = reply.mechanisms.clone();
                 self.rendered = None;
             }
             if !same_arc(Some(&self.pool), Some(&reply.pool)) {
@@ -1135,7 +1142,14 @@ impl Reference {
                 if !patches_consistent {
                     return None;
                 }
-                fuze_data::mechanism_reference::active_notice(id, &self.owned, catalog_ids.as_ref())
+                match &self.mechanisms {
+                    Some(rules) => rules.active_notice(id, &self.owned, catalog_ids.as_ref()),
+                    None => fuze_data::mechanism_reference::active_notice(
+                        id,
+                        &self.owned,
+                        catalog_ids.as_ref(),
+                    ),
+                }
             });
             view.signatures[i] = ids[i]
                 .filter(|id| fuze_contract::skill_choice::get(*id).is_none())
