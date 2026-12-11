@@ -1,37 +1,76 @@
 mod art_cache;
 mod bench_strip;
+#[cfg(any(test, feature = "dev-review"))]
 mod capture_review;
 mod champion_actions;
 mod champion_art;
+#[cfg_attr(
+    not(any(test, feature = "dev-review")),
+    allow(dead_code, reason = "Includes standalone champion review helpers")
+)]
 mod champion_bridge;
+#[cfg(any(test, feature = "dev-review"))]
 mod closure_review;
 #[cfg(feature = "ui-audit")]
 mod control_review;
+#[cfg_attr(
+    not(any(test, feature = "dev-review")),
+    allow(dead_code, reason = "The recovery review shares the desktop runner")
+)]
 mod desktop_runner;
+#[cfg(any(test, feature = "dev-review"))]
 mod detail_review;
 mod diagnostic_bridge;
+#[cfg_attr(
+    not(any(test, feature = "dev-review")),
+    allow(dead_code, reason = "Includes rendering review helpers")
+)]
 mod direct;
 mod feedback;
 mod feedback_bridge;
+#[cfg(any(test, feature = "dev-review"))]
 mod feedback_review;
 mod feedback_upload_bridge;
+#[cfg(any(test, feature = "dev-review"))]
 mod font_probe;
 mod game_windows;
+#[cfg_attr(
+    not(any(test, feature = "dev-review")),
+    allow(dead_code, reason = "Includes offline review setup and record access")
+)]
 mod host_bridge;
+#[cfg(any(test, feature = "dev-review"))]
 mod host_review;
+#[cfg_attr(
+    not(any(test, feature = "dev-review")),
+    allow(dead_code, reason = "Host reviews inspect the shell binding")
+)]
 mod lifecycle;
 mod maintenance_bridge;
+#[cfg(any(test, feature = "dev-review"))]
 mod maintenance_review;
+#[cfg(any(test, feature = "dev-review"))]
 mod manual_profile;
 mod motion;
+#[cfg(any(test, feature = "dev-review"))]
 mod motion_review;
+#[cfg_attr(
+    not(any(test, feature = "dev-review")),
+    allow(dead_code, reason = "Host reviews inspect the native menu and window")
+)]
 mod native_shell;
+#[cfg(any(test, feature = "dev-review"))]
 mod overlay_review;
 mod public_art;
 mod public_augment_art;
+#[cfg_attr(
+    not(any(test, feature = "dev-review")),
+    allow(dead_code, reason = "Host review fixtures share the record bridge")
+)]
 mod record_bridge;
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", any(test, feature = "dev-review")))]
 mod skia_surface_probe;
+#[cfg(any(test, feature = "dev-review"))]
 mod slint_probe;
 mod stage_bridge;
 mod stage_cards;
@@ -119,11 +158,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
             );
         }
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-icons") if args.len()==3 => println!("{}",direct::review_icons(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?),
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-close") if args.len()==3 => println!("{}",host_review::close_only(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?),
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-feedback") if args.len()==2 => println!("{}",feedback_review::run(std::path::Path::new(&args[1]))?),
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-capture") => println!("{}",capture_review::run(&args[1..])?),
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-details") if (2..=3).contains(&args.len()) => println!("{}",detail_review::run(std::path::Path::new(&args[1]),args.get(2).map(|p| std::path::Path::new(p)))?),
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-motion") if args.len()==2 => println!("{}",motion_review::run(std::path::Path::new(&args[1]))?),
         #[cfg(feature = "ui-audit")]
         Some("--review-controls") if args.len()==2 => println!("{}",control_review::run(std::path::Path::new(&args[1]))?),
@@ -133,8 +178,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if smoke { println!("{report}"); }
         },
         Some("--render-session") => desktop_runner::child(&args[1..])?,
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-recovery") if args.len()==3 => println!("{}",desktop_runner::review(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?),
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-host") if args.len() == 3 => println!("{}", host_review::run(std::path::Path::new(&args[1]), std::path::Path::new(&args[2]))?),
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--host-offline") if args.len() == 2 => {
             slint::BackendSelector::new().backend_name("winit".into()).renderer_name(if cfg!(feature="gpu") {"skia"} else {"software"}.into()).with_winit_window_attributes_hook(|a|a.with_active(false)).select()?;
             let ui = Workbench::new()?;
@@ -145,11 +193,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.show()?;
             slint::run_event_loop_until_quit()?;
         }
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--manual-profile") if args.len()==3 => manual_profile::run(&args[1],std::path::Path::new(&args[2]))?,
-        #[cfg(feature="gpu")]
+        #[cfg(all(feature = "gpu", any(test, feature = "dev-review")))]
         Some("--review-skia-surface") if args.len()==3 => {
             println!("{}",skia_surface_probe::review(&args[1],std::path::Path::new(&args[2]))?);
         }
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--profile-fonts") if args.len() == 4 => {
             if !matches!(args[2].as_str(), "file" | "resident") {return Err("unknown font mode".into());}
             let font=font_probe::prepare(args[2]=="resident")?;
@@ -158,14 +208,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(std::path::Path::new(&args[3]).join("font-profile.json"),serde_json::to_vec_pretty(&result)?)?;
             println!("{}",result);
         }
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-native") if args.len() == 3 => {
             println!("{}", slint_probe::native_review(&args[1], std::path::Path::new(&args[2]))?);
         }
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review-direct") if args.len() == 2 => {
             let output = std::path::Path::new(&args[1]);
             std::fs::create_dir_all(output)?;
             println!("{}", direct::review(output)?);
         }
+        #[cfg(any(test, feature = "dev-review"))]
         Some("--review") if args.len() == 2 => {
             let output = std::path::Path::new(&args[1]);
             std::fs::create_dir_all(output)?;
@@ -187,11 +240,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             motion::configure(renderer == "skia");
             slint::BackendSelector::new().backend_name("winit".into()).renderer_name(renderer.into()).select()?;
             let ui = Workbench::new()?;
-            slint_probe::connect(&ui);
+            startup::connect_workbench(&ui);
             ui.run()?;
         }
         Some("--overlay") if args.len() == 1 => direct::interactive()?,
+        #[cfg(any(test, feature = "dev-review"))]
         _ => println!("FUZE 开发入口：--review 输出目录（离线/隐藏自有窗口）；--desktop-smoke 配置文件（隔离启动检查）；--interactive [software|skia]（离线预览）；--desktop 配置文件（真实宿主，需空闲时主动运行）。阶段验收前不替换稳定版。"),
+        #[cfg(not(any(test, feature = "dev-review")))]
+        _ => println!("FUZE 启动入口：--desktop-smoke 配置文件（隔离启动检查）；--interactive [software|skia]（离线预览）；--desktop 配置文件（真实宿主，需空闲时主动运行）。"),
     }
     Ok(())
 }

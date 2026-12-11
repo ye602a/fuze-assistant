@@ -320,10 +320,6 @@ impl ReadOnlyClient {
         let (status, body) = self.request(current_pid, Endpoint::Phase)?;
         parse_phase(status, &body)
     }
-    pub fn summoner_status(&self, current_pid: u32) -> Result<()> {
-        let (code, _) = self.request(current_pid, Endpoint::SummonerStatus)?;
-        status(code)
-    }
     fn request(&self, current_pid: u32, endpoint: Endpoint) -> Result<(u32, Vec<u8>)> {
         let limit = if matches!(endpoint, Endpoint::Phase) {
             128
@@ -332,14 +328,7 @@ impl ReadOnlyClient {
         } else {
             256 * 1024
         };
-        self.request_at(
-            current_pid,
-            endpoint.path(),
-            "GET",
-            &[],
-            limit,
-            matches!(endpoint, Endpoint::SummonerStatus),
-        )
+        self.request_at(current_pid, endpoint.path(), "GET", &[], limit, false)
     }
     // Private transport: only typed endpoint methods reach here.
     fn request_at(
@@ -448,14 +437,6 @@ impl ReadOnlyClient {
     }
 }
 
-/// Live Client Data uses a separate fixed loopback endpoint, never LCU credentials.
-/// Only a level survives parsing; no identities are materialized or returned.
-pub fn active_player_level() -> Result<u8> {
-    let mut body = live_probe(1)?;
-    let result = parse_active_player_level(&body);
-    wipe(&mut body);
-    result
-}
 #[derive(Clone, Copy)]
 pub struct LiveState {
     pub level: u8,

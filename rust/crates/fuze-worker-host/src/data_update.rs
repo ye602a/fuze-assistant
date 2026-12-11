@@ -530,30 +530,7 @@ fn phase(report: &Report<'_>, message: &str) {
 fn refresh_with(root: &Path, cancel: &dyn Fn() -> bool, fetch: &Fetch<'_>) -> Result<Vec<String>> {
     refresh_for(root, &[Locale::ZhCn], cancel, fetch)
 }
-/// Idle background refresh compares the complete selected local bundle first. No repeated full
-/// verification/download of an unchanged bundled version and no unrelated language downloads.
-pub fn refresh_current(
-    root: &Path,
-    roots: &[Root],
-    locale: Locale,
-    cancel: &dyn Fn() -> bool,
-) -> Result<bool> {
-    refresh_current_with(root, roots, locale, cancel, &|_| {}, &|p, n, c| {
-        update_io::aramkit_get(p, n, c)
-    })
-}
-/// The production manual action only updates the Chinese catalogue, including bundled data
-/// when deciding whether a download is needed.
-pub fn refresh_chinese(
-    root: &Path,
-    roots: &[Root],
-    cancel: &dyn Fn() -> bool,
-    report: &Report<'_>,
-) -> Result<bool> {
-    refresh_current_with(root, roots, Locale::ZhCn, cancel, report, &|p, n, c| {
-        update_io::aramkit_get(p, n, c)
-    })
-}
+#[cfg(test)]
 fn refresh_current_with(
     root: &Path,
     roots: &[Root],

@@ -309,35 +309,6 @@ impl Pipeline {
         self.next_capture_at = 0;
         Ok(())
     }
-    pub fn capture_game(&mut self, target: fuze_capture::target::GameWindow) -> Result<()> {
-        self.picks.cancel();
-        if self.closed || self.overlay.cancellation().cancelled() || self.wake_at().is_none() {
-            return Err("capture-phase");
-        }
-        self.capture = None;
-        self.retention = Default::default();
-        self.screen_gate = Default::default();
-        self.frames.clear();
-        let cleanup = self.session.capture_replaced()?;
-        if !self
-            .overlay
-            .reset(cleanup.generation, self.dataset.clone())?
-        {
-            return Err("overlay-reset");
-        }
-        self.capture_failure = None;
-        match OwnedWindowStream::start_game(target) {
-            Ok(stream) => {
-                self.capture = Some(Box::new(stream));
-                self.capture_state = "waiting-frame";
-            }
-            Err(error) => {
-                self.capture_failure = Some(fuze_capture::native::failure_details(&*error));
-                return Err("capture-start");
-            }
-        }
-        Ok(())
-    }
     pub fn capture_owned(&mut self, hwnd: isize, visible_ci: bool) -> Result<()> {
         self.picks.cancel();
         if self.closed || self.wake_at().is_none() {

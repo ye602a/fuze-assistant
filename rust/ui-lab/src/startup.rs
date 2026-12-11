@@ -45,6 +45,77 @@ fn owns_foreground() -> bool {
         process == std::process::id()
     }
 }
+
+pub(crate) fn connect_workbench(ui: &Workbench) {
+    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+
+    let weak = ui.as_weak();
+    ui.on_request_close(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_quit_open(true);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_minimize(move || {
+        if let Some(ui) = weak.upgrade() {
+            crate::motion::refresh(ui.global::<crate::UiMotion>(), false);
+            ui.window()
+                .with_winit_window(|window| window.set_minimized(true));
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_drag_window(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.window().with_winit_window(|window| {
+                let _ = window.drag_window();
+            });
+        }
+    });
+    ui.on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+    });
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_quit_open(true);
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    let weak = ui.as_weak();
+    ui.on_cycle_health(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_health((ui.get_health() + 1) % 4);
+        }
+    });
+    // Text remains in the widget model only; no files, telemetry or network.
+    ui.on_query_edited(|_| {});
+    let weak = ui.as_weak();
+    let corners = RefCell::new(crate::window_style::Corners::for_window(ui.window(), false));
+    ui.window().on_winit_window_event(move |_, event| {
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            if let Some(ui) = weak.upgrade() {
+                if let Some(handle) = lifecycle::hwnd(ui.window()) {
+                    let mut style = corners.borrow_mut();
+                    if let Some(style) = style.as_mut() {
+                        style.resize(handle);
+                    } else {
+                        *style = Some(crate::window_style::Corners::new(handle, false));
+                    }
+                }
+            }
+        }
+        if let WindowEvent::Focused(focused) = event {
+            if let Some(ui) = weak.upgrade() {
+                crate::motion::refresh(ui.global::<crate::UiMotion>(), *focused);
+            }
+        }
+        EventResult::Propagate
+    });
+}
+
 pub fn run_session(
     config: &Path,
     smoke: bool,
@@ -104,7 +175,7 @@ pub fn run_session(
         .map_err(crate::desktop_runner::graphics)?;
     crate::motion::configure(cfg!(feature = "gpu") && !software && !smoke);
     let ui = Workbench::new().map_err(crate::desktop_runner::graphics)?;
-    crate::slint_probe::connect(&ui);
+    connect_workbench(&ui);
     let binding = host_bridge::attach_recovered(&ui, config, smoke, start_paused)?;
     let session = binding.session.clone();
     let lifecycle = lifecycle::attach(&ui, session.clone(), smoke, !smoke)?;
