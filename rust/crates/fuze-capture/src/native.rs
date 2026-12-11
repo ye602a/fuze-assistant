@@ -86,7 +86,7 @@ mod stream;
 pub use stream::{failure_details, FrameStatus, OwnedWindowStream};
 #[path = "duplication.rs"]
 mod duplication;
-pub use duplication::DesktopStream;
+pub use duplication::{game_monitor_rect, DesktopStream};
 
 struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Apartment {

@@ -334,6 +334,7 @@ pub struct Reply {
     pub routes: Option<Arc<fuze_data::combination_routes::Index>>,
     pub names: Arc<HashMap<u32, String>>,
     pub icons: Arc<HashMap<u32, String>>,
+    pub signatures: Arc<HashMap<u32, fuze_data::signature_augments::SignatureTag>>,
     pub cached: bool,
     pub issue: Option<&'static str>,
     pub serial: u64,
@@ -775,6 +776,9 @@ impl Service {
                                 .filter(|card| !card.icon.is_empty())
                                 .map(|card| (card.id, card.icon))
                                 .collect(),
+                        );
+                        reply.signatures = Arc::new(
+                            fuze_data::signature_augments::for_champion(&data, req.id),
                         );
                         let preparing = matches!(req.access, Access::Prepare | Access::Refresh);
                         let routes_cancelled = || {

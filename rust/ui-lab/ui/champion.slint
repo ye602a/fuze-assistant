@@ -24,6 +24,9 @@ export component ChampionWindow inherits Window {
     in-out property <bool> loading-mode: false;
     in-out property <bool> offline: true;
     in-out property <string> team-summary: "";
+    in-out property <string> comp-advice: "";
+    in-out property <bool> comp-warning: false;
+    private property <length> comp-height: root.comp-advice != "" ? 28px : 0px;
     callback drag-window;
     in-out property <bool> stage-open: false;
     in-out property <int> stage-index: 0;
@@ -147,7 +150,7 @@ export component ChampionWindow inherits Window {
 
                 // ----- A. TEAM & BENCH SELECTION PANEL -----
                 if !root.side-mode && !root.loading-mode: Panel {
-                    height: (root.bench.length > 0 ? 182px : 158px) + root.subset-height + ceil(root.bench.length / 3) * 60px;
+                    height: (root.bench.length > 0 ? 182px : 158px) + root.comp-height + root.subset-height + ceil(root.bench.length / 3) * 60px;
 
                     // Header row: 我方阵容 + right-aligned team avg win pill
                     SectionTitle { x: 12px; y: 10px; font-size: 12.5px; text: "我方阵容"; }
@@ -202,9 +205,27 @@ export component ChampionWindow inherits Window {
                         }
                     }
 
+                    // Team Comp Gap Diagnostic Pill (dynamically shown when 3+ allies have role metadata)
+                    if root.comp-advice != "": Rectangle {
+                        x: 12px; y: 140px; width: parent.width - 24px; height: 22px; border-radius: 3px;
+                        background: root.comp-warning ? #1f1514 : #0b1e21;
+                        border-width: 1px;
+                        border-color: root.comp-warning ? #7c4738 : #1d4e4f;
+                        Rectangle {
+                            x: 8px; y: 8px; width: 6px; height: 6px; border-radius: 3px;
+                            background: root.comp-warning ? Theme.red : Theme.blue;
+                        }
+                        Label {
+                            x: 20px; y: 0px; width: parent.width - 28px; height: parent.height;
+                            text: "阵容诊断 · " + root.comp-advice;
+                            color: root.comp-warning ? #f5cba7 : #7cebe0;
+                            font-size: 11px; font-weight: 600;
+                        }
+                    }
+
                     // Subset Pick Card (2-pick / 3-pick mode)
                     if root.subset-active: Rectangle {
-                        x: 12px; y: 144px; width: parent.width - 24px; height: root.subset-height - 10px;
+                        x: 12px; y: 144px + root.comp-height; width: parent.width - 24px; height: root.subset-height - 10px;
                         background: #131d29; border-width: 1px; border-color: Theme.gold-dim; border-radius: 3px;
                         Label {
                             x: 10px; y: 5px; width: parent.width - 20px; height: 22px;
@@ -234,29 +255,34 @@ export component ChampionWindow inherits Window {
                     }
 
                     // Divider + Bench Section
-                    if root.bench.length > 0: Rectangle { x: 12px; y: 141px + root.subset-height; width: parent.width - 24px; height: 1px; background: Theme.gold-deep; }
-                    if root.bench.length > 0: Label { x: 12px; y: 148px + root.subset-height; height: 18px; text: "候选池 · 按胜率排序"; color: Theme.gold; font-size: 11px; font-weight: 600; letter-spacing: 0.6px; }
+                    if root.bench.length > 0: Rectangle { x: 12px; y: 141px + root.comp-height + root.subset-height; width: parent.width - 24px; height: 1px; background: Theme.gold-deep; }
+                    if root.bench.length > 0: Label { x: 12px; y: 148px + root.comp-height + root.subset-height; height: 18px; text: "候选池 · 按胜率排序"; color: Theme.gold; font-size: 11px; font-weight: 600; letter-spacing: 0.6px; }
                     Rectangle {
-                        x: 12px; y: 171px + root.subset-height; width: parent.width - 24px; height: ceil(root.bench.length / 3) * 60px;
+                        x: 12px; y: 171px + root.comp-height + root.subset-height; width: parent.width - 24px; height: ceil(root.bench.length / 3) * 60px;
                         for hero[index] in root.bench: bench-card := Rectangle {
                             private property <bool> selected: hero.id == root.inspected-id;
                             x: mod(index, 3) * (self.width + 6px); y: floor(index / 3) * 60px;
                             width: (parent.width - 12px) / 3; height: 54px;
                             background: bench-card.selected ? #103238 : candidate-touch.has-hover ? #0f242c : #08151b;
                             border-width: 1px;
-                            border-color: bench-card.selected ? Theme.blue : index == 0 ? Theme.gold-dim : #1f353f;
+                            border-color: bench-card.selected ? Theme.blue : hero.fills-gap ? #247873 : index == 0 ? Theme.gold-dim : #1f353f;
                             border-radius: 3px;
                             animate background, border-color { duration: UiMotion.quick; easing: ease-out; }
-                            if index == 0: Rectangle { x: 0px; y: 0px; width: 2px; height: parent.height; background: Theme.gold; }
+                            if index == 0 || hero.fills-gap: Rectangle { x: 0px; y: 0px; width: 2px; height: parent.height; background: hero.fills-gap ? Theme.blue : Theme.gold; }
                             Rectangle {
                                 x: 6px; y: 6px; width: 24px; height: 24px; border-radius: 2px;
-                                border-width: 1px; border-color: Theme.gold-deep; clip: true;
+                                border-width: 1px; border-color: hero.fills-gap ? Theme.blue : Theme.gold-deep; clip: true;
                                 Image { x: 1px; y: 1px; width: 22px; height: 22px; source: hero.icon; image-fit: cover; }
                             }
                             Label {
-                                x: 35px; y: 6px; width: parent.width - 40px; height: 24px;
+                                x: 35px; y: 6px; width: parent.width - (hero.fills-gap ? 68px : 40px); height: 24px;
                                 text: hero.title != "" ? hero.title : hero.name;
                                 font-size: 11px; font-weight: bench-card.selected ? 600 : 400; color: Theme.ivory;
+                            }
+                            if hero.fills-gap: Rectangle {
+                                x: parent.width - 31px; y: 5px; width: 26px; height: 15px; border-radius: 2px;
+                                background: #0a2528; border-width: 1px; border-color: Theme.blue;
+                                Label { width: parent.width; height: parent.height; text: "补位"; horizontal-alignment: center; font-size: 9px; font-weight: 700; color: #4df2e4; }
                             }
                             NumLabel {
                                 x: 6px; y: 31px; width: 52px; height: 19px;
@@ -384,13 +410,16 @@ export component ChampionWindow inherits Window {
                         for a[index] in root.augments: aug-row := Panel {
                             private property <color> rarity-color: a.rarity == 2 ? #c084fc : a.rarity == 1 ? Theme.gold : #94a3b8;
                             private property <bool> has-row-win: a.win != "" && a.win != "—";
+                            private property <bool> has-sig: a.signature-badge != "";
                             height: 72px;
-                            // Left 3px rarity bar
-                            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: aug-row.rarity-color; }
+                            // Left 3px rarity or hero-signature bar
+                            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: aug-row.has-sig ? (a.signature-gem ? #4df2e4 : Theme.gold-bright) : aug-row.rarity-color; }
                             // Framed augment icon
                             Rectangle {
                                 x: 12px; y: 14px; width: 44px; height: 44px; border-radius: 3px;
-                                background: #0a1019; border-width: 1px; border-color: aug-row.rarity-color; clip: true;
+                                background: #0a1019; border-width: aug-row.has-sig ? 1.5px : 1px;
+                                border-color: aug-row.has-sig ? (a.signature-gem ? #4df2e4 : Theme.gold-bright) : aug-row.rarity-color;
+                                clip: true;
                                 Image { x: 2px; y: 2px; width: 40px; height: 40px; source: a.icon; image-fit: contain; }
                             }
                             Label {
@@ -398,9 +427,21 @@ export component ChampionWindow inherits Window {
                                 width: parent.width - (aug-row.has-row-win ? 154px : 78px); height: 22px;
                                 text: a.title; font-size: 14px; font-weight: 700; color: a.rarity == 2 ? #d8b4fe : a.rarity == 1 ? Theme.gold-bright : Theme.ivory;
                             }
+                            if aug-row.has-sig: Rectangle {
+                                x: 66px; y: 40px; width: 52px; height: 17px; border-radius: 2px;
+                                background: a.signature-gem ? #0a2528 : #261e0f;
+                                border-width: 1px;
+                                border-color: a.signature-gem ? #28d4c5 : Theme.gold;
+                                Label {
+                                    width: parent.width; height: parent.height;
+                                    text: a.signature-gem ? "✦ 伪彩" : "✦ 爽局";
+                                    horizontal-alignment: center; font-size: 9.5px; font-weight: 700;
+                                    color: a.signature-gem ? #4df2e4 : Theme.gold-bright;
+                                }
+                            }
                             if a.tier != "" || (a.pick != "" && a.pick != "—"): Label {
-                                x: 66px; y: 40px;
-                                width: parent.width - (aug-row.has-row-win ? 154px : 78px); height: 18px;
+                                x: aug-row.has-sig ? 124px : 66px; y: 40px;
+                                width: parent.width - (aug-row.has-row-win ? (aug-row.has-sig ? 212px : 154px) : (aug-row.has-sig ? 136px : 78px)); height: 18px;
                                 text: a.tier + (a.tier != "" && (a.pick != "" && a.pick != "—") ? " · " : "") + ((a.pick != "" && a.pick != "—") ? "选 " + a.pick : "");
                                 color: Theme.muted; font-size: 11px;
                             }

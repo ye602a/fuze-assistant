@@ -29,7 +29,7 @@ fn positive_id(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok().filter(|id| *id > 0)
 }
 
-fn members(row: &Value, ordinary: &BTreeSet<u32>) -> Option<Vec<u32>> {
+pub(crate) fn members(row: &Value, ordinary: &BTreeSet<u32>) -> Option<Vec<u32>> {
     let ids = row["augmentIds"].as_array()?;
     if !(2..=4).contains(&ids.len())
         || !row["sampleCount"]
