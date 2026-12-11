@@ -451,13 +451,13 @@ export component Workbench inherits Window {
                                         width: 68px; background: transparent;
                                         Rectangle {
                                             x: 0px; y: 5px; width: 68px; height: 22px; border-radius: 2px;
-                                            background: root.has-cards ? #0a2926 : root.paused ? #292012 : #0b2429;
+                                            background: HostState.has-live-overlay ? #0a2926 : root.has-cards ? #1e1a12 : root.paused ? #292012 : #0b2429;
                                             border-width: 1px;
-                                            border-color: root.has-cards ? Theme.green : root.paused ? Theme.yellow : #1d7a74;
+                                            border-color: HostState.has-live-overlay ? Theme.green : root.has-cards ? Theme.gold-dim : root.paused ? Theme.yellow : #1d7a74;
                                             Label {
                                                 width: parent.width; height: parent.height;
-                                                text: root.has-cards ? "实时同步" : root.paused ? "已暂停" : "自动待命";
-                                                color: root.has-cards ? Theme.green : root.paused ? Theme.yellow : Theme.blue;
+                                                text: HostState.has-live-overlay ? "实时同步" : root.has-cards ? "上次识别" : root.paused ? "已暂停" : "自动待命";
+                                                color: HostState.has-live-overlay ? Theme.green : root.has-cards ? Theme.gold : root.paused ? Theme.yellow : Theme.blue;
                                                 font-size: 11px; font-weight: 600; horizontal-alignment: center;
                                             }
                                         }

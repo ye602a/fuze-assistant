@@ -565,20 +565,31 @@ impl Pipeline {
                     evidence
                 };
                 let now = self.now();
-                if picked_now
-                    && !matches!(
-                        evidence,
+                if picked_now {
+                    match evidence {
                         Some(
                             fuze_contract::selection_pixels::Evidence::Visible
-                                | fuze_contract::selection_pixels::Evidence::TitlesOnly
-                        )
-                    )
-                {
-                    self.screen_gate.close_now();
-                    self.clear_selection()?;
-                    self.session.screen_probe(false, true, now);
-                    self.capture_state = "waiting-selection";
-                    return Ok(None);
+                            | fuze_contract::selection_pixels::Evidence::TitlesOnly,
+                        ) => {
+                            // A chained next offer is already visible on the same frame:
+                            // advance selection_cycle (unlocking any prior manual dismissal)
+                            // and clear old retention without closing the new screen.
+                            self.retention = Default::default();
+                            self.frames.advance_cycle();
+                        }
+                        Some(fuze_contract::selection_pixels::Evidence::Partial) => {
+                            // Clear the finished round's cards immediately while keeping fast
+                            // Selection cadence in case a chained offer is animating in.
+                            self.clear_selection()?;
+                        }
+                        _ => {
+                            self.screen_gate.close_now();
+                            self.clear_selection()?;
+                            self.session.screen_probe(false, true, now);
+                            self.capture_state = "waiting-selection";
+                            return Ok(None);
+                        }
+                    }
                 }
                 let screen = evidence.map(|e| (e, self.screen_gate.observe(e, now)));
                 if screen.as_ref().is_some_and(|(_, decision)| decision.closed) {

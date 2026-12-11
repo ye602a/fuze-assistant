@@ -263,11 +263,18 @@ fn now() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }
 impl Recorder {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, Tracker> {
+        self.shared.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.cancel();
+            guard
+        })
+    }
     pub fn configure(&mut self, root: std::path::PathBuf) {
         self.root = Some(root);
     }
     pub fn diagnostics(&self) -> Diagnostics {
-        let s = self.shared.lock().unwrap();
+        let s = self.lock_state();
         Diagnostics {
             owned: s.owned.len().min(u16::MAX as usize) as u16,
             observer_failed: self.error.is_some(),
@@ -275,21 +282,21 @@ impl Recorder {
         }
     }
     pub fn owned(&self) -> Owned {
-        self.shared.lock().unwrap().owned.clone()
+        self.lock_state().owned.clone()
     }
     pub fn restore(&mut self, owned: Owned) {
-        self.shared.lock().unwrap().owned = owned;
+        self.lock_state().owned = owned;
     }
     pub fn cancel(&mut self) {
-        self.shared.lock().unwrap().cancel();
+        self.lock_state().cancel();
     }
     pub fn clear_offer(&mut self) {
-        self.shared.lock().unwrap().clear_offer();
+        self.lock_state().clear_offer();
     }
     pub fn probe(&self) -> PickProbe {
         if self.root.is_none() || self.error.is_some() {
             PickProbe::Off
-        } else if self.shared.lock().unwrap().pending.is_some() {
+        } else if self.lock_state().pending.is_some() {
             PickProbe::Click
         } else {
             PickProbe::Offer
@@ -298,10 +305,7 @@ impl Recorder {
     /// Finish the observed click even if closing the popup already slowed recognition.
     /// None still means paused/disconnected/faulted; this never starts recognition.
     pub fn capture_at(&self, scheduled: Option<u64>, next_capture: u64) -> Option<u64> {
-        self.shared
-            .lock()
-            .unwrap()
-            .capture_at(scheduled, next_capture, now())
+        self.lock_state().capture_at(scheduled, next_capture, now())
     }
     pub fn frame(
         &mut self,
@@ -310,7 +314,7 @@ impl Recorder {
         captured: u64,
     ) -> bool {
         let pending = {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = self.lock_state();
             state.lost_input(self.input_lost.load(Ordering::Acquire));
             state.frame(evidence, captured)
         };
@@ -325,7 +329,7 @@ impl Recorder {
         // Keep pixel work outside the input lock. If another input cancelled
         // this attempt while we compared images, its result is now stale.
         if pixels.is_some_and(|pixels| pending.matches(pixels)) {
-            let mut state = self.shared.lock().unwrap();
+            let mut state = self.lock_state();
             state.lost_input(self.input_lost.load(Ordering::Acquire));
             return state.confirm(&pending);
         }
@@ -346,7 +350,7 @@ impl Recorder {
         }
         if at.saturating_sub(captured) > FRESH_MS {
             self.clear_offer();
-            self.shared.lock().unwrap().diagnostics.reason = Reason::StaleOffer;
+            self.lock_state().diagnostics.reason = Reason::StaleOffer;
             return;
         }
         if self.target.as_ref().is_some_and(|w| !w.valid()) {
@@ -362,7 +366,7 @@ impl Recorder {
         let Some((hwnd, width, height)) = self.target.as_ref().and_then(|w| w.primary_client())
         else {
             self.cancel();
-            self.shared.lock().unwrap().diagnostics.reason = Reason::WindowUnavailable;
+            self.lock_state().diagnostics.reason = Reason::WindowUnavailable;
             return;
         };
         if screen != (width, height) {
@@ -378,7 +382,7 @@ impl Recorder {
                 }
             }
         }
-        let previous = self.shared.lock().unwrap().offer.clone();
+        let previous = self.lock_state().offer.clone();
         let previous = previous.as_ref().filter(|offer| offer.screen == screen);
         let visual = pixels.and_then(|pixels| {
             hud::Offer::read(
@@ -387,7 +391,7 @@ impl Recorder {
                 previous.and_then(|offer| offer.visual.as_ref()),
             )
         });
-        let mut state = self.shared.lock().unwrap();
+        let mut state = self.lock_state();
         state.lost_input(self.input_lost.load(Ordering::Acquire));
         state.hwnd = hwnd;
         state.show(slots, kind, screen, captured, visual);

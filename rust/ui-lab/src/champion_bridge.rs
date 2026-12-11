@@ -577,7 +577,12 @@ fn apply(ui: &ChampionWindow, p: &Presentation) {
                 .map(|a| {
                     let sig = loaded.signatures.get(&a.id);
                     let description = if let Some(s) = sig {
-                        format!("✦ {} · {}\n\n{}", s.badge, s.callout, a.description_with_evidence())
+                        format!(
+                            "✦ {} · {}\n\n{}",
+                            s.badge,
+                            s.callout,
+                            a.description_with_evidence()
+                        )
                     } else {
                         a.description_with_evidence()
                     };

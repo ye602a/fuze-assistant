@@ -96,6 +96,8 @@ export global ShellState {
 export global HostState {
     in-out property <[SlotRow]> slots;
     in-out property <bool> has-recent: false;
+    in-out property <bool> has-live-overlay: false;
+    in-out property <bool> can-show-reference: false;
     in-out property <[string]> resources: ["—", "—", "—", "—"];
     in-out property <string> sampled: "等待首次采样";
     in-out property <string> schedule: "无法确认等级时恢复基础检测；等级不是实际领取轮次。";

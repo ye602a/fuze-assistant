@@ -400,9 +400,17 @@ impl State {
         let target_anchor = if fg_pid != 0 && fg_pid == ux_pid {
             fg
         } else if fg_pid == own_pid {
-            // Keep the grab strip visible when FUZE's own Champ Select window holds focus!
+            // Keep the grab strip visible when FUZE's own Champ Select window holds focus,
+            // only reusing the cached anchor if it still belongs to the active UX process.
             let existing = self.anchor.get();
-            if valid_client_window(existing).is_some() {
+            let mut existing_pid = 0;
+            if !existing.is_null() {
+                GetWindowThreadProcessId(existing, &mut existing_pid);
+            }
+            if existing_pid != 0
+                && existing_pid == ux_pid
+                && valid_client_window(existing).is_some()
+            {
                 existing
             } else {
                 find_ux_window(ux_pid)

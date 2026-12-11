@@ -101,6 +101,7 @@ fn launch_portable_direct(parent: &std::path::Path) -> Result<(), String> {
         return Err("install-close-preview-first".into());
     }
     let directory = install::application_directory(parent).map_err(|e| e.to_string())?;
+    fuze_worker_host::in_place_update::recover_on_startup(&directory).map_err(|e| e.to_string())?;
     install::finalize_player_layout(&directory).map_err(|e| e.to_string())?;
     runtime_prerequisites::check_launch(&directory).map_err(|e| e.to_string())?;
     let config = directory.join("preview.json");

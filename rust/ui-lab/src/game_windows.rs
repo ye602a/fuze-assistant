@@ -175,9 +175,9 @@ impl Panel {
                         let scale = self.ui.window().scale_factor().max(1.);
                         let mut monitor: windows_sys::Win32::Graphics::Gdi::MONITORINFO =
                             std::mem::zeroed();
-                        monitor.cbSize =
-                            std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFO>()
-                                as u32;
+                        monitor.cbSize = std::mem::size_of::<
+                            windows_sys::Win32::Graphics::Gdi::MONITORINFO,
+                        >() as u32;
                         let max_h = if windows_sys::Win32::Graphics::Gdi::GetMonitorInfoW(
                             windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(
                                 h,
@@ -186,7 +186,8 @@ impl Panel {
                             &mut monitor,
                         ) != 0
                         {
-                            let work_h = (monitor.rcWork.bottom - monitor.rcWork.top).max(420) as f32;
+                            let work_h =
+                                (monitor.rcWork.bottom - monitor.rcWork.top).max(420) as f32;
                             (work_h / scale - 24.).clamp(420., 800.)
                         } else {
                             760.
@@ -409,7 +410,11 @@ impl Manager {
             .then_some(status.selection.as_ref())
             .flatten();
         if let Some(view) = choose {
-            if let Some(hero) = view.local_slot.and_then(|slot| view.team.get(slot)).filter(|h| h.id > 0) {
+            if let Some(hero) = view
+                .local_slot
+                .and_then(|slot| view.team.get(slot))
+                .filter(|h| h.id > 0)
+            {
                 self.last_locked = Some(View {
                     team: vec![hero.clone()],
                     local_slot: Some(0),
@@ -442,7 +447,12 @@ impl Manager {
             .then_some(status.playing.as_ref())
             .flatten();
         // Live game surfaces always supersede previews, including after reconnect.
-        if active && matches!(phase, Phase::ChampSelect | Phase::Loading | Phase::InProgress) {
+        if active
+            && matches!(
+                phase,
+                Phase::ChampSelect | Phase::Loading | Phase::InProgress
+            )
+        {
             self.sample_champion = None;
             self.sample_cards = None;
         }

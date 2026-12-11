@@ -158,9 +158,9 @@ pub fn evaluate(
     let label = if !should_reroll {
         String::new()
     } else if remaining_signatures > 0 {
-        format!("· 建议重随 · 池内余{remaining_signatures}张爽局卡")
+        "· 本轮偏弱 · 可考虑重随（还有强卡）".into()
     } else {
-        "· 建议重随 · 换一轮胜率更高".into()
+        "· 本轮偏弱 · 可考虑重随".into()
     };
     Some(RerollAdvice {
         should_reroll,
@@ -244,7 +244,7 @@ mod tests {
         assert_close(advice.sig_hit_prob, signature_probability);
         assert_close(advice.ev_gain_points, (expected_raw - 0.4) * 200.0 / 3.0);
         assert!(advice.should_reroll);
-        assert_eq!(advice.label, "· 建议重随 · 池内余2张爽局卡");
+        assert_eq!(advice.label, "· 本轮偏弱 · 可考虑重随（还有强卡）");
     }
 
     #[test]
@@ -303,7 +303,7 @@ mod tests {
         }
         let advice = evaluate(&weak, &[1, 2, 3], &[17], &HashMap::new(), false).unwrap();
         assert!(advice.should_reroll);
-        assert_eq!(advice.label, "· 建议重随 · 换一轮胜率更高");
+        assert_eq!(advice.label, "· 本轮偏弱 · 可考虑重随");
         weak.baseline = 0.42;
         let ordinary = evaluate(&weak, &[1, 2, 3], &[17], &HashMap::new(), false).unwrap();
         assert!(!ordinary.should_reroll && ordinary.label.is_empty());

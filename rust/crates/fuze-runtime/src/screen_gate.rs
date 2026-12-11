@@ -5,6 +5,8 @@ pub struct ScreenGate {
     positive: u8,
     open: bool,
     missing_since: Option<u64>,
+    absent_since: Option<u64>,
+    partial_since: Option<u64>,
     titles: CardSlots<Option<u32>>,
     skill_only: bool,
 }
@@ -68,6 +70,8 @@ impl ScreenGate {
         self.positive = 0;
         self.open = false;
         self.missing_since = None;
+        self.absent_since = None;
+        self.partial_since = None;
         self.titles.fill(None);
         self.skill_only = false;
     }
@@ -79,6 +83,8 @@ impl ScreenGate {
                 self.skill_only = evidence == Evidence::TitlesOnly;
                 self.positive = self.positive.saturating_add(1);
                 self.missing_since = None;
+                self.absent_since = None;
+                self.partial_since = None;
                 self.open |= self.positive >= 2;
                 Decision {
                     recognize: self.open,
@@ -87,27 +93,40 @@ impl ScreenGate {
             }
             Evidence::Partial if self.open => {
                 self.missing_since = None;
-                Decision {
-                    recognize: true,
-                    closed: false,
+                self.absent_since = None;
+                // Cap continuous weak Partial evidence without any Visible refresh so
+                // persistent background false-positives cannot keep the crown open forever.
+                let partial_since = *self.partial_since.get_or_insert(now);
+                if now.saturating_sub(partial_since) >= 3000 {
+                    self.close_now();
+                    Decision {
+                        recognize: false,
+                        closed: true,
+                    }
+                } else {
+                    Decision {
+                        recognize: true,
+                        closed: false,
+                    }
                 }
             }
             Evidence::Absent | Evidence::Uncertain | Evidence::Partial => {
                 self.positive = 0;
-                let since = *self.missing_since.get_or_insert(now);
-                // Definite disappearance closes after one confirmation frame (~180 ms).
-                // Uncertain frames (e.g. bright ARAM terrain matching button hues after
-                // titles vanish, or full-reroll transitions) close within 650 ms instead
-                // of lingering for 2.5 s; single-card rerolls remain Visible/Partial.
-                let grace = if evidence == Evidence::Absent {
-                    180
+                self.partial_since = None;
+                let missing_since = *self.missing_since.get_or_insert(now);
+                let closed = if evidence == Evidence::Absent {
+                    // Track consecutive Absent frames independently from prior Uncertain
+                    // frames so an Uncertain glitch + single Absent frame cannot mis-close.
+                    let absent_since = *self.absent_since.get_or_insert(now);
+                    self.open
+                        && (now.saturating_sub(absent_since) >= 180
+                            || now.saturating_sub(missing_since) >= 650)
                 } else {
-                    650
+                    self.absent_since = None;
+                    self.open && now.saturating_sub(missing_since) >= 650
                 };
-                let closed = self.open && now.saturating_sub(since) >= grace;
                 if closed {
-                    self.open = false;
-                    self.titles.fill(None);
+                    self.close_now();
                 }
                 Decision {
                     recognize: false,

@@ -72,7 +72,7 @@ use windows::{
             Gdi::*,
             Imaging::*,
         },
-        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
 };
@@ -139,7 +139,9 @@ fn choice_badge(choice: fuze_data::contextual_advice::Choice) -> Option<(&'stati
     }
 }
 
-fn tier_diamond_palette(tier: fuze_data::contextual_advice::Tier) -> (&'static str, u32, u32, u32, u32) {
+fn tier_diamond_palette(
+    tier: fuze_data::contextual_advice::Tier,
+) -> (&'static str, u32, u32, u32, u32) {
     // (letter, letter_fg, fill_bg, border_top, border_bot)
     use fuze_data::contextual_advice::Tier;
     match tier {
@@ -308,11 +310,7 @@ unsafe fn diamond_path(
         },
         D2D1_FIGURE_BEGIN_FILLED,
     );
-    for (x, y) in [
-        (cx + radius, cy),
-        (cx, cy + radius),
-        (cx - radius, cy),
-    ] {
+    for (x, y) in [(cx + radius, cy), (cx, cy + radius), (cx - radius, cy)] {
         sink.AddLine(windows_numerics::Vector2 { X: x, Y: y });
     }
     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -546,10 +544,26 @@ impl Scene {
                 win_rate: make_latin(21.5, DWRITE_FONT_WEIGHT_BOLD)?,
                 delta: make_latin(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 brand: make_latin(10.5, DWRITE_FONT_WEIGHT_BOLD)?,
-                verdict: make_cjk(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
-                meta: make_cjk(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
-                sub_strip: make_cjk(11., DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
-                handle_zh: make_cjk(10.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+                verdict: make_cjk(
+                    12.0,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                )?,
+                meta: make_cjk(
+                    10.5,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                )?,
+                sub_strip: make_cjk(
+                    11.,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                )?,
+                handle_zh: make_cjk(
+                    10.5,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                )?,
             };
             let mut formats = Vec::new();
             for size in [
@@ -665,9 +679,9 @@ impl Scene {
         let mut any_active = false;
         for slot in &mut self.slot_anims {
             if let Some(anim) = *slot {
-                let t = self
-                    .anim_override
-                    .unwrap_or_else(|| anim.started.elapsed().as_secs_f32() * 1000. / CROWN_ANIM_MS);
+                let t = self.anim_override.unwrap_or_else(|| {
+                    anim.started.elapsed().as_secs_f32() * 1000. / CROWN_ANIM_MS
+                });
                 if t >= 1.0 {
                     *slot = None;
                 } else {
@@ -1309,7 +1323,11 @@ impl Surface {
             None,
         );
     }
-    unsafe fn draw_crown_handle_only(&self, scene: &Scene, target: &ID2D1RenderTarget) -> Result<()> {
+    unsafe fn draw_crown_handle_only(
+        &self,
+        scene: &Scene,
+        target: &ID2D1RenderTarget,
+    ) -> Result<()> {
         target.BeginDraw();
         let (_, hw) = scene.crown_handle_bounds();
         let scale = target.GetSize().width / hw.max(1.);
@@ -1404,11 +1422,17 @@ impl Surface {
 
             let best = scene.reference.preferred(i, card.id);
             let choice = scene.reference.decision(i, card.id).map(|d| d.choice);
-            let is_combo = scene.reference.current_combos.get(i).copied().unwrap_or(false);
+            let is_combo = scene
+                .reference
+                .current_combos
+                .get(i)
+                .copied()
+                .unwrap_or(false);
             let sig = scene.reference.signatures.get(i).and_then(|s| s.as_ref());
             let is_gem = sig.is_some_and(|s| s.hidden_gem);
-            let is_reroll = choice == Some(Choice::NotAdvised)
-                || (scene.reference.suggest_reroll && !best);
+            let is_reroll = scene.reference.suggest_reroll && !best;
+            let is_weak = !is_reroll && choice == Some(Choice::NotAdvised);
+            let is_caution = is_reroll || is_weak;
             // Unified 380ms reroll / card-swap transition curves (t in 0..1; settled = 1.0).
             let anim = scene.slot_anim_state(i);
             let (anim_t, anim_prev_win, anim_is_swap) = anim
@@ -1432,7 +1456,7 @@ impl Surface {
             let text_alpha = if animating { 0.25 + 0.75 * ease } else { 1.0 };
             let energy_tint = if best || (sig.is_some() && !is_gem) {
                 GOLD_BRIGHT
-            } else if is_reroll {
+            } else if is_caution {
                 CORAL
             } else {
                 0x6bf0e5
@@ -1449,11 +1473,23 @@ impl Surface {
                 };
                 let boost = flash * 0.24;
                 let aura_levels: [(f32, f32, f32); 3] = if best {
-                    [(5.5, 0.08 + boost * 0.5, 2.2), (3.2, 0.16 + boost * 0.7, 1.8), (1.4, 0.28 + boost, 1.5)]
+                    [
+                        (5.5, 0.08 + boost * 0.5, 2.2),
+                        (3.2, 0.16 + boost * 0.7, 1.8),
+                        (1.4, 0.28 + boost, 1.5),
+                    ]
                 } else if sig.is_some() {
-                    [(4.2, 0.06 + boost * 0.5, 1.8), (2.4, 0.13 + boost * 0.7, 1.5), (1.1, 0.22 + boost, 1.3)]
+                    [
+                        (4.2, 0.06 + boost * 0.5, 1.8),
+                        (2.4, 0.13 + boost * 0.7, 1.5),
+                        (1.1, 0.22 + boost, 1.3),
+                    ]
                 } else {
-                    [(4.5, boost * 0.4, 1.8), (2.5, boost * 0.7, 1.5), (1.0, boost, 1.3)]
+                    [
+                        (4.5, boost * 0.4, 1.8),
+                        (2.5, boost * 0.7, 1.5),
+                        (1.0, boost, 1.3),
+                    ]
                 };
                 for (expand, alpha, stroke) in aura_levels {
                     if let Ok(aura) = chamfered_path(
@@ -1480,7 +1516,7 @@ impl Surface {
                     (0.45, 0x08181e, 0.96),
                     (1.0, 0x050d11, 0.97),
                 ]
-            } else if is_reroll {
+            } else if is_caution {
                 &[
                     (0.0, 0x1a1518, 0.93),
                     (0.5, 0x0c1317, 0.95),
@@ -1500,11 +1536,7 @@ impl Surface {
                     (1.0, GOLD_ANTIQUE, 0.92),
                 ]
             } else if is_gem {
-                &[
-                    (0.0, 0x7cebe0, 0.96),
-                    (0.5, CYAN, 0.92),
-                    (1.0, GOLD, 0.88),
-                ]
+                &[(0.0, 0x7cebe0, 0.96), (0.5, CYAN, 0.92), (1.0, GOLD, 0.88)]
             } else if sig.is_some() {
                 &[
                     (0.0, GOLD_BRIGHT, 0.96),
@@ -1517,7 +1549,7 @@ impl Surface {
                     (0.5, CYAN, 0.85),
                     (1.0, 0x155e59, 0.80),
                 ]
-            } else if is_reroll {
+            } else if is_caution {
                 &[
                     (0.0, CORAL, 0.82),
                     (0.55, 0x7d3c38, 0.78),
@@ -1618,8 +1650,16 @@ impl Surface {
 
             // Preferred or God-Roll card: top-center diamond jewel; downward pointer reserved for #1 pick
             if best || sig.is_some() {
-                let jewel_color = if best || !is_gem { GOLD_BRIGHT } else { 0x6bf0e5 };
-                let jewel_rim = if best || !is_gem { GOLD_ANTIQUE } else { 0x155e59 };
+                let jewel_color = if best || !is_gem {
+                    GOLD_BRIGHT
+                } else {
+                    0x6bf0e5
+                };
+                let jewel_rim = if best || !is_gem {
+                    GOLD_ANTIQUE
+                } else {
+                    0x155e59
+                };
                 self.brush.SetColor(&color_a(jewel_color, 0.78));
                 target.DrawLine(
                     windows_numerics::Vector2 {
@@ -1772,6 +1812,8 @@ impl Surface {
                 ("看阵容选", CYAN)
             } else if is_reroll {
                 ("↻ 建议重随", CORAL)
+            } else if is_weak {
+                ("优先选别张", CORAL)
             } else {
                 ("可选过渡", MUTED)
             };
@@ -1826,14 +1868,24 @@ impl Surface {
                 let win_text = display_rate
                     .map(|r| format!("{:.1}%", r * 100.))
                     .unwrap_or_else(|| card.win.clone());
-                let win_y = y + 30. + if anim_prev_win.is_none() { title_slide_y * 0.7 } else { 0.0 };
+                let win_y = y
+                    + 30.
+                    + if anim_prev_win.is_none() {
+                        title_slide_y * 0.7
+                    } else {
+                        0.0
+                    };
                 self.draw_text_fmt(
                     target,
                     &scene.crown_formats.win_rate,
                     &win_text,
                     rect(x + 60., win_y, 84., 28.),
                     win_fg,
-                    if anim_prev_win.is_some() { 1.0 } else { text_alpha },
+                    if anim_prev_win.is_some() {
+                        1.0
+                    } else {
+                        text_alpha
+                    },
                 );
                 // Measure exact win-rate width so delta never collides
                 let win_w = (|| -> Result<f32> {
@@ -1929,29 +1981,57 @@ impl Surface {
                 .as_ref()
                 .filter(|n| n.heading.contains("冲突") || !n.related.is_empty());
             let (strip_accent, strip_text, strip_rate): (u32, String, Option<String>) =
-                if let Some(route) = current_route {
+                if let Some(notice) = urgent_conflict {
+                    (
+                        CORAL,
+                        format!("{} · {}", notice.heading, notice.summary),
+                        None,
+                    )
+                } else if let Some(route) = current_route {
                     let rate_txt = route.rate.map(|r| format!("{:.1}%", r.value * 100.));
-                    let prefix = if sig.is_some() { "天胡组合" } else { "已成组合" };
-                    (CYAN, format!("{prefix} · 搭「{}」", route.partners), rate_txt)
-                } else if let Some(notice) = urgent_conflict {
-                    (CORAL, format!("{} · {}", notice.heading, notice.summary), None)
+                    let prefix = if sig.is_some() {
+                        "天胡组合"
+                    } else {
+                        "已成组合"
+                    };
+                    (
+                        CYAN,
+                        format!("{prefix} · 搭「{}」", route.partners),
+                        rate_txt,
+                    )
                 } else if let Some(tag) = sig {
-                    let sig_accent = if tag.hidden_gem { 0x4df2e4 } else { GOLD_BRIGHT };
+                    let sig_accent = if tag.hidden_gem {
+                        0x4df2e4
+                    } else {
+                        GOLD_BRIGHT
+                    };
                     if let Some(notice) = &scene.reference.mechanisms[i] {
-                        (sig_accent, format!("{} · {}", notice.heading, notice.summary), None)
+                        (
+                            sig_accent,
+                            format!("{} · {}", notice.heading, notice.summary),
+                            None,
+                        )
                     } else {
                         (sig_accent, tag.callout.clone(), None)
                     }
                 } else if let Some(cue) = &scene.reference.matchup_cues[i] {
                     (0x4df2e4, cue.clone(), None)
                 } else if let Some(notice) = &scene.reference.mechanisms[i] {
-                    (GOLD_BRIGHT, format!("{} · {}", notice.heading, notice.summary), None)
+                    (
+                        GOLD_BRIGHT,
+                        format!("{} · {}", notice.heading, notice.summary),
+                        None,
+                    )
                 } else if let Some(pivot) = &scene.reference.build_pivots[i] {
                     (GOLD, pivot.clone(), None)
                 } else if let Some(first_target) = scene.reference.future_targets[i].first() {
                     let extra = scene.reference.future_targets[i].len().saturating_sub(1);
                     let txt = if extra > 0 {
-                        format!("可留搭配 · 后续找「{}」等{}项", first_target.name, extra + 1)
+                        format!(
+                            "可留搭配 · 后续找「{}」等{}项",
+                            first_target.name,
+                            extra + 1
+                        )
                     } else {
                         format!("可留搭配 · 后续找「{}」", first_target.name)
                     };
@@ -2529,7 +2609,13 @@ impl Surface {
                 );
             }
             if let (Some(y), Some(pivot)) = (layout.pivot, &scene.reference.build_pivots[i]) {
-                self.rounded(target, rect(x + 14., y, 214., 24.), 4., 0x1d1a10, Some(0x524528));
+                self.rounded(
+                    target,
+                    rect(x + 14., y, 214., 24.),
+                    4.,
+                    0x1d1a10,
+                    Some(0x524528),
+                );
                 self.text(
                     scene,
                     target,
@@ -2836,20 +2922,20 @@ impl Native {
     }
     unsafe fn draw(&mut self, hwnd: HWND) -> Result<()> {
         if self.scene.crown_mode {
-            return self.draw_layered(hwnd);
+            return Ok(());
         }
         match self.draw_once(hwnd) {
             Err(error) if error.code() == D2DERR_RECREATE_TARGET => self.draw_once(hwnd),
             result => result,
         }
     }
-    unsafe fn present_layered_once(
+    unsafe fn render_layered_once(
         scene: &Scene,
         slot: &mut Option<LayeredBuffer>,
         hwnd: HWND,
         handle_only: bool,
         has_separate_handle: bool,
-    ) -> Result<()> {
+    ) -> Result<LayeredPresent> {
         let mut bounds = RECT::default();
         GetWindowRect(hwnd, &mut bounds)?;
         let width = (bounds.right - bounds.left).max(1) as u32;
@@ -2884,42 +2970,21 @@ impl Native {
             }
             return Err(error);
         }
-        let size = SIZE {
-            cx: width as i32,
-            cy: height as i32,
-        };
-        let src_pt = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        UpdateLayeredWindow(
+        Ok(LayeredPresent {
             hwnd,
-            None,
-            None,
-            Some(&size),
-            Some(buf.dib.mem_dc),
-            Some(&src_pt),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        )
+            mem_dc: buf.dib.mem_dc,
+            width: width as i32,
+            height: height as i32,
+        })
     }
-    unsafe fn draw_layered(&mut self, hwnd: HWND) -> Result<()> {
+    unsafe fn prepare_layered(&mut self, hwnd: HWND) -> Result<[Option<LayeredPresent>; 2]> {
         let has_handle = self.handle_hwnd.is_some();
-        let mut res = Self::present_layered_once(
-            &self.scene,
-            &mut self.layered,
-            hwnd,
-            false,
-            has_handle,
-        );
-        if let Err(ref error) = res {
+        let mut main_res =
+            Self::render_layered_once(&self.scene, &mut self.layered, hwnd, false, has_handle);
+        if let Err(ref error) = main_res {
             if error.code() == D2DERR_RECREATE_TARGET {
                 self.layered = None;
-                res = Self::present_layered_once(
+                main_res = Self::render_layered_once(
                     &self.scene,
                     &mut self.layered,
                     hwnd,
@@ -2928,65 +2993,31 @@ impl Native {
                 );
             }
         }
-        if res.is_ok() {
-            if let Some(handle_hwnd) = self.handle_hwnd {
-                let mut hres = Self::present_layered_once(
-                    &self.scene,
-                    &mut self.handle_layered,
-                    handle_hwnd,
-                    true,
-                    true,
-                );
-                if let Err(ref error) = hres {
-                    if error.code() == D2DERR_RECREATE_TARGET {
-                        self.handle_layered = None;
-                        hres = Self::present_layered_once(
-                            &self.scene,
-                            &mut self.handle_layered,
-                            handle_hwnd,
-                            true,
-                            true,
-                        );
-                    }
-                }
-                if hres.is_err() {
-                    res = hres;
-                }
-            }
-        }
-        match res {
-            Ok(()) => {
-                self.backend = "layered_d2d_dc";
-                self.consecutive_draw_errors = 0;
-                Ok(())
-            }
-            Err(e) => {
-                self.error = true;
-                self.consecutive_draw_errors = self.consecutive_draw_errors.saturating_add(1);
-                if self.consecutive_draw_errors >= 2 {
-                    // Hide stale overlay instead of freezing an outdated frame on persistent failure.
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    if let Some(handle_hwnd) = self.handle_hwnd {
-                        let _ = ShowWindow(handle_hwnd, SW_HIDE);
-                    }
-                }
-                Err(e)
-            }
-        }
-    }
-    unsafe fn repaint(&mut self, hwnd: HWND) {
-        if self.scene.crown_mode {
-            let _ = self.draw_layered(hwnd);
-        } else {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-    }
-    unsafe fn show_all(&self, hwnd: HWND, show: bool) {
-        let cmd = if show { SW_SHOWNOACTIVATE } else { SW_HIDE };
-        let _ = ShowWindow(hwnd, cmd);
+        let main_present = main_res?;
+        let mut handle_present = None;
         if let Some(handle_hwnd) = self.handle_hwnd {
-            let _ = ShowWindow(handle_hwnd, cmd);
+            let mut hres = Self::render_layered_once(
+                &self.scene,
+                &mut self.handle_layered,
+                handle_hwnd,
+                true,
+                true,
+            );
+            if let Err(ref error) = hres {
+                if error.code() == D2DERR_RECREATE_TARGET {
+                    self.handle_layered = None;
+                    hres = Self::render_layered_once(
+                        &self.scene,
+                        &mut self.handle_layered,
+                        handle_hwnd,
+                        true,
+                        true,
+                    );
+                }
+            }
+            handle_present = Some(hres?);
         }
+        Ok([Some(main_present), handle_present])
     }
     unsafe fn draw_once(&mut self, hwnd: HWND) -> Result<()> {
         if self.target.is_none() {
@@ -3065,14 +3096,9 @@ unsafe fn crown_monitor_geometry(
     };
     let w = (logical_w * scale_ui).round().max(1.) as i32;
     let h = (CROWN_H as f64 * scale_ui).round().max(1.) as i32;
-    let raw_x = monitor.rcMonitor.left as f64
-        + origin_x
-        + logical_x * scale_ui
-        + offset.dx_norm * ui_w;
-    let raw_y = monitor.rcMonitor.top as f64
-        + origin_y
-        + 18. * scale_ui
-        + offset.dy_norm * ui_h;
+    let raw_x =
+        monitor.rcMonitor.left as f64 + origin_x + logical_x * scale_ui + offset.dx_norm * ui_w;
+    let raw_y = monitor.rcMonitor.top as f64 + origin_y + 18. * scale_ui + offset.dy_norm * ui_h;
     let cx = (raw_x.round() as i32).clamp(
         monitor.rcMonitor.left,
         (monitor.rcMonitor.right - w).max(monitor.rcMonitor.left),
@@ -3118,12 +3144,163 @@ unsafe fn primary_monitor_info() -> Option<MONITORINFO> {
         None
     }
 }
+#[derive(Clone, Copy)]
+struct LayeredPresent {
+    hwnd: HWND,
+    mem_dc: HDC,
+    width: i32,
+    height: i32,
+}
+unsafe fn show_window_pair(hwnd: HWND, handle_hwnd: Option<HWND>, show: bool) {
+    if !show {
+        KillTimer(Some(hwnd), CROWN_ANIM_TIMER).ok();
+    }
+    let cmd = if show { SW_SHOWNOACTIVATE } else { SW_HIDE };
+    let _ = ShowWindow(hwnd, cmd);
+    if let Some(h) = handle_hwnd {
+        let _ = ShowWindow(h, cmd);
+    }
+}
+unsafe fn client_animations_enabled() -> bool {
+    let mut enabled: i32 = 1;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        Some((&mut enabled as *mut i32).cast()),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_err()
+        || enabled != 0
+}
+/// Present layered crown surfaces without holding `&mut Native` across `UpdateLayeredWindow` or `ShowWindow`.
+unsafe fn present_layered_ptr(pointer: *mut Native, hwnd: HWND) {
+    let prepared = { (&mut *pointer).prepare_layered(hwnd) };
+    let mut ulw_res: Result<()> = Ok(());
+    if let Ok(frames) = prepared {
+        let src_pt = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        for frame in frames.into_iter().flatten() {
+            let size = SIZE {
+                cx: frame.width,
+                cy: frame.height,
+            };
+            if let Err(err) = UpdateLayeredWindow(
+                frame.hwnd,
+                None,
+                None,
+                Some(&size),
+                Some(frame.mem_dc),
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            ) {
+                ulw_res = Err(err);
+            }
+        }
+    }
+    let hide_pair = {
+        let s = &mut *pointer;
+        match prepared.and(ulw_res) {
+            Ok(()) => {
+                s.backend = "layered_d2d_dc";
+                s.consecutive_draw_errors = 0;
+                None
+            }
+            Err(_) => {
+                s.error = true;
+                s.consecutive_draw_errors = s.consecutive_draw_errors.saturating_add(1);
+                if s.consecutive_draw_errors >= 2 {
+                    s.scene.slot_anims = [None; 4];
+                    Some(s.handle_hwnd)
+                } else {
+                    None
+                }
+            }
+        }
+    };
+    if let Some(handle_hwnd) = hide_pair {
+        show_window_pair(hwnd, handle_hwnd, false);
+    }
+}
+unsafe fn repaint_ptr(pointer: *mut Native, hwnd: HWND) {
+    let crown_mode = (&*pointer).scene.crown_mode;
+    if crown_mode {
+        present_layered_ptr(pointer, hwnd);
+    } else {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+/// Inspect the live League of Legends game window's physical client rect and foreground eligibility.
+unsafe fn active_game_viewport() -> Option<(RECT, bool)> {
+    let game_hwnd = FindWindowW(w!("RiotWindowClass"), None).ok()?;
+    if game_hwnd.0.is_null() || !IsWindow(Some(game_hwnd)).as_bool() {
+        return None;
+    }
+    if IsIconic(game_hwnd).as_bool() {
+        return Some((RECT::default(), false));
+    }
+    let mut client = RECT::default();
+    if GetClientRect(game_hwnd, &mut client).is_err() {
+        return None;
+    }
+    let w = client.right - client.left;
+    let h = client.bottom - client.top;
+    if w < 640 || h < 480 {
+        return None;
+    }
+    let mut tl = POINT {
+        x: client.left,
+        y: client.top,
+    };
+    let mut br = POINT {
+        x: client.right,
+        y: client.bottom,
+    };
+    if !ClientToScreen(game_hwnd, &mut tl).as_bool()
+        || !ClientToScreen(game_hwnd, &mut br).as_bool()
+    {
+        return None;
+    }
+    let rect = RECT {
+        left: tl.x,
+        top: tl.y,
+        right: br.x,
+        bottom: br.y,
+    };
+    let fg = GetForegroundWindow();
+    let foreground_ok = if fg == game_hwnd {
+        true
+    } else if !fg.0.is_null() {
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        fg_pid == GetCurrentProcessId()
+    } else {
+        false
+    };
+    Some((rect, foreground_ok))
+}
 unsafe fn crown_target_monitor(
     hwnd: Option<HWND>,
     handle_hwnd: Option<HWND>,
     prefer_game_monitor: bool,
 ) -> Option<MONITORINFO> {
     if prefer_game_monitor {
+        if let Some((rc, _)) = active_game_viewport() {
+            if rc.right - rc.left >= 640 && rc.bottom - rc.top >= 480 {
+                return Some(MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    rcMonitor: rc,
+                    rcWork: rc,
+                    dwFlags: 0,
+                });
+            }
+        }
         if let Some((left, top, right, bottom)) = fuze_worker_host::game_monitor_rect() {
             if right > left && bottom > top {
                 let mut monitor = MONITORINFO {
@@ -3134,8 +3311,11 @@ unsafe fn crown_target_monitor(
                     x: left + (right - left) / 2,
                     y: top + (bottom - top) / 2,
                 };
-                if GetMonitorInfoW(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), &mut monitor)
-                    .as_bool()
+                if GetMonitorInfoW(
+                    MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                )
+                .as_bool()
                 {
                     return Some(monitor);
                 }
@@ -3185,25 +3365,9 @@ unsafe fn size_crown_windows(
     };
     let ((cx, cy, cw, ch), (hx, hy, hw, hh)) =
         crown_monitor_geometry(&monitor, cards_len, offset, handle_bounds);
-    let _ = SetWindowPos(
-        hwnd,
-        None,
-        cx,
-        cy,
-        cw,
-        ch,
-        SWP_NOACTIVATE | SWP_NOZORDER,
-    );
+    let _ = SetWindowPos(hwnd, None, cx, cy, cw, ch, SWP_NOACTIVATE | SWP_NOZORDER);
     if let Some(h_hwnd) = handle_hwnd {
-        let _ = SetWindowPos(
-            h_hwnd,
-            None,
-            hx,
-            hy,
-            hw,
-            hh,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        );
+        let _ = SetWindowPos(h_hwnd, None, hx, hy, hw, hh, SWP_NOACTIVATE | SWP_NOZORDER);
     }
 }
 unsafe fn size_to_content_params(
@@ -3270,19 +3434,47 @@ unsafe fn size_to_content_params(
     );
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
-unsafe fn size_to_content(hwnd: HWND, state: &Native, expanded: bool) {
-    size_to_content_params(
-        hwnd,
-        state.handle_hwnd,
-        state.scene.crown_mode,
-        state.scene.cards.len(),
-        state.crown_offset,
-        state.scene.crown_handle_bounds(),
-        state.scene.width(),
-        state.scene.base_height(),
-        expanded,
-        !state.offline,
-    );
+#[derive(Clone, Copy)]
+struct SizeSnapshot {
+    handle_hwnd: Option<HWND>,
+    crown_mode: bool,
+    cards_len: usize,
+    offset: CrownOffset,
+    handle_bounds: (f32, f32),
+    width: u32,
+    base_height: u32,
+    expanded: bool,
+    prefer_game_monitor: bool,
+}
+impl SizeSnapshot {
+    fn from(state: &Native, expanded: bool) -> Self {
+        Self {
+            handle_hwnd: state.handle_hwnd,
+            crown_mode: state.scene.crown_mode,
+            cards_len: state.scene.cards.len(),
+            offset: state.crown_offset,
+            handle_bounds: state.scene.crown_handle_bounds(),
+            width: state.scene.width(),
+            base_height: state.scene.base_height(),
+            expanded,
+            prefer_game_monitor: !state.offline,
+        }
+    }
+    /// Apply window sizing with ZERO live borrow of `Native` across `SetWindowPos`.
+    unsafe fn apply(self, hwnd: HWND) {
+        size_to_content_params(
+            hwnd,
+            self.handle_hwnd,
+            self.crown_mode,
+            self.cards_len,
+            self.offset,
+            self.handle_bounds,
+            self.width,
+            self.base_height,
+            self.expanded,
+            self.prefer_game_monitor,
+        );
+    }
 }
 enum ClickEffect {
     None,
@@ -3362,10 +3554,7 @@ unsafe fn apply_click_effect(hwnd: HWND, effect: ClickEffect) {
     match effect {
         ClickEffect::None => {}
         ClickEffect::HideAll(handle) => {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            if let Some(h) = handle {
-                let _ = ShowWindow(h, SW_HIDE);
-            }
+            show_window_pair(hwnd, handle, false);
         }
         ClickEffect::DestroyAll(handle) => {
             if let Some(h) = handle {
@@ -3401,10 +3590,6 @@ unsafe fn apply_click_effect(hwnd: HWND, effect: ClickEffect) {
         }
     }
 }
-unsafe fn handle_click(hwnd: HWND, state: &mut Native, x: f32, y: f32) {
-    let effect = handle_click_state(state, x, y);
-    apply_click_effect(hwnd, effect);
-}
 /// Dedicated interactive micro-handle window procedure for crown mode.
 /// The main crown canvas uses WS_EX_TRANSPARENT for true OS-level cross-process click-through.
 unsafe extern "system" fn handle_procedure(
@@ -3439,7 +3624,8 @@ unsafe extern "system" fn handle_procedure(
             // Keep the click-through crown canvas locked beneath the dragged handle in real time.
             let sync = {
                 let s = &*pointer;
-                s.canvas_hwnd.map(|canvas| (canvas, s.scene.crown_handle_bounds()))
+                s.canvas_hwnd
+                    .map(|canvas| (canvas, s.scene.crown_handle_bounds()))
             };
             if let Some((canvas, (hx_log, hw_log))) = sync {
                 let mut hb = RECT::default();
@@ -3482,8 +3668,9 @@ unsafe extern "system" fn handle_procedure(
                     let s = &mut *pointer;
                     let (hx_log, _) = s.scene.crown_handle_bounds();
                     let logical_x = if s.scene.cards.len() == 4 { 236. } else { 433. };
-                    let default_hx =
-                        monitor.rcMonitor.left as f64 + origin_x + (logical_x + hx_log as f64) * scale_ui;
+                    let default_hx = monitor.rcMonitor.left as f64
+                        + origin_x
+                        + (logical_x + hx_log as f64) * scale_ui;
                     let default_hy = monitor.rcMonitor.top as f64
                         + origin_y
                         + (18. + (CROWN_HANDLE_Y - 1.) as f64) * scale_ui;
@@ -3502,14 +3689,7 @@ unsafe extern "system" fn handle_procedure(
                     )
                 };
                 if let Some(canvas) = canvas {
-                    size_crown_windows(
-                        canvas,
-                        Some(hwnd),
-                        cards_len,
-                        offset,
-                        handle_bounds,
-                        false,
-                    );
+                    size_crown_windows(canvas, Some(hwnd), cards_len, offset, handle_bounds, false);
                     let _ = PostMessageW(Some(canvas), WM_APP_REPAINT, WPARAM(0), LPARAM(0));
                 }
             }
@@ -3527,14 +3707,18 @@ unsafe extern "system" fn handle_procedure(
             if x >= hw - 28. {
                 if managed {
                     {
-                        (&mut *pointer).dismissed = true;
+                        let s = &mut *pointer;
+                        s.dismissed = true;
+                        s.scene.slot_anims = [None; 4];
                     }
-                    let _ = ShowWindow(hwnd, SW_HIDE);
                     if let Some(c) = canvas {
-                        let _ = ShowWindow(c, SW_HIDE);
+                        show_window_pair(c, Some(hwnd), false);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                 } else {
                     if let Some(c) = canvas {
+                        KillTimer(Some(c), CROWN_ANIM_TIMER).ok();
                         let _ = DestroyWindow(c);
                     }
                     let _ = DestroyWindow(hwnd);
@@ -3549,11 +3733,14 @@ unsafe extern "system" fn handle_procedure(
             };
             if managed {
                 {
-                    (&mut *pointer).dismissed = true;
+                    let s = &mut *pointer;
+                    s.dismissed = true;
+                    s.scene.slot_anims = [None; 4];
                 }
-                let _ = ShowWindow(hwnd, SW_HIDE);
                 if let Some(c) = canvas {
-                    let _ = ShowWindow(c, SW_HIDE);
+                    show_window_pair(c, Some(hwnd), false);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 LRESULT(0)
             } else {
@@ -3603,16 +3790,27 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             let scale = (bounds.right - bounds.left).max(1) as f32 / width as f32;
             let x = (((lp.0 & 0xffff) as u16 as i16) as i32 - bounds.left) as f32 / scale;
             let y = ((((lp.0 >> 16) & 0xffff) as u16 as i16) as i32 - bounds.top) as f32 / scale;
-            return LRESULT(if (0. ..close_start).contains(&x) && (0. ..30.).contains(&y) {
-                HTCAPTION as isize
-            } else if !interactive && !(x >= close_start && x <= width as f32 && y < 30.) {
-                HTTRANSPARENT as isize
-            } else {
-                HTCLIENT as isize
-            });
+            return LRESULT(
+                if (0. ..close_start).contains(&x) && (0. ..30.).contains(&y) {
+                    HTCAPTION as isize
+                } else if !interactive && !(x >= close_start && x <= width as f32 && y < 30.) {
+                    HTTRANSPARENT as isize
+                } else {
+                    HTCLIENT as isize
+                },
+            );
         }
         WM_EXITSIZEMOVE => {
-            let (handle_hwnd, crown_mode, cards_len, offset, handle_bounds, width, base_height, expanded) = {
+            let (
+                handle_hwnd,
+                crown_mode,
+                cards_len,
+                offset,
+                handle_bounds,
+                width,
+                base_height,
+                expanded,
+            ) = {
                 let s = &mut *pointer;
                 s.position_dirty = true;
                 (
@@ -3661,9 +3859,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             LRESULT(0)
         }
         WM_APP_REPAINT => {
-            let s = &mut *pointer;
-            if s.scene.crown_mode {
-                let _ = s.draw_layered(hwnd);
+            let crown_mode = (&*pointer).scene.crown_mode;
+            if crown_mode {
+                present_layered_ptr(pointer, hwnd);
             }
             LRESULT(0)
         }
@@ -3692,14 +3890,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 KillTimer(Some(hwnd), CROWN_ANIM_TIMER).ok();
             }
             if crown_mode {
-                let _ = (&mut *pointer).draw_layered(hwnd);
+                present_layered_ptr(pointer, hwnd);
             }
             LRESULT(0)
         }
         WM_TIMER if wp.0 == 73 => {
             let hide = {
-                let s = &*pointer;
+                let s = &mut *pointer;
                 if s.deadline.is_some_and(|t| Instant::now() >= t) {
+                    s.scene.slot_anims = [None; 4];
                     Some(s.handle_hwnd)
                 } else {
                     None
@@ -3707,11 +3906,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             };
             if let Some(handle) = hide {
                 KillTimer(Some(hwnd), 73).ok();
-                KillTimer(Some(hwnd), CROWN_ANIM_TIMER).ok();
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                if let Some(h) = handle {
-                    let _ = ShowWindow(h, SW_HIDE);
-                }
+                show_window_pair(hwnd, handle, false);
             }
             LRESULT(0)
         }
@@ -3720,16 +3915,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
                 let s = &mut *pointer;
                 if s.managed {
                     s.dismissed = true;
+                    s.scene.slot_anims = [None; 4];
                     Some(s.handle_hwnd)
                 } else {
                     None
                 }
             };
             if let Some(handle) = managed {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                if let Some(h) = handle {
-                    let _ = ShowWindow(h, SW_HIDE);
-                }
+                show_window_pair(hwnd, handle, false);
                 LRESULT(0)
             } else {
                 DefWindowProcW(hwnd, message, wp, lp)
@@ -3751,7 +3944,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
         }
         WM_DPICHANGED => {
             let area = *(lp.0 as *const RECT);
-            let (handle_hwnd, crown_mode, cards_len, offset, handle_bounds, width, base_height, expanded) = {
+            let (
+                handle_hwnd,
+                crown_mode,
+                cards_len,
+                offset,
+                handle_bounds,
+                width,
+                base_height,
+                expanded,
+            ) = {
                 let s = &mut *pointer;
                 s.surface = None;
                 s.target = None;
@@ -3987,7 +4189,7 @@ impl OwnWindow {
                         SetWindowPos(h, None, hx, hy, hw, hh, SWP_NOACTIVATE | SWP_NOZORDER)?;
                     }
                 }
-                let _ = window.state.draw_layered(hwnd);
+                present_layered_ptr(window.state.as_mut() as *mut Native, hwnd);
             } else {
                 let (default_x, default_y, win_w, win_h) = if let Some(monitor) =
                     primary_monitor_info()
@@ -3997,13 +4199,11 @@ impl OwnWindow {
                     let wh = (window.state.scene.base_height() as f32 * scale) as i32;
                     let mon_w = (monitor.rcMonitor.right - monitor.rcMonitor.left).max(1) as u32;
                     let mon_h = (monitor.rcMonitor.bottom - monitor.rcMonitor.top).max(1) as u32;
-                    let (origin_x, ui_w, ui_h) =
-                        fuze_contract::titles::ui_viewport(mon_w, mon_h);
+                    let (origin_x, ui_w, ui_h) = fuze_contract::titles::ui_viewport(mon_w, mon_h);
                     let origin_y = (f64::from(mon_h) - ui_h) / 2.;
                     let cx = monitor.rcMonitor.left as f64 + origin_x + ui_w / 2.;
                     let x = (cx - ww as f64 / 2.).round() as i32;
-                    let y =
-                        (monitor.rcMonitor.top as f64 + origin_y + ui_h * 0.015).round() as i32;
+                    let y = (monitor.rcMonitor.top as f64 + origin_y + ui_h * 0.015).round() as i32;
                     (
                         x.clamp(
                             monitor.rcWork.left,
@@ -4029,7 +4229,8 @@ impl OwnWindow {
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )?;
                 window.memory.restore(hwnd.0);
-                size_to_content(hwnd, &window.state, false);
+                let snap = SizeSnapshot::from(&window.state, false);
+                snap.apply(hwnd);
             }
             Ok(window)
         }
@@ -4136,13 +4337,13 @@ impl HostOverlay {
                 || (self.window.state.scene.crown_mode
                     && (prev_handle_w - self.window.state.scene.crown_handle_bounds().1).abs() > 1.)
             {
-                size_to_content(
-                    self.window.hwnd,
+                let snap = SizeSnapshot::from(
                     &self.window.state,
                     self.window.state.scene.selected.is_some(),
                 );
+                snap.apply(self.window.hwnd);
             }
-            self.window.state.repaint(self.window.hwnd);
+            repaint_ptr(self.window.state.as_mut() as *mut Native, self.window.hwnd);
         }
         self.request_art();
         Ok(())
@@ -4191,15 +4392,40 @@ impl HostOverlay {
         unsafe {
             if self.window.state.recover {
                 self.window.state.recover = false;
-                size_to_content(
-                    self.window.hwnd,
+                let snap = SizeSnapshot::from(
                     &self.window.state,
                     self.window.state.scene.selected.is_some(),
                 );
+                snap.apply(self.window.hwnd);
                 if self.window.state.scene.crown_mode {
-                    self.window.state.repaint(self.window.hwnd);
+                    repaint_ptr(self.window.state.as_mut() as *mut Native, self.window.hwnd);
                 } else {
                     self.window.state.position_dirty = true;
+                }
+            }
+            // Keep live crown anchored to the game client area and auto-hide on Alt+Tab/minimize.
+            if !self.offline
+                && !self.preview_mode
+                && self.window.state.scene.crown_mode
+                && self.frame.is_some()
+                && !self.window.state.dismissed
+            {
+                let expired = self
+                    .window
+                    .state
+                    .deadline
+                    .is_some_and(|t| Instant::now() >= t);
+                let fg_ok = active_game_viewport().map_or(true, |(_, ok)| ok);
+                let should_show = !expired && fg_ok;
+                let is_vis = IsWindowVisible(self.window.hwnd).as_bool();
+                if is_vis != should_show {
+                    let handle = self.window.state.handle_hwnd;
+                    if should_show {
+                        let snap = SizeSnapshot::from(&self.window.state, false);
+                        snap.apply(self.window.hwnd);
+                        repaint_ptr(self.window.state.as_mut() as *mut Native, self.window.hwnd);
+                    }
+                    show_window_pair(self.window.hwnd, handle, should_show);
                 }
             }
             if self.window.state.position_dirty {
@@ -4236,11 +4462,12 @@ impl HostOverlay {
             self.ids = Default::default();
             self.window.state.scene.select(None)?;
             unsafe {
-                size_to_content(self.window.hwnd, &self.window.state, false);
-                KillTimer(Some(self.window.hwnd), 73).ok();
-                KillTimer(Some(self.window.hwnd), CROWN_ANIM_TIMER).ok();
+                let snap = SizeSnapshot::from(&self.window.state, false);
+                let handle = self.window.state.handle_hwnd;
                 self.window.state.scene.slot_anims = [None; 4];
-                self.window.state.show_all(self.window.hwnd, false);
+                snap.apply(self.window.hwnd);
+                KillTimer(Some(self.window.hwnd), 73).ok();
+                show_window_pair(self.window.hwnd, handle, false);
             }
             return Ok(true);
         };
@@ -4360,7 +4587,7 @@ impl HostOverlay {
                         .map(|id| (id, c.icon.clone()))
                 }));
                 let mut anim_started = false;
-                if scene.crown_mode {
+                if scene.crown_mode && unsafe { client_animations_enabled() } {
                     let now = Instant::now();
                     for i in 0..cards.len().min(4) {
                         let new_id = cards[i].id;
@@ -4401,7 +4628,7 @@ impl HostOverlay {
                     if anim_started {
                         let _ = SetTimer(Some(self.window.hwnd), CROWN_ANIM_TIMER, 16, None);
                     }
-                    self.window.state.repaint(self.window.hwnd);
+                    repaint_ptr(self.window.state.as_mut() as *mut Native, self.window.hwnd);
                 }
             }
         }
@@ -4414,17 +4641,23 @@ impl HostOverlay {
                     && (previous_handle_w - self.window.state.scene.crown_handle_bounds().1).abs()
                         > 1.)
             {
-                size_to_content(
-                    self.window.hwnd,
+                let snap = SizeSnapshot::from(
                     &self.window.state,
                     self.window.state.scene.selected.is_some(),
                 );
+                snap.apply(self.window.hwnd);
                 if self.window.state.scene.crown_mode {
-                    self.window.state.repaint(self.window.hwnd);
+                    repaint_ptr(self.window.state.as_mut() as *mut Native, self.window.hwnd);
                 }
             }
             KillTimer(Some(self.window.hwnd), 73).ok();
-            let mut show = visible && !expired && !self.window.state.dismissed;
+            let fg_ok = if !self.offline && !self.preview_mode && self.window.state.scene.crown_mode
+            {
+                active_game_viewport().map_or(true, |(_, ok)| ok)
+            } else {
+                true
+            };
+            let mut show = visible && !expired && !self.window.state.dismissed && fg_ok;
             if show {
                 if let Some(deadline) = frame.deadline {
                     let ms = deadline
@@ -4439,10 +4672,13 @@ impl HostOverlay {
             }
             // SW_SHOWNOACTIVATE is mandatory, including repeat shows and preference changes.
             if IsWindowVisible(self.window.hwnd).as_bool() != show {
+                let handle = self.window.state.handle_hwnd;
                 if show && self.window.state.scene.crown_mode {
-                    self.window.state.repaint(self.window.hwnd);
+                    let snap = SizeSnapshot::from(&self.window.state, false);
+                    snap.apply(self.window.hwnd);
+                    repaint_ptr(self.window.state.as_mut() as *mut Native, self.window.hwnd);
                 }
-                self.window.state.show_all(self.window.hwnd, show);
+                show_window_pair(self.window.hwnd, handle, show);
                 if show && !self.window.state.scene.crown_mode {
                     let _ = InvalidateRect(Some(self.window.hwnd), None, false);
                 }
@@ -4564,7 +4800,7 @@ impl HostOverlay {
             }
             self.revisions += 1;
             unsafe {
-                self.window.state.repaint(self.window.hwnd);
+                repaint_ptr(self.window.state.as_mut() as *mut Native, self.window.hwnd);
             }
         }
         if Instant::now() >= self.art_retry {
@@ -4581,8 +4817,10 @@ impl HostOverlay {
     }
     pub fn dismiss(&mut self) {
         self.window.state.dismissed = true;
+        self.window.state.scene.slot_anims = [None; 4];
+        let handle = self.window.state.handle_hwnd;
         unsafe {
-            self.window.state.show_all(self.window.hwnd, false);
+            show_window_pair(self.window.hwnd, handle, false);
         }
     }
     pub fn preview(
@@ -4882,30 +5120,25 @@ impl HostOverlay {
         let original = self.window.state.scene.cards[0].description.clone();
         for index in 0..3 {
             unsafe {
-                handle_click(
-                    self.window.hwnd,
-                    &mut self.window.state,
-                    100. + index as f32 * 250.,
-                    90.,
-                );
+                let effect =
+                    handle_click_state(&mut self.window.state, 100. + index as f32 * 250., 90.);
+                apply_click_effect(self.window.hwnd, effect);
             }
             if self.window.state.scene.selected != Some(index) {
                 return Err("card-click-route".into());
             }
             unsafe {
-                handle_click(
-                    self.window.hwnd,
-                    &mut self.window.state,
-                    100. + index as f32 * 250.,
-                    90.,
-                );
+                let effect =
+                    handle_click_state(&mut self.window.state, 100. + index as f32 * 250., 90.);
+                apply_click_effect(self.window.hwnd, effect);
             }
             if self.window.state.scene.selected.is_some() {
                 return Err("card-collapse-route".into());
             }
         }
         unsafe {
-            handle_click(self.window.hwnd, &mut self.window.state, 255., 90.);
+            let effect = handle_click_state(&mut self.window.state, 255., 90.);
+            apply_click_effect(self.window.hwnd, effect);
         }
         if self.window.state.scene.selected.is_some() {
             return Err("card-gap-click".into());
@@ -4917,28 +5150,21 @@ impl HostOverlay {
             return Err("description-scroll-missing".into());
         }
         unsafe {
-            size_to_content(self.window.hwnd, &self.window.state, true);
+            let snap = SizeSnapshot::from(&self.window.state, true);
+            snap.apply(self.window.hwnd);
         }
         self.render(&output.join("host-cards-description-top.png"))?;
         let detail_offset = self.window.state.scene.detail_offset();
         unsafe {
-            handle_click(
-                self.window.hwnd,
-                &mut self.window.state,
-                710.,
-                360. + detail_offset,
-            );
+            let effect = handle_click_state(&mut self.window.state, 710., 360. + detail_offset);
+            apply_click_effect(self.window.hwnd, effect);
         }
         if self.window.state.scene.scroll <= 0. {
             return Err("description-down-click".into());
         }
         unsafe {
-            handle_click(
-                self.window.hwnd,
-                &mut self.window.state,
-                640.,
-                360. + detail_offset,
-            );
+            let effect = handle_click_state(&mut self.window.state, 640., 360. + detail_offset);
+            apply_click_effect(self.window.hwnd, effect);
         }
         if self.window.state.scene.scroll != 0. {
             return Err("description-up-click".into());
@@ -4954,13 +5180,15 @@ impl HostOverlay {
         self.window.state.scene.cards[0].description = original;
         self.window.state.scene.select(None)?;
         unsafe {
-            size_to_content(self.window.hwnd, &self.window.state, false);
+            let snap = SizeSnapshot::from(&self.window.state, false);
+            snap.apply(self.window.hwnd);
         }
         if !self.hidden() {
             return Err("review-window-visible".into());
         }
         unsafe {
-            handle_click(self.window.hwnd, &mut self.window.state, 740., 15.);
+            let effect = handle_click_state(&mut self.window.state, 740., 15.);
+            apply_click_effect(self.window.hwnd, effect);
         }
         if !self.dismissed() || !self.hidden() {
             return Err("card-close-click".into());
@@ -5638,16 +5866,14 @@ mod skill_tests {
             assert_eq!(handle_ex & WS_EX_TRANSPARENT.0, 0);
             let mut hb = RECT::default();
             GetWindowRect(handle_hwnd, &mut hb)?;
-            let drag_pt = LPARAM(
-                ((hb.left + 20) as u16 as isize) | (((hb.top + 10) as u16 as isize) << 16),
-            );
+            let drag_pt =
+                LPARAM(((hb.left + 20) as u16 as isize) | (((hb.top + 10) as u16 as isize) << 16));
             assert_eq!(
                 SendMessageW(handle_hwnd, WM_NCHITTEST, None, Some(drag_pt)).0,
                 HTCAPTION as isize
             );
-            let close_pt = LPARAM(
-                ((hb.right - 8) as u16 as isize) | (((hb.top + 10) as u16 as isize) << 16),
-            );
+            let close_pt =
+                LPARAM(((hb.right - 8) as u16 as isize) | (((hb.top + 10) as u16 as isize) << 16));
             assert_eq!(
                 SendMessageW(handle_hwnd, WM_NCHITTEST, None, Some(close_pt)).0,
                 HTCLIENT as isize
@@ -5808,7 +6034,10 @@ fn review_visible_reference_layout(
         }
         if let Some(stage) = &scene.reference.stage_contrast[i] {
             let y = layout.stage.ok_or("stage-layout-missing")?;
-            if stage.other_slot >= scene.cards.len() || stage.other_slot == i || y + 34. > layout.bottom {
+            if stage.other_slot >= scene.cards.len()
+                || stage.other_slot == i
+                || y + 34. > layout.bottom
+            {
                 return Err(format!("stage-layout-invalid:{i}").into());
             }
             if !fits("分次对比", 7, 62., 15., false)?

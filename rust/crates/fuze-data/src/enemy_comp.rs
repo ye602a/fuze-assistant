@@ -135,8 +135,8 @@ pub fn analyze(enemy_names: &[String], index: &ChampionIndex) -> Option<EnemyPro
                 .iter()
                 .any(|alias| enemy.alias.eq_ignore_ascii_case(alias)),
         );
-        ap_count += usize::from(mage || has_role("Support"));
-        ad_count += usize::from(marksman || fighter || has_role("Assassin"));
+        ap_count += usize::from(mage);
+        ad_count += usize::from(marksman || has_role("Assassin") || (fighter && !mage));
         mages += usize::from(mage);
         ranged += usize::from(mage || marksman);
     }
@@ -160,7 +160,8 @@ pub fn analyze(enemy_names: &[String], index: &ChampionIndex) -> Option<EnemyPro
     .filter(|(active, ..)| *active)
     .collect();
     let summary = match cues.as_slice() {
-        [] => "对面阵容均衡".into(),
+        [] if matched_count >= 4 => "对面阵容均衡".into(),
+        [] => format!("已识别{matched_count}名敌方"),
         [(_, tag, action, _)] => format!("{tag} · {action}"),
         [(_, tag, _, _), (_, _, _, second), ..] => format!("{tag} · {second}"),
     };
@@ -187,7 +188,6 @@ pub fn card_matchup_cue(name: &str, description: &str, profile: &EnemyProfile) -
                 "炼狱导管",
                 "侵蚀",
                 "最大生命值",
-                "百分比",
                 "护甲穿透",
                 "法术穿透",
                 "giant slayer",
@@ -319,9 +319,9 @@ mod tests {
     #[test]
     fn tanks_and_sustain_take_priority_over_damage_in_summary() {
         let profile = lineup(&["茂凯", "LEONA", "Aatrox", "索拉卡", "Sona"], &index()).unwrap();
-        assert!(profile.heavy_tank && profile.heavy_heal && profile.ap_heavy);
+        assert!(profile.heavy_tank && profile.heavy_heal);
         assert!(!profile.ad_heavy && !profile.squishy_poke);
-        assert_eq!(profile.tags, ["对面多坦", "对面多回血", "对面多法伤"]);
+        assert_eq!(profile.tags, ["对面多坦", "对面多回血"]);
         assert_eq!(profile.summary, "对面多坦 · 多回血(出重伤)");
     }
 
@@ -333,8 +333,10 @@ mod tests {
         for team in [["Leona", "Riven", "Zed"], ["Aatrox", "Riven", "LeeSin"]] {
             let profile = lineup(&team, &index).unwrap();
             assert!(!profile.heavy_tank);
-            assert_eq!(profile.summary, "对面阵容均衡");
+            assert_eq!(profile.summary, "已识别3名敌方");
         }
+        let balanced = lineup(&["Leona", "Riven", "Zed", "Ezreal"], &index).unwrap();
+        assert_eq!(balanced.summary, "对面阵容均衡");
         let healing = lineup(&["SORAKA", "Sona", "Riven"], &index).unwrap();
         assert_eq!(healing.summary, "对面多回血 · 建议出重伤");
     }
@@ -347,12 +349,12 @@ mod tests {
                 .unwrap()
                 .ap_heavy
         );
-        let ap = lineup(&["Brand", "Orianna", "Lux", "Soraka", "Ezreal"], &index).unwrap();
-        assert_eq!(ap.summary, "对面多法伤 · 多脆皮(好切)");
-        let ap = lineup(&["Brand", "Orianna", "Lux", "Soraka", "Leona"], &index).unwrap();
+        let ap = lineup(&["Brand", "Orianna", "Lux", "茂凯", "Ezreal"], &index).unwrap();
         assert_eq!(ap.summary, "对面多法伤 · 魔抗很赚");
+        let ap_poke = lineup(&["Brand", "Orianna", "Lux", "Soraka", "Ezreal"], &index).unwrap();
+        assert!(ap_poke.squishy_poke && !ap_poke.ap_heavy);
         let mixed = lineup(&["Brand", "Orianna", "Soraka", "Kayle", "Ezreal"], &index).unwrap();
-        assert!(!mixed.ap_heavy); // Kayle counts in both buckets.
+        assert!(!mixed.ap_heavy); // Pure Support does not count as AP carry.
         assert!(
             !lineup(&["Riven", "LeeSin", "Zed"], &index)
                 .unwrap()

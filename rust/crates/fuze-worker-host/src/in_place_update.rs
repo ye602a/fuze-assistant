@@ -277,6 +277,16 @@ pub fn recover(directory: &Path) -> Result<()> {
     resolve(directory, &journal)
 }
 
+/// Fast-path startup recovery for direct `FUZE.exe` launches: O(1) no-op when no update
+/// journal exists, otherwise acquires the installation lock and resolves the interrupted update.
+pub fn recover_on_startup(directory: &Path) -> Result<()> {
+    if !recovery_pending(directory) {
+        return Ok(());
+    }
+    let _lock = install::lock(directory)?;
+    recover(directory)
+}
+
 /// Swap and launch while the caller owns the installation lock. Keep the download stage
 /// until the transaction resolves so retries can distinguish cleanup from rollback.
 pub fn apply(directory: &Path, payload: &Path, stage: &Path) -> Result<()> {
@@ -287,24 +297,40 @@ pub fn apply(directory: &Path, payload: &Path, stage: &Path) -> Result<()> {
         .filter(|_| stage.parent() == Some(directory) && payload == stage.join("version"))
         .ok_or("update-recovery-stage")?;
     let journal = replace_with(directory, payload, Some(stage_name), durable_rename)?;
-    confirm_launch(directory, journal, || {
-        crate::update_progress::STAGE.store(6, std::sync::atomic::Ordering::Release);
-        install::start_updated(directory)
-    })
+    confirm_launch(
+        directory,
+        journal,
+        || {
+            crate::update_progress::STAGE.store(6, std::sync::atomic::Ordering::Release);
+            install::start_updated(directory)
+        },
+        true,
+    )
 }
 
 pub(crate) fn apply_smoke(directory: &Path, payload: &Path) -> Result<()> {
     let journal = replace_with(directory, payload, None, durable_rename)?;
-    confirm_launch(directory, journal, || install::start_smoke(directory))
+    confirm_launch(
+        directory,
+        journal,
+        || install::start_smoke(directory),
+        false,
+    )
 }
 
 fn confirm_launch(
     directory: &Path,
     mut journal: Journal,
     launch: impl FnOnce() -> Result<()>,
+    relaunch_previous: bool,
 ) -> Result<()> {
     if let Err(launch_error) = launch() {
         resolve(directory, &journal)?;
+        if relaunch_previous {
+            // After restoring the previous build on health-check failure, try to bring the
+            // player's working old version back up instead of leaving them with no window.
+            let _ = install::start_updated(directory);
+        }
         return Err(launch_error);
     }
     // A crash while deleting backups must resume cleanup, never roll back a tested build
@@ -647,7 +673,7 @@ mod tests {
     use super::*;
     fn replace(directory: &Path, payload: &Path) -> Result<()> {
         replace_with(directory, payload, None, durable_rename)
-            .and_then(|journal| confirm_launch(directory, journal, || Ok(())))
+            .and_then(|journal| confirm_launch(directory, journal, || Ok(()), false))
     }
 
     fn bundle(path: &Path, revision: &str, sequence: u64) {
@@ -886,19 +912,24 @@ mod tests {
 
         let journal =
             replace_with(&current, &payload, Some("pending-123-456"), durable_rename).unwrap();
-        let result = confirm_launch(&current, journal, || {
-            assert!(recovery_pending(&current));
-            assert!(stage.is_dir());
-            assert_eq!(
-                fs::read(current.join("fuze-ui-lab.exe.fuze-bak")).unwrap(),
-                b"111111111111"
-            );
-            assert_eq!(
-                fs::read(current.join("fuze-ui-lab.exe")).unwrap(),
-                b"222222222222"
-            );
-            install::start_updated(&current)
-        });
+        let result = confirm_launch(
+            &current,
+            journal,
+            || {
+                assert!(recovery_pending(&current));
+                assert!(stage.is_dir());
+                assert_eq!(
+                    fs::read(current.join("fuze-ui-lab.exe.fuze-bak")).unwrap(),
+                    b"111111111111"
+                );
+                assert_eq!(
+                    fs::read(current.join("fuze-ui-lab.exe")).unwrap(),
+                    b"222222222222"
+                );
+                install::start_updated(&current)
+            },
+            false,
+        );
 
         assert_eq!(result, Err("install-launch"));
         assert_eq!(
