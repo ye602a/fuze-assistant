@@ -130,7 +130,6 @@ impl Credentials {
 #[derive(Clone, Copy)]
 pub(crate) enum Endpoint {
     Phase,
-    SummonerStatus,
     SummonerIdentity,
     Gameflow,
     ChampSelect,
@@ -145,7 +144,7 @@ impl Endpoint {
     pub(crate) fn path(self) -> &'static str {
         match self {
             Self::Phase => "/lol-gameflow/v1/gameflow-phase",
-            Self::SummonerStatus | Self::SummonerIdentity => "/lol-summoner/v1/current-summoner",
+            Self::SummonerIdentity => "/lol-summoner/v1/current-summoner",
             Self::Gameflow => "/lol-gameflow/v1/session",
             Self::ChampSelect => "/lol-champ-select/v1/session",
             Self::SubsetChampions => "/lol-lobby-team-builder/champ-select/v1/subset-champion-list",

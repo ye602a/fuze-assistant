@@ -672,13 +672,16 @@ fn start_mode(directory: &Path, smoke: bool) -> Result<()> {
                     && r["game_access"] == false
             })
         } else {
-            if line.trim() == "FUZE_DESKTOP_READY_2" {
+            let two_step = line.trim() == "FUZE_DESKTOP_READY_2";
+            if two_step {
                 line.clear();
                 let _ = input.read_line(&mut line);
-                if line.trim() == "FUZE_DESKTOP_CLOSED_2" {
-                    let _ = tx.send(Err("install-launch-cancelled"));
-                    return;
-                }
+            }
+            if line.trim() == "FUZE_DESKTOP_CLOSED_2" {
+                let _ = tx.send(Err("install-launch-cancelled"));
+                return;
+            }
+            if two_step {
                 line.trim() == "FUZE_DESKTOP_HEALTHY_2"
             } else {
                 // Existing preview packages predate the two-step health protocol.
@@ -694,13 +697,10 @@ fn start_mode(directory: &Path, smoke: bool) -> Result<()> {
     let acknowledgement = rx
         .recv_timeout(Duration::from_secs(readiness_seconds))
         .unwrap_or(Err("install-launch-readiness"));
-    if acknowledgement == Err("install-launch-cancelled") {
-        return acknowledgement;
-    }
     if acknowledgement.is_err() {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("install-launch-readiness");
+        return acknowledgement;
     }
     if smoke {
         let deadline = Instant::now() + Duration::from_secs(5);

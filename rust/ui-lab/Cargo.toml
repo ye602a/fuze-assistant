@@ -10,7 +10,8 @@ resolver = "2"
 
 [features]
 gpu = ["slint/renderer-skia", "dep:i-slint-renderer-skia"]
-ui-audit = ["dep:i-slint-core"]
+dev-review = []
+ui-audit = ["dev-review", "dep:i-slint-core"]
 
 [dependencies]
 i-slint-core = { version = "=1.13.1", default-features = false, optional = true }
