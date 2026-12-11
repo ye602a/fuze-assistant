@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use fuze_contract::wire::{self, ActiveBackend, Reply, Request};
 use fuze_ocr::backend::{Backend, Preference, ResilientRecognizer};
 use std::{collections::HashMap, fs, io, io::Read, path::PathBuf};
