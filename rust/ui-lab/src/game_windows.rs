@@ -368,7 +368,12 @@ impl Manager {
             false,
             None,
         );
-        let mut overlay = HostOverlay::new(true).map_err(|_| "overlay-window")?;
+        let mut overlay = if self.visible {
+            HostOverlay::new_crown(true)
+        } else {
+            HostOverlay::new(true)
+        }
+        .map_err(|_| "overlay-window")?;
         let frame = publisher.current().ok_or("preview-data-unavailable")?;
         overlay
             .preview(frame.clone(), self.visible)
@@ -470,13 +475,27 @@ impl Manager {
             && status.preferences.augment_overlay
             && self.cards.is_none()
         {
-            self.cards = Some(HostOverlay::new(self.offline).map_err(|_| "overlay-window")?);
+            self.cards = Some(
+                if self.offline {
+                    HostOverlay::new(true)
+                } else {
+                    HostOverlay::new_crown(false)
+                }
+                .map_err(|_| "overlay-window")?,
+            );
         }
         let frame = (active && phase == Phase::InProgress && status.preferences.augment_overlay)
             .then_some(status.pipeline.overlay.clone())
             .flatten();
         if frame.is_some() && self.cards.is_none() {
-            self.cards = Some(HostOverlay::new(self.offline).map_err(|_| "overlay-window")?);
+            self.cards = Some(
+                if self.offline {
+                    HostOverlay::new(true)
+                } else {
+                    HostOverlay::new_crown(false)
+                }
+                .map_err(|_| "overlay-window")?,
+            );
         }
         if let Some(cards) = self.cards.as_mut() {
             cards.options(status.preferences.icon_downloads);
