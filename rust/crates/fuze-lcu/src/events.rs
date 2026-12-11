@@ -80,18 +80,20 @@ fn relevant(bytes: &[u8]) -> Result<Option<Invalidation>> {
     {
         return Ok(None);
     }
-    if !matches!(
-        v[2]["eventType"].as_str(),
-        Some("Create" | "Update" | "Delete")
-    ) {
+    let event_type = v[2]["eventType"].as_str();
+    if !matches!(event_type, Some("Create" | "Update" | "Delete")) {
         return Ok(None);
     }
     Ok(v[2]["uri"].as_str().and_then(|uri| {
         SUBSCRIPTIONS.iter().find_map(|&(path, _, kind)| {
-            (uri == path
-                || (path == "/lol-champ-select/v1/session"
-                    && uri.starts_with("/lol-champ-select/v1/session/")))
-            .then_some(kind)
+            let session = path == "/lol-champ-select/v1/session";
+            let matched =
+                uri == path || (session && uri.starts_with("/lol-champ-select/v1/session/"));
+            matched.then_some(if session && event_type == Some("Delete") {
+                Invalidation::Context
+            } else {
+                kind
+            })
         })
     }))
 }
@@ -111,6 +113,28 @@ mod tests {
             )
             .unwrap());
         assert!(f.push(&vec![0; 256 * 1024 + 1], false).is_err());
+    }
+
+    #[test]
+    fn champ_select_session_deletion_requires_a_full_refresh() {
+        for uri in [
+            "/lol-champ-select/v1/session",
+            "/lol-champ-select/v1/session/my-team",
+        ] {
+            for (event_type, invalidation) in [
+                ("Delete", Invalidation::Context),
+                ("Update", Invalidation::ChampSelect),
+            ] {
+                let event = serde_json::json!([
+                    8, "OnJsonApiEvent_lol-champ-select_v1_session",
+                    {"uri": uri, "eventType": event_type}
+                ]);
+                assert_eq!(
+                    relevant(&serde_json::to_vec(&event).unwrap()),
+                    Ok(Some(invalidation))
+                );
+            }
+        }
     }
 
     #[test]

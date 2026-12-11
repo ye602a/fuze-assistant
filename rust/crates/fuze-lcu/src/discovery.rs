@@ -589,6 +589,7 @@ impl AutoClient {
                     self.connection = None;
                 }
             }
+            let mut reconnected = false;
             if self.connection.is_none() {
                 let Some(c) = discover(self.manual.as_deref())? else {
                     return Ok(None);
@@ -603,11 +604,13 @@ impl AutoClient {
                     locale: LocaleCache::default(),
                     root: c.root,
                 });
+                reconnected = true;
             }
             let now = self.now_ms();
             let c = self.connection.as_mut().ok_or(Error::Discovery)?;
             let mut did_full_read = false;
-            let mut context = if champ_select_only
+            let mut context = if !reconnected
+                && champ_select_only
                 && now.saturating_sub(self.last_full_read) < 1000
                 && previous_context.is_some_and(|prev| {
                     prev.phase == fuze_runtime::session::Phase::ChampSelect && prev.supported

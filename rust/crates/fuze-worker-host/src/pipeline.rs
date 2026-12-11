@@ -21,9 +21,8 @@ struct InFlightOcr {
     roi_bytes: usize,
     started: Instant,
     captured: u64,
-    screen: Option<(u32, u32)>,
     evidence: Option<fuze_contract::selection_pixels::Evidence>,
-    pick_visual: Option<crate::augment_picks::hud::Offer>,
+    pick_visual: Option<crate::augment_picks::VisualSnapshot>,
     discarded: bool,
 }
 pub struct Pipeline {
@@ -81,8 +80,8 @@ fn finish_session(
     }
 }
 
-fn capture_delay(source: &str, recognition_due: bool, mode: Mode, interval: u64) -> Option<u64> {
-    if !recognition_due {
+fn capture_delay(source: &str, fast_active: bool, mode: Mode, interval: u64) -> Option<u64> {
+    if !fast_active {
         Some(500)
     } else if source.starts_with("screen-") {
         Some(if matches!(mode, Mode::Pending | Mode::Selection) {
@@ -502,9 +501,8 @@ impl Pipeline {
         atlas: &Atlas<'_>,
         icons: Option<Vec<u8>>,
         captured: u64,
-        screen: Option<(u32, u32)>,
         evidence: Option<fuze_contract::selection_pixels::Evidence>,
-        pick_visual: Option<crate::augment_picks::hud::Offer>,
+        pick_visual: Option<crate::augment_picks::VisualSnapshot>,
     ) -> Result<()> {
         if self.closed || self.in_flight.is_some() || self.cancel_if_requested()? {
             return Ok(());
@@ -536,7 +534,6 @@ impl Pipeline {
             roi_bytes,
             started,
             captured,
-            screen,
             evidence,
             pick_visual,
             discarded: false,
@@ -565,7 +562,15 @@ impl Pipeline {
                 return Ok(None);
             }
         };
-        if job.discarded || self.closed || self.cancel_if_requested()? {
+        if job.discarded
+            || self.closed
+            || self.cancel_if_requested()?
+            || job.ticket.generation != self.session.generation()
+            || {
+                let invalidated_at = self.picks.invalidated_at();
+                invalidated_at != 0 && job.captured <= invalidated_at
+            }
+        {
             self.session.discard(job.ticket);
             return Ok(None);
         }
@@ -634,17 +639,8 @@ impl Pipeline {
             return Err("overlay-delivery");
         }
         if job.evidence == Some(fuze_contract::selection_pixels::Evidence::Visible) {
-            if let Some(screen) = job.screen {
-                self.picks.offer_visual(
-                    &snapshot.slots,
-                    title_kind,
-                    job.captured,
-                    screen,
-                    job.pick_visual,
-                );
-            } else {
-                self.picks.clear_offer();
-            }
+            self.picks
+                .offer_visual(&snapshot.slots, title_kind, job.captured, job.pick_visual);
         }
         if job.evidence == Some(fuze_contract::selection_pixels::Evidence::Visible)
             || title_kind == TitleKind::SkillChoice
@@ -701,6 +697,7 @@ impl Pipeline {
                 .session
                 .wake_at(self.now())
                 .is_some_and(|at| self.now() >= at);
+        let fast_active = recognition_due || self.in_flight.is_some();
         let capture_due = self.now() >= self.next_capture_at
             && (self.in_flight.is_some() || self.wake_at().is_some_and(|at| self.now() >= at));
         let diagnostic_due = self.diagnostics.begin();
@@ -725,15 +722,7 @@ impl Pipeline {
         self.diagnostic_ocr = None;
         let mut diagnostic_sample = None;
         let mut ready_at = None;
-        // Always capture the card icon strip on visible offers so the <2ms icon encoder
-        // can run even when pick-tracking root is unconfigured (zero overhead when hidden).
-        let probe = match self.picks.probe() {
-            fuze_capture::pick_pixels::PickProbe::Off => {
-                fuze_capture::pick_pixels::PickProbe::Offer
-            }
-            other => other,
-        };
-        capture.pick_probe(probe);
+        capture.pick_probe(self.picks.probe());
         let captured = crate::augment_picks::Recorder::timestamp();
         let result = (|| match capture
             .next(Duration::from_millis(100), self.screen_gate.active_layout())
@@ -794,7 +783,9 @@ impl Pipeline {
                             // and discard any older round's in-flight OCR without closing the new screen.
                             self.discard_in_flight();
                             self.retention = Default::default();
+                            self.frames.clear();
                             self.frames.advance_cycle();
+                            self.overlay.visible(false)?;
                         }
                         Some(fuze_contract::selection_pixels::Evidence::Partial) => {
                             // Clear the finished round's cards immediately while keeping fast
@@ -811,12 +802,16 @@ impl Pipeline {
                     }
                 }
                 let screen = evidence.map(|e| (e, self.screen_gate.observe(e, now)));
-                if screen.as_ref().is_some_and(|(_, decision)| decision.closed) {
+                let screen_closed = screen.as_ref().is_some_and(|(_, decision)| decision.closed);
+                if screen_closed {
                     self.clear_selection()?;
                 }
                 if !recognition_due {
                     // Pending-click confirmation or fast pixel dismissal while OCR is in flight:
                     // never start an overlapping OCR job.
+                    if screen_closed {
+                        self.session.screen_probe(false, true, now);
+                    }
                     if self.in_flight.is_none() {
                         self.capture_state = "waiting-selection";
                     }
@@ -839,27 +834,39 @@ impl Pipeline {
                 if let Some(sample) = &mut diagnostic_sample {
                     sample.metadata["stage"] = serde_json::json!("ocr");
                 }
-                let icons = (evidence == Some(fuze_contract::selection_pixels::Evidence::Visible))
-                    .then(|| pick_pixels.and_then(|p| p.card_icons_rgb64(atlas.layout)))
-                    .flatten();
+                let visible = evidence == Some(fuze_contract::selection_pixels::Evidence::Visible);
+                let icons = (visible
+                    && std::env::var("FUZE_ENABLE_ICON_FASTPATH").as_deref() == Ok("1"))
+                .then(|| pick_pixels.and_then(|p| p.card_icons_rgb64(atlas.layout)))
+                .flatten();
+                let pick_visual = if visible {
+                    let screen_size = pick_pixels
+                        .map(|p| p.screen)
+                        .or_else(|| capture.diagnostic_pixels().map(|p| p.screen));
+                    screen_size.and_then(|screen| {
+                        self.picks
+                            .snapshot_visual(atlas.layout, screen, pick_pixels)
+                    })
+                } else {
+                    None
+                };
                 if diagnostic_due {
                     let delivery = self.recognize_with_icons(key, &atlas, icons)?;
-                    if evidence == Some(fuze_contract::selection_pixels::Evidence::Visible) {
-                        if let (Some(d), Some(pixels)) = (&delivery, capture.diagnostic_pixels()) {
+                    if visible {
+                        if let Some(d) = &delivery {
                             // The raw snapshot identifies only freshly read slots. Never
                             // pass the display retainer's substituted cards to the picker.
-                            self.picks.offer(
+                            self.picks.offer_visual(
                                 &d.snapshot.slots,
                                 d.title_kind,
                                 captured,
-                                pixels.screen,
-                                pick_pixels,
+                                pick_visual,
                             );
                         } else {
                             self.picks.clear_offer();
                         }
                     }
-                    if evidence == Some(fuze_contract::selection_pixels::Evidence::Visible)
+                    if visible
                         || delivery
                             .as_ref()
                             .is_some_and(|d| d.title_kind == TitleKind::SkillChoice)
@@ -868,21 +875,11 @@ impl Pipeline {
                     }
                     Ok(delivery)
                 } else {
-                    let screen_size = capture.diagnostic_pixels().map(|p| p.screen);
-                    let pick_visual = if evidence
-                        == Some(fuze_contract::selection_pixels::Evidence::Visible)
-                    {
-                        screen_size
-                            .and_then(|s| self.picks.snapshot_visual(atlas.layout, s, pick_pixels))
-                    } else {
-                        None
-                    };
                     self.begin_async_recognize(
                         key,
                         &atlas,
                         icons,
                         captured,
-                        screen_size,
                         evidence,
                         pick_visual,
                     )?;
@@ -931,7 +928,7 @@ impl Pipeline {
                 self.capture_state = "waiting-frame";
                 let (mode, interval, _) = self.scheduling();
                 let delay =
-                    capture_delay(capture.source(), recognition_due, mode, interval).unwrap_or(500);
+                    capture_delay(capture.source(), fast_active, mode, interval).unwrap_or(500);
                 self.next_capture_at = self.now().saturating_add(delay);
                 Ok(None)
             }
@@ -939,7 +936,7 @@ impl Pipeline {
         if let Some(at) = ready_at {
             // The first visible frame can move the gate into Selection while being processed.
             let (mode, interval, _) = self.scheduling();
-            if let Some(delay) = capture_delay(capture.source(), recognition_due, mode, interval) {
+            if let Some(delay) = capture_delay(capture.source(), fast_active, mode, interval) {
                 self.next_capture_at = at.saturating_add(delay);
             }
         }

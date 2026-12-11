@@ -4336,8 +4336,10 @@ impl HostOverlay {
 }
 mod crown_draw;
 mod review_suite;
-pub use review_suite::{interactive, review, review_icons};
+pub use review_suite::interactive;
 use review_suite::{
     reference_contrast_fixture, reference_fixture, reference_view_fixture_with_source,
     review_visible_reference_layout,
 };
+#[cfg(any(test, feature = "dev-review"))]
+pub use review_suite::{review, review_icons};

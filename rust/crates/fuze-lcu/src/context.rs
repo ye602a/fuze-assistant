@@ -63,12 +63,12 @@ impl Context {
     /// Avoids re-fetching gameflow/phase on rapid bench/swap WebSocket bursts while
     /// preserving the verified queue and game identity.
     pub fn update_champ_select(&self, player: &[u8]) -> Result<Self> {
-        if self.phase != Phase::ChampSelect || !self.supported {
+        if self.phase != Phase::ChampSelect || !self.supported || self.game == 0 {
             return Err(Error::InvalidPhase);
         }
         let local = json(player)?;
         let session_game = local["gameId"].as_u64().unwrap_or(0);
-        if self.game != 0 && session_game != 0 && session_game != self.game {
+        if session_game != self.game {
             return Err(Error::InvalidPhase);
         }
         let cell = local["localPlayerCellId"].as_i64().filter(|v| *v >= 0);
@@ -83,18 +83,13 @@ impl Context {
         if matches.len() != 1 {
             return Err(Error::InvalidPhase);
         }
-        let key = if self.game != 0 {
-            self.game
-        } else {
-            session_game
-        };
         Ok(Self {
             phase: Phase::ChampSelect,
             champion: champion(&matches[0]["championId"]),
             supported: true,
             selection: Some(selection(&local)?),
-            bench_lobby: crate::bench::Lobby::parse(&local, key),
-            game: key,
+            bench_lobby: crate::bench::Lobby::parse(&local, self.game),
+            game: self.game,
         })
     }
 }
@@ -419,5 +414,30 @@ mod tests {
                 br#"{"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#
             )
             .is_err());
+    }
+
+    #[test]
+    fn incremental_champ_select_requires_a_nonzero_game_id_on_both_sides() {
+        let base = Context {
+            supported: true,
+            game: 777,
+            ..Context::idle(Phase::ChampSelect)
+        };
+        for session in [
+            br#"{"gameId":0,"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#
+                .as_slice(),
+            br#"{"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#.as_slice(),
+        ] {
+            assert!(matches!(
+                base.update_champ_select(session),
+                Err(Error::InvalidPhase)
+            ));
+        }
+        assert!(matches!(
+            (Context { game: 0, ..base }).update_champ_select(
+                br#"{"gameId":777,"localPlayerCellId":2,"myTeam":[{"cellId":2,"championId":8}]}"#
+            ),
+            Err(Error::InvalidPhase)
+        ));
     }
 }
