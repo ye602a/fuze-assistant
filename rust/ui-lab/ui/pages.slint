@@ -186,8 +186,8 @@ export component HistoryPage inherits VerticalLayout {
         }
         Label { x: 81px; y: 17px; width: parent.width - 380px; height: 28px; text: match.title; font-size: 16px; font-weight: 700; }
         Label { x: 81px; y: 49px; width: parent.width - 380px; height: 22px; text: match.duration; color: Theme.muted; font-size: 12px; }
-        Rectangle { x: parent.width - 272px; y: 20px; width: 70px; height: 28px; border-radius: 5px; background: match.won ? #16362f : match.result == "失败" ? #39262d : #253340;
-            Label { width: parent.width; height: parent.height; text: match.result; color: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.muted; font-size: 14px; font-weight: 600; horizontal-alignment: center; }
+        Rectangle { x: parent.width - 272px; y: 20px; width: 70px; height: 28px; border-radius: 6px; background: match.won ? #0f2922 : match.result == "失败" ? #2e161d : #1a2230;
+            Label { width: parent.width; height: parent.height; text: match.result; color: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.muted; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
         }
         Label { x: parent.width - 184px; y: 15px; width: 163px; height: 32px; text: match.kda; font-size: 22px; font-weight: 700; horizontal-alignment: right; }
         Label { x: parent.width - 184px; y: 49px; width: 163px; height: 20px; text: "击杀 / 死亡 / 助攻"; font-size: 11px; color: Theme.muted; horizontal-alignment: right; }
