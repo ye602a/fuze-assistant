@@ -1043,7 +1043,9 @@ impl Reference {
             )
             .into(),
         };
-        let hero_baseline = history.and_then(|h| h.baseline.as_ref()).map(|b| b.rate.value);
+        let hero_baseline = history
+            .and_then(|h| h.baseline.as_ref())
+            .map(|b| b.rate.value);
         // Only suggest reroll on a live (non-retained), fully-known, deduplicated offer where
         // every card has comparable same-batch history evidence with sufficient samples.
         let reroll_eligible = !frame.retained
@@ -1133,11 +1135,7 @@ impl Reference {
                 if !patches_consistent {
                     return None;
                 }
-                fuze_data::mechanism_reference::active_notice(
-                    id,
-                    &self.owned,
-                    catalog_ids.as_ref(),
-                )
+                fuze_data::mechanism_reference::active_notice(id, &self.owned, catalog_ids.as_ref())
             });
             view.signatures[i] = ids[i]
                 .filter(|id| fuze_contract::skill_choice::get(*id).is_none())
@@ -1990,7 +1988,7 @@ mod tests {
         assert!(view.suggest_reroll);
         let advice = view.reroll_advice.as_ref().expect("exact reroll EV");
         assert!(advice.ev_gain_points > 5.0);
-        assert!(advice.label.contains("建议重随"));
+        assert!(advice.label.contains("可考虑重随"));
         assert!(view.enemy_summary.contains("对面多坦"));
         assert!(view.matchup_cues[0]
             .as_deref()

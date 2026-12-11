@@ -429,6 +429,36 @@ impl AutoClient {
         }
         Ok(result)
     }
+    /// Read-only confirmation after a swap POST was already accepted by LCU:
+    /// checks whether ownership landed or the target left the bench without sending another POST.
+    pub fn check_bench_grab(&self, game: u64, hero: u32) -> Result<crate::bench::Attempt> {
+        let c = self.connection.as_ref().ok_or(Error::Discovery)?;
+        if !c.process.alive() {
+            return Err(Error::Discovery);
+        }
+        let phase = c.client.phase(c.pid)?;
+        if phase == fuze_runtime::session::Phase::Disconnected {
+            return Ok(crate::bench::Attempt::Retry);
+        }
+        if phase != fuze_runtime::session::Phase::ChampSelect {
+            return Ok(crate::bench::Attempt::Stop);
+        }
+        let (current_game, own, lobby) = c.client.current_bench(c.pid)?;
+        if current_game == 0 {
+            return Ok(crate::bench::Attempt::Retry);
+        }
+        if current_game != game {
+            return Ok(crate::bench::Attempt::Stop);
+        }
+        if own == Some(hero) {
+            return Ok(crate::bench::Attempt::Acquired);
+        }
+        match lobby {
+            Some(l) if l.offers(game, hero) => Ok(crate::bench::Attempt::Retry),
+            Some(_) => Ok(crate::bench::Attempt::Stop),
+            None => Ok(crate::bench::Attempt::Retry),
+        }
+    }
     /// Run on the existing LCU worker. Re-read the phase and bench before each POST to the verified lobby.
     pub fn grab_bench(
         &self,
@@ -556,18 +586,30 @@ impl AutoClient {
             let now = self.now_ms();
             let c = self.connection.as_mut().ok_or(Error::Discovery)?;
             let mut context = c.client.context(c.pid)?;
-            if context.phase == fuze_runtime::session::Phase::ChampSelect && c.ux_pid.is_none() {
-                // Lockfile auth can belong to LeagueClient.exe; its UX child owns the window.
-                c.ux_pid = crate::process_watch::observations(false)
-                    .ok()
-                    .and_then(|rows| {
-                        let mut matches = rows.iter().filter(|row| {
-                            row.kind == crate::directory_auth::Kind::Ux
-                                && (row.pid == c.pid || row.parent == c.pid)
+            if context.phase == fuze_runtime::session::Phase::ChampSelect {
+                let ux_alive = c.ux_pid.is_some_and(|pid| unsafe {
+                    let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                    if h.is_null() {
+                        false
+                    } else {
+                        let guard = Handle(h);
+                        WaitForSingleObject(guard.0, 0) == WAIT_TIMEOUT
+                    }
+                });
+                if !ux_alive {
+                    // Lockfile auth can belong to LeagueClient.exe; its UX child owns the window.
+                    // Re-resolve if the UX child process restarted mid-session.
+                    c.ux_pid = crate::process_watch::observations(false)
+                        .ok()
+                        .and_then(|rows| {
+                            let mut matches = rows.iter().filter(|row| {
+                                row.kind == crate::directory_auth::Kind::Ux
+                                    && (row.pid == c.pid || row.parent == c.pid)
+                            });
+                            let pid = matches.next()?.pid;
+                            matches.next().is_none().then_some(pid)
                         });
-                        let pid = matches.next()?.pid;
-                        matches.next().is_none().then_some(pid)
-                    });
+                }
             }
             if let Some(lobby) = context.bench_lobby.as_mut() {
                 lobby.ux_pid = c.ux_pid.unwrap_or(0);

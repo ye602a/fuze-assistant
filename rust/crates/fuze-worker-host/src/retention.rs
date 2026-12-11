@@ -74,12 +74,9 @@ impl Retention {
             if known {
                 self.until = Some(now.saturating_add(PARTIAL_GRACE_MS));
             } else {
-                self.until = Some(
-                    self.until
-                        .map_or(now.saturating_add(EMPTY_GRACE_MS), |u| {
-                            u.min(now.saturating_add(EMPTY_GRACE_MS))
-                        }),
-                );
+                self.until = Some(self.until.map_or(now.saturating_add(EMPTY_GRACE_MS), |u| {
+                    u.min(now.saturating_add(EMPTY_GRACE_MS))
+                }));
             }
             if now < grace {
                 return Display {

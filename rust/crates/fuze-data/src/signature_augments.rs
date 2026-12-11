@@ -35,6 +35,10 @@ struct Combos {
 fn combos(rows: &[Value], ordinary: &BTreeSet<u32>) -> HashMap<u32, Combos> {
     let mut distinct = HashMap::<Vec<u32>, f64>::new();
     for row in rows {
+        // Match the single-card 500-game sample floor so low-sample combo peaks cannot inflate scores.
+        if row["sampleCount"].as_u64().is_none_or(|n| n < 500) {
+            continue;
+        }
         if let Some((ids, win)) =
             combination_routes::members(row, ordinary).zip(rate(&row["winRate"]))
         {
@@ -131,11 +135,14 @@ pub fn for_champion(data: &Prepared, champion_id: u32) -> HashMap<u32, Signature
     }
     let Some((hero_win, hero_rows, globals, combo_rows)) = (|| {
         let hero = data.champion_shard(champion_id).ok()?;
+        let empty: &[Value] = &[];
         Some((
             rate(&hero["champion"]["stats"]["winRate"])?,
             hero["augments"].as_array()?,
             data.document("augments.json")?["data"].as_array()?,
-            hero["aramkitReference"]["augmentCombinations"].as_array()?,
+            hero["aramkitReference"]["augmentCombinations"]
+                .as_array()
+                .map_or(empty, Vec::as_slice),
         ))
     })() else {
         return HashMap::new();
@@ -251,11 +258,11 @@ mod tests {
     #[test]
     fn combination_peak_and_count_use_distinct_valid_rows_and_the_score_caps_count() {
         let mut rows: Vec<_> = (2..=6)
-            .map(|id| json!({"augmentIds":[1,id],"sampleCount":200,"winRate":0.60}))
+            .map(|id| json!({"augmentIds":[1,id],"sampleCount":500,"winRate":0.60}))
             .collect();
         rows.extend([
-            json!({"augmentIds":[2,1],"sampleCount":200,"winRate":0.691}),
-            json!({"augmentIds":[1,3],"sampleCount":199,"winRate":0.99}),
+            json!({"augmentIds":[2,1],"sampleCount":500,"winRate":0.691}),
+            json!({"augmentIds":[1,3],"sampleCount":499,"winRate":0.99}),
             json!({"augmentIds":[1,4],"sampleCount":500,"winRate":1.1}),
             json!({"augmentIds":[1,1],"sampleCount":500,"winRate":0.99}),
             json!({"augmentIds":[1,99],"sampleCount":500,"winRate":0.99}),
@@ -290,7 +297,7 @@ mod tests {
                 local(4, 500, 0.539, 0.4),
                 local(5, 500, 0.529, 0.9),
             ],
-            json!([{"augmentIds":[1,3],"sampleCount":200,"winRate":0.51}]),
+            json!([{"augmentIds":[1,3],"sampleCount":500,"winRate":0.51}]),
         );
         let tags = for_champion(&data, HERO);
         assert_eq!(tags.keys().copied().collect::<BTreeSet<_>>(), [1, 3].into());
@@ -340,10 +347,11 @@ mod tests {
         assert_eq!(for_champion(&data, HERO)[&1].combo_peak, None);
         data.scope = Scope::Ocr;
         assert!(for_champion(&data, HERO).is_empty());
+        // Missing combo table gracefully keeps standalone single-card signature badges.
         data.scope = Scope::Full;
         data.documents.get_mut(SHARD).unwrap()["champions"][HERO.to_string()]["aramkitReference"] =
             Value::Null;
-        assert!(for_champion(&data, HERO).is_empty());
+        assert!(for_champion(&data, HERO).contains_key(&1));
         data.documents.clear();
         assert!(for_champion(&data, HERO).is_empty());
     }

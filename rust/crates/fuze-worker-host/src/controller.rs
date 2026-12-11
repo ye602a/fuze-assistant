@@ -46,16 +46,26 @@ pub enum GrabOutcome {
     Stopped = 4,
     Acquired = 5,
 }
-/// One lobby request: cancellation and its terminal result stay available to the UI.
+const BENCH_GRAB_DEADLINE: Duration = Duration::from_secs(15);
+const BENCH_CONFIRM_POLLS: u8 = 4;
+
+/// One lobby request: cancellation, bounded deadline, error backoff, and read-only
+/// post-acceptance confirmation stay self-contained without spamming LCU.
 pub struct BenchGrab {
     active: AtomicBool,
     outcome: AtomicU8,
+    started: Instant,
+    error_streak: AtomicU8,
+    confirm_remaining: AtomicU8,
 }
 impl BenchGrab {
     fn new() -> Self {
         Self {
             active: AtomicBool::new(true),
             outcome: AtomicU8::new(0),
+            started: Instant::now(),
+            error_streak: AtomicU8::new(0),
+            confirm_remaining: AtomicU8::new(0),
         }
     }
     pub fn outcome(&self) -> GrabOutcome {
@@ -67,25 +77,55 @@ impl BenchGrab {
             _ => GrabOutcome::Stopped,
         }
     }
-    /// A retry always re-enters grab_bench, which re-reads the phase and target ID.
+    fn read_only_confirm(&self) -> bool {
+        self.confirm_remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+    }
+    fn expired(&self) -> bool {
+        self.started.elapsed() >= BENCH_GRAB_DEADLINE
+    }
+    /// A retry always re-enters grab_bench (or read-only confirmation right after Accepted).
     fn apply_result(&self, result: fuze_lcu::Result<fuze_lcu::bench::Attempt>) -> Option<Duration> {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
         use fuze_lcu::bench::Attempt;
         match result {
-            Ok(Attempt::Retry) | Err(_) => return Some(Duration::from_millis(125)),
+            Ok(Attempt::Acquired) => {
+                self.finish(GrabOutcome::Acquired);
+                return None;
+            }
+            Ok(Attempt::Stop) => {
+                self.finish(GrabOutcome::Unavailable);
+                return None;
+            }
+            _ if self.expired() => {
+                self.finish(GrabOutcome::Unavailable);
+                return None;
+            }
             Ok(Attempt::Accepted) => {
-                // Acceptance is not ownership. Keep checking the target until observed.
+                // Acceptance is not ownership. Switch to read-only polling first so we do not
+                // spam duplicate swap POSTs while LCU commits the champion change.
+                self.error_streak.store(0, Ordering::Release);
+                self.confirm_remaining
+                    .store(BENCH_CONFIRM_POLLS, Ordering::Release);
                 let _ = self
                     .outcome
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+                return Some(Duration::from_millis(150));
+            }
+            Ok(Attempt::Retry) => {
+                self.error_streak.store(0, Ordering::Release);
                 return Some(Duration::from_millis(125));
             }
-            Ok(Attempt::Acquired) => self.finish(GrabOutcome::Acquired),
-            Ok(Attempt::Stop) => self.finish(GrabOutcome::Unavailable),
+            Err(_) => {
+                // Exponential backoff on transport / rate-limit errors (125 -> 250 -> 500 -> 1000 ms).
+                let streak = self.error_streak.fetch_add(1, Ordering::AcqRel).min(3);
+                let ms = 125u64 << streak;
+                return Some(Duration::from_millis(ms));
+            }
         }
-        None
     }
     fn finish(&self, outcome: GrabOutcome) {
         let _ = self
@@ -475,10 +515,12 @@ impl Monitor {
                         s.grab.clone()
                     });
                     if let Some(g) = grab {
-                        if let Some(delay) =
-                            g.task
-                                .apply_result(client.grab_bench(g.game, g.hero, &g.task.active))
-                        {
+                        let attempt = if g.task.read_only_confirm() {
+                            client.check_bench_grab(g.game, g.hero)
+                        } else {
+                            client.grab_bench(g.game, g.hero, &g.task.active)
+                        };
+                        if let Some(delay) = g.task.apply_result(attempt) {
                             thread::park_timeout(delay);
                             continue;
                         }
@@ -1294,32 +1336,43 @@ mod tests {
     fn bench_grab_retries_errors_and_acceptance_until_observed_success_or_cancel() {
         use fuze_lcu::{bench::Attempt, Error};
         let task = BenchGrab::new();
-        for _ in 0..80 {
-            for response in [
-                Ok(Attempt::Retry),
-                Err(Error::Transport),
-                Err(Error::Discovery),
-                Err(Error::Unauthorized),
-                Err(Error::NotFound),
-                Err(Error::HttpStatus),
-                Err(Error::InvalidPhase),
-            ] {
-                assert_eq!(
-                    task.apply_result(response),
-                    Some(Duration::from_millis(125))
-                );
-                assert_eq!(task.outcome(), GrabOutcome::Running);
-                assert!(task.active.load(Ordering::Acquire));
-            }
-        }
-        for _ in 0..40 {
+        // Normal retry stays fast at 125ms.
+        assert_eq!(
+            task.apply_result(Ok(Attempt::Retry)),
+            Some(Duration::from_millis(125))
+        );
+        // Consecutive transport errors back off exponentially and cap at 1000ms.
+        for (err, expected_ms) in [
+            (Error::Transport, 125),
+            (Error::Discovery, 250),
+            (Error::Unauthorized, 500),
+            (Error::NotFound, 1000),
+            (Error::HttpStatus, 1000),
+            (Error::InvalidPhase, 1000),
+        ] {
             assert_eq!(
-                task.apply_result(Ok(Attempt::Accepted)),
-                Some(Duration::from_millis(125))
+                task.apply_result(Err(err)),
+                Some(Duration::from_millis(expected_ms))
             );
-            assert_eq!(task.outcome(), GrabOutcome::Requested);
+            assert_eq!(task.outcome(), GrabOutcome::Running);
             assert!(task.active.load(Ordering::Acquire));
         }
+        // A clean retry resets the backoff streak.
+        assert_eq!(
+            task.apply_result(Ok(Attempt::Retry)),
+            Some(Duration::from_millis(125))
+        );
+        // Accepted transitions to Requested and arms read-only confirmation polls.
+        assert_eq!(
+            task.apply_result(Ok(Attempt::Accepted)),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(task.outcome(), GrabOutcome::Requested);
+        assert!(task.active.load(Ordering::Acquire));
+        for _ in 0..BENCH_CONFIRM_POLLS {
+            assert!(task.read_only_confirm());
+        }
+        assert!(!task.read_only_confirm());
         assert_eq!(task.apply_result(Ok(Attempt::Acquired)), None);
         assert_eq!(task.outcome(), GrabOutcome::Acquired);
         assert_eq!(task.apply_result(Ok(Attempt::Retry)), None);

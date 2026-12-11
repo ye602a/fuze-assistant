@@ -66,9 +66,8 @@ impl Session {
         self.shared.status()
     }
     fn bench_monitor(&self) -> Option<MonitorControl> {
-        if !self.shared.status.lock().ok()?.preferences.champ_select {
-            return None;
-        }
+        // Bench snatch works whenever the assistant is running; turning off the optional
+        // Champion Select reference side-window must not disable the bench grab strip.
         self.shared.monitor.lock().ok()?.clone()
     }
     pub fn bench_display(&self) -> crate::controller::BenchDisplay {
@@ -415,6 +414,7 @@ mod locale_tests {
         assert!(session.snapshot().connection.is_none());
         assert_eq!(session.bench_display(), ready);
         let task = session.grab_bench(9, 11).unwrap();
+        // Turning off the optional Champion Select side-window keeps bench snatch available.
         session
             .shared
             .status
@@ -422,17 +422,11 @@ mod locale_tests {
             .unwrap()
             .preferences
             .champ_select = false;
+        assert_eq!(session.bench_display(), ready);
+        // Pausing the assistant hides bench snatch and cancels the active grab.
+        session.set_running(false).unwrap();
         assert_eq!(session.bench_display(), BenchDisplay::Hidden);
         assert!(session.grab_bench(9, 11).is_none());
-        session.set_running(false).unwrap();
-        session
-            .shared
-            .status
-            .lock()
-            .unwrap()
-            .preferences
-            .champ_select = true;
-        assert_eq!(session.bench_display(), BenchDisplay::Hidden);
         assert_eq!(task.outcome(), crate::controller::GrabOutcome::Stopped);
     }
 

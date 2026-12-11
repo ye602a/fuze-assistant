@@ -22,7 +22,7 @@ export component SettingsPage inherits VerticalLayout {
             Action {
                 x: parent.width - 148px; y: 12px; width: 128px; min-width: 0px; height: 30px;
                 label: "重开局内资料";
-                enabled: HostState.connected;
+                enabled: HostState.connected && HostState.can-show-reference;
                 clicked => { HostState.command("show-reference"); }
             }
             core-prefs := VerticalLayout {
