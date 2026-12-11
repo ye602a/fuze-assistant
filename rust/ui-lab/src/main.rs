@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod art_cache;
 mod bench_strip;
 #[cfg(any(test, feature = "dev-review"))]
