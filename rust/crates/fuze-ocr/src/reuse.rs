@@ -159,6 +159,7 @@ mod tests {
             height,
             layout: fuze_contract::Layout::Three,
             pixels: vec![value; width as usize * height as usize * 12],
+            icons: None,
         }
     }
     fn frame(slots: CardSlots<Slot>, title_kind: TitleKind) -> FrameResult {
