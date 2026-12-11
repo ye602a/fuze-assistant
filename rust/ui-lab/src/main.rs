@@ -42,21 +42,83 @@ mod unbound_bridge;
 mod window_style;
 slint::include_modules!();
 
+fn show_launch_error(message: &str) {
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("FUZE").as_ptr(),
+            0x10,
+        );
+    }
+}
+
+fn launch_portable_direct(parent: &std::path::Path) -> Result<(), String> {
+    use fuze_worker_host::{managed_install as install, runtime_prerequisites};
+    if install::desktop_running() {
+        return Err("install-close-preview-first".into());
+    }
+    let directory = install::application_directory(parent).map_err(|e| e.to_string())?;
+    install::finalize_player_layout(&directory).map_err(|e| e.to_string())?;
+    runtime_prerequisites::check_launch(&directory).map_err(|e| e.to_string())?;
+    let config = directory.join("preview.json");
+    if !config.is_file() {
+        return Err("bundle-file-missing".into());
+    }
+    desktop_runner::run(&config, false, false, "none").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn format_launch_error(parent: &std::path::Path, error: &str) -> String {
+    if error == "install-close-preview-first" || error == "desktop-already-running" {
+        return "FUZE 已在运行，请查看任务栏或系统托盘。".into();
+    }
+    if let Some(guidance) = fuze_worker_host::runtime_prerequisites::guidance(error) {
+        let diag = fuze_worker_host::runtime_prerequisites::diagnose_failure(parent, error);
+        return format!("{guidance}\n\n详情：{diag}\n[诊断代码: {error}]");
+    }
+    let detail = match error {
+        "bundle-file-missing" => "缺少核心启动文件（preview.json / OCR 模型 / 运行库），请确认已完整解压整个压缩包，不要只复制单个 EXE。",
+        "desktop-session-timeout" | "desktop-first-render" => "桌面渲染初始化超时，可能被显卡驱动或安全软件阻塞，请尝试关闭拦截后重试。",
+        "desktop-software-failed" | "desktop-graphics-failed" => "界面渲染启动失败（GPU 与软件兼容模式均不可用），请检查显卡驱动状态。",
+        "install-build" | "install-frontend" | "install-frontend-missing" => "程序目录缺少有效的 build.json 或主程序文件，请重新完整解压压缩包。",
+        _ => "FUZE 启动失败。请确认已完整解压压缩包并查看下方诊断代码。",
+    };
+    let _ = parent;
+    format!("{detail}\n\n[诊断代码: {error}]")
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => {
-            // Normal shortcuts and portable launches enter the native frontend directly.
+            // Launch directly in-process (avoiding a redundant outer FUZE.exe wrapper process).
             let executable = std::env::current_exe()?;
-            if let Err(error) = fuze_worker_host::managed_install::launch_current(executable.parent().ok_or("launch-directory")?) {
-                let text = if error == "install-close-preview-first" {
-                    "FUZE 已在运行，请查看任务栏或托盘。"
-                } else { "FUZE 未能启动。请确认程序文件完整，或使用安装包覆盖修复。" };
-                let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("FUZE").as_ptr(), 0x10); }
+            let parent = executable.parent().ok_or("launch-directory")?;
+            if let Err(error) = launch_portable_direct(parent) {
+                show_launch_error(&format_launch_error(parent, &error));
                 return Err(error.into());
             }
-        },
+        }
+        Some("--check-launch") if args.len() == 2 => {
+            let dir = std::path::Path::new(&args[1]);
+            let app_dir = fuze_worker_host::managed_install::application_directory(dir)?;
+            fuze_worker_host::runtime_prerequisites::check_launch(&app_dir)?;
+            let program = fuze_worker_host::managed_install::desktop_program(&app_dir)?;
+            let config = app_dir.join("preview.json");
+            if !config.is_file() {
+                return Err("bundle-file-missing".into());
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "launch_preflight_ok": true,
+                    "program": program.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                    "game_access": false
+                })
+            );
+        }
         Some("--review-icons") if args.len()==3 => println!("{}",direct::review_icons(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?),
         Some("--review-close") if args.len()==3 => println!("{}",host_review::close_only(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]))?),
         Some("--review-feedback") if args.len()==2 => println!("{}",feedback_review::run(std::path::Path::new(&args[1]))?),

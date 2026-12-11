@@ -3,7 +3,7 @@ use crate::{managed_install as install, Result};
 use std::{
     fs::{self, OpenOptions},
     os::windows::{fs::OpenOptionsExt, process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -155,9 +155,16 @@ pub fn cleanup_after_update(temporary: &Path, pid: u32) -> Result<()> {
     fs::remove_dir_all(temporary).map_err(|_| "update-helper-cleanup")
 }
 
-/// A payload checked by the downloader is copied directly over the current files.
-/// Check locked files first; write build.json last so an incomplete copy is not announced as new.
+/// Stage verified payload files beside their targets, then swap them with rollback on error.
 pub fn replace(directory: &Path, payload: &Path) -> Result<()> {
+    replace_with(directory, payload, |from, to| fs::rename(from, to))
+}
+
+fn replace_with(
+    directory: &Path,
+    payload: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     let current = install::bundled_version(directory)?;
     let next = install::bundled_version(payload)?;
     if next.sequence <= current.sequence || next.revision == current.revision {
@@ -165,49 +172,123 @@ pub fn replace(directory: &Path, payload: &Path) -> Result<()> {
     }
     let mut files = Vec::new();
     collect(payload, payload, &mut files)?;
+    files.sort_by_key(|p| p == Path::new("build.json"));
     // Compare actual bytes once at installation; unchanged DLLs need no write access.
     let mut changed = Vec::new();
+    let mut legacy_desktop = None;
     for relative in files {
-        let target = directory.join(
-            if relative == Path::new("fuze-ui-lab.exe") && directory.join("FUZE.exe").exists() {
-                Path::new("FUZE.exe")
-            } else {
-                &relative
-            },
-        );
+        let target = mapped_target(directory, &relative);
+        if target == directory.join("FUZE.exe") {
+            let legacy = directory.join("fuze-ui-lab.exe");
+            if legacy.exists() {
+                legacy_desktop = Some(legacy);
+            }
+        }
         if !same_contents(&payload.join(&relative), &target)? {
-            changed.push(relative);
+            changed.push((relative, target));
         }
     }
-    let mut files = changed;
-    files.sort_by_key(|p| p == Path::new("build.json"));
-    for relative in &files {
+    for (relative, target) in &changed {
         crate::update_progress::file_started(relative);
-        let target = directory.join(
-            if relative == Path::new("fuze-ui-lab.exe") && directory.join("FUZE.exe").exists() {
-                Path::new("FUZE.exe")
-            } else {
-                relative
-            },
-        );
-        install::safe_dir(target.parent().ok_or("install-path")?)?;
-        if target.exists() {
-            crate::local_setup::regular(&target)?;
-            OpenOptions::new()
+        preflight_target(target)?;
+    }
+    if let Some(legacy) = &legacy_desktop {
+        preflight_target(legacy)?;
+    }
+
+    crate::update_progress::begin_files(changed.len());
+    let mut staged = Vec::new();
+    let stage_result = (|| -> std::io::Result<()> {
+        for (relative, target) in &changed {
+            crate::update_progress::file_started(relative);
+            let path = with_suffix(target, ".fuze-new");
+            let mut destination = OpenOptions::new()
                 .write(true)
-                .share_mode(0)
-                .open(&target)
-                .map_err(|_| "update-file-in-use")?;
+                .create_new(true)
+                .open(&path)?;
+            staged.push((relative, target, path));
+            let mut source = fs::File::open(payload.join(relative))?;
+            std::io::copy(&mut source, &mut destination)?;
+            destination.sync_all()?;
         }
+        Ok(())
+    })();
+
+    let mut swapped: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let swap_result = stage_result.and_then(|()| {
+        // The layout finalizer would otherwise rename a stale transport EXE over FUZE.exe.
+        if let Some(legacy) = legacy_desktop {
+            let backup = with_suffix(&legacy, ".fuze-bak");
+            rename(&legacy, &backup)?;
+            swapped.push((legacy, Some(backup)));
+        }
+        for (relative, target, path) in &staged {
+            crate::update_progress::file_started(relative);
+            let backup = if target.exists() {
+                let backup = with_suffix(target, ".fuze-bak");
+                rename(target, &backup)?;
+                Some(backup)
+            } else {
+                None
+            };
+            let placed = rename(path, target);
+            if backup.is_some() || placed.is_ok() {
+                swapped.push((target.to_path_buf(), backup));
+            }
+            placed?;
+            crate::update_progress::file_finished(relative);
+        }
+        Ok(())
+    });
+    if swap_result.is_err() {
+        for (target, backup) in swapped.into_iter().rev() {
+            if let Some(backup) = backup {
+                // Rename replaces the new file directly and leaves the backup if restore fails.
+                let _ = fs::rename(backup, target);
+            } else {
+                let _ = fs::remove_file(target);
+            }
+        }
+        for (_, _, path) in staged {
+            let _ = fs::remove_file(path);
+        }
+        return Err("update-replace-file");
     }
-    crate::update_progress::begin_files(files.len());
-    for relative in files {
-        crate::update_progress::file_started(&relative);
-        fs::copy(payload.join(&relative), directory.join(&relative))
-            .map_err(|_| "update-replace-file")?;
-        crate::update_progress::file_finished(&relative);
+    for backup in swapped.into_iter().filter_map(|(_, backup)| backup) {
+        let _ = fs::remove_file(backup);
     }
-    install::finalize_player_layout(directory)?;
+    install::finalize_player_layout(directory)
+}
+
+fn mapped_target(directory: &Path, relative: &Path) -> PathBuf {
+    if relative == Path::new("fuze-ui-lab.exe") && directory.join("FUZE.exe").exists() {
+        directory.join("FUZE.exe")
+    } else {
+        directory.join(relative)
+    }
+}
+
+fn with_suffix(target: &Path, suffix: &str) -> PathBuf {
+    let mut path = target.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
+}
+
+fn preflight_target(target: &Path) -> Result<()> {
+    install::safe_dir(target.parent().ok_or("install-path")?)?;
+    // A prior failed restore may have left the only copy of the old file here.
+    match fs::symlink_metadata(with_suffix(target, ".fuze-bak")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err("update-replace-file"),
+    }
+    if target.exists() {
+        crate::local_setup::regular(target)?;
+        OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(target)
+            .map_err(|_| "update-file-in-use")?;
+    }
     Ok(())
 }
 
@@ -277,6 +358,7 @@ mod tests {
     }
     #[test]
     fn unchanged_runtime_is_not_replaced_even_when_write_locked() {
+        let _state = crate::update_progress::TEST_STATE.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("fuze-unchanged-runtime-{}", std::process::id()));
         let current = root.join("current");
@@ -302,6 +384,7 @@ mod tests {
     }
     #[test]
     fn occupied_program_aborts_before_changing_any_files() {
+        let _state = crate::update_progress::TEST_STATE.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("fuze-occupied-update-{}", std::process::id()));
         let current = root.join("current");
@@ -327,6 +410,7 @@ mod tests {
     }
     #[test]
     fn replacement_keeps_the_launch_directory_without_backups_or_user_file_changes() {
+        let _state = crate::update_progress::TEST_STATE.lock().unwrap();
         let root = std::env::temp_dir().join(format!("fuze-in-place-{}", std::process::id()));
         let directory = root.join("application");
         let payload = root.join("download");
@@ -381,6 +465,103 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+
+    fn assert_no_swap_files(directory: &Path) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(!name.ends_with(".fuze-bak") && !name.ends_with(".fuze-new"));
+        }
+    }
+
+    #[test]
+    fn transport_exe_replaces_the_installed_fuze_exe() {
+        let _state = crate::update_progress::TEST_STATE.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("fuze-mapped-update-{}", std::process::id()));
+        let current = root.join("current");
+        let payload = root.join("payload");
+        bundle(&current, "111111111111", 1);
+        bundle(&payload, "222222222222", 2);
+        fs::write(current.join("FUZE.exe"), b"old player").unwrap();
+        // Both names can be present after an interrupted update in an older client.
+        fs::write(current.join("fuze-ui-lab.exe"), b"stale transport name").unwrap();
+        fs::write(
+            payload.join("build.json"),
+            br#"{"revision":"222222222222","sequence":2,"channel":"rust-development-preview","uiFrontend":"slint","desktopExecutable":"FUZE.exe"}"#,
+        )
+        .unwrap();
+
+        replace(&current, &payload).unwrap();
+
+        assert_eq!(fs::read(current.join("FUZE.exe")).unwrap(), b"222222222222");
+        assert!(!current.join("fuze-ui-lab.exe").exists());
+        assert_no_swap_files(&current);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_build_swap_restores_previous_bytes_and_removes_new_files() {
+        let _state = crate::update_progress::TEST_STATE.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("fuze-failed-swap-{}", std::process::id()));
+        let current = root.join("current");
+        let payload = root.join("payload");
+        bundle(&current, "111111111111", 1);
+        bundle(&payload, "222222222222", 2);
+        fs::write(current.join("FUZE.exe"), b"old player").unwrap();
+        fs::write(payload.join("dxil.dll"), b"new file").unwrap();
+        let prior_build = fs::read(current.join("build.json")).unwrap();
+
+        let result = replace_with(&current, &payload, |from, to| {
+            if from.ends_with("build.json.fuze-new") {
+                assert_eq!(
+                    fs::read(current.join("fuze-update.exe")).unwrap(),
+                    b"222222222222"
+                );
+                assert!(!current.join("fuze-ui-lab.exe").exists());
+                assert!(current.join("dxil.dll").exists());
+                assert!(!to.exists());
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        });
+
+        assert_eq!(result, Err("update-replace-file"));
+        assert_eq!(fs::read(current.join("build.json")).unwrap(), prior_build);
+        assert_eq!(fs::read(current.join("FUZE.exe")).unwrap(), b"old player");
+        for name in ["fuze-ui-lab.exe", "fuze-update.exe"] {
+            assert_eq!(fs::read(current.join(name)).unwrap(), b"111111111111");
+        }
+        assert!(!current.join("dxil.dll").exists());
+        assert_no_swap_files(&current);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staging_failure_leaves_live_files_and_existing_stage_untouched() {
+        let _state = crate::update_progress::TEST_STATE.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("fuze-failed-stage-{}", std::process::id()));
+        let current = root.join("current");
+        let payload = root.join("payload");
+        bundle(&current, "111111111111", 1);
+        bundle(&payload, "222222222222", 2);
+        let existing_stage = current.join("build.json.fuze-new");
+        fs::write(&existing_stage, b"existing file").unwrap();
+
+        let unexpected_swap =
+            |_: &Path, _: &Path| -> std::io::Result<()> { panic!("swap after failed staging") };
+        assert_eq!(
+            replace_with(&current, &payload, unexpected_swap),
+            Err("update-replace-file")
+        );
+        assert_eq!(fs::read(&existing_stage).unwrap(), b"existing file");
+        for name in ["fuze-ui-lab.exe", "fuze-update.exe"] {
+            assert_eq!(fs::read(current.join(name)).unwrap(), b"111111111111");
+        }
+        fs::remove_file(existing_stage).unwrap();
+        assert_no_swap_files(&current);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn native_helper_receives_unicode_arguments_without_a_shell() {
         let directory =

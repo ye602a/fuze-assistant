@@ -84,6 +84,8 @@ if(child.status!==0||!result?.bundle_ready||result.game_access!==false||!result.
  throw new Error(`Isolated bundle self-check failed: ${category}`)
 }
 if(frontend==='slint') {
+ const launchCheck=spawnSync(path.join(dir,'FUZE.exe'),['--check-launch',dir],{cwd:path.dirname(dir),env:process.env,windowsHide:true,timeout:30000,encoding:'utf8',maxBuffer:65536})
+ if(launchCheck.status!==0)throw new Error('Relocated launch preflight failed: '+(launchCheck.stderr||launchCheck.stdout||'').trim())
  const smoke=spawnSync(path.join(dir,'FUZE.exe'),['--desktop-smoke',path.join(dir,'preview.json')],{cwd:path.dirname(dir),env:process.env,windowsHide:true,timeout:60000,encoding:'utf8',maxBuffer:65536})
  if(smoke.status!==0)throw new Error('Relocated Slint smoke failed')
 }
