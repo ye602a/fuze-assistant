@@ -1,4 +1,5 @@
 use fuze_capture::pick_pixels::{PickPixels, PickProbe};
+use fuze_capture::target::ClientViewport;
 use fuze_contract::{
     selection_pixels::Evidence, titles::pick_regions, wire::TitleKind, CardSlots, Slot,
 };
@@ -275,6 +276,11 @@ pub struct Recorder {
     input: Option<native::Observer>,
     pub error: Option<&'static str>,
 }
+pub(crate) struct VisualSnapshot {
+    viewport: ClientViewport,
+    visual: Option<hud::Offer>,
+}
+
 fn now() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }
@@ -308,6 +314,9 @@ impl Recorder {
     }
     pub fn clear_offer(&mut self) {
         self.lock_state().clear_offer();
+    }
+    pub fn invalidated_at(&self) -> u64 {
+        self.lock_state().invalidated_at
     }
     pub fn probe(&self) -> PickProbe {
         if self.root.is_none() || self.error.is_some() {
@@ -359,39 +368,54 @@ impl Recorder {
         false
     }
     pub(crate) fn snapshot_visual(
-        &self,
+        &mut self,
         layout: fuze_contract::Layout,
         screen: (u32, u32),
         pixels: Option<PickPixels<'_>>,
-    ) -> Option<hud::Offer> {
-        let previous = self.lock_state().offer.clone();
-        let previous = previous.as_ref().filter(|offer| offer.screen == screen);
-        pixels.and_then(|pixels| {
+    ) -> Option<VisualSnapshot> {
+        let root = self.root.as_ref()?;
+        if self.error.is_some() {
+            return None;
+        }
+        let at = now();
+        if self.target.as_ref().is_some_and(|w| !w.valid()) {
+            self.target = None;
+        }
+        if self.target.is_none() && at >= self.next_discovery {
+            self.next_discovery = at + 5000;
+            self.target = fuze_capture::target::discover(root).ok().flatten();
+        }
+        let viewport = self.target.as_ref()?.client_viewport()?;
+        if screen != (viewport.width, viewport.height) {
+            return None;
+        }
+        let previous = {
+            let state = self.lock_state();
+            state
+                .offer
+                .as_ref()
+                .filter(|offer| {
+                    state.hwnd == viewport.hwnd
+                        && offer.origin == (viewport.left, viewport.top)
+                        && offer.screen == screen
+                })
+                .cloned()
+        };
+        let visual = pixels.and_then(|pixels| {
             hud::Offer::read(
                 pixels,
                 layout,
-                previous.and_then(|offer| offer.visual.as_ref()),
+                previous.as_ref().and_then(|offer| offer.visual.as_ref()),
             )
-        })
-    }
-    pub fn offer(
-        &mut self,
-        slots: &CardSlots<Slot>,
-        kind: TitleKind,
-        captured: u64,
-        screen: (u32, u32),
-        pixels: Option<PickPixels<'_>>,
-    ) {
-        let visual = self.snapshot_visual(slots.layout(), screen, pixels);
-        self.offer_visual(slots, kind, captured, screen, visual);
+        });
+        Some(VisualSnapshot { viewport, visual })
     }
     pub(crate) fn offer_visual(
         &mut self,
         slots: &CardSlots<Slot>,
         kind: TitleKind,
         captured: u64,
-        screen: (u32, u32),
-        visual: Option<hud::Offer>,
+        snapshot: Option<VisualSnapshot>,
     ) {
         let at = now();
         if self.root.is_none() || self.error.is_some() || kind != TitleKind::Candidate {
@@ -403,22 +427,20 @@ impl Recorder {
             self.lock_state().diagnostics.reason = Reason::StaleOffer;
             return;
         }
-        if self.target.as_ref().is_some_and(|w| !w.valid()) {
-            self.target = None;
-        }
-        if self.target.is_none() && at >= self.next_discovery {
-            self.next_discovery = at + 5000;
-            self.target = self
-                .root
-                .as_ref()
-                .and_then(|r| fuze_capture::target::discover(r).ok().flatten());
-        }
-        let Some(viewport) = self.target.as_ref().and_then(|w| w.client_viewport()) else {
+        let live_viewport = self.target.as_ref().and_then(|w| w.client_viewport());
+        let Some((VisualSnapshot { viewport, visual }, live)) = snapshot.zip(live_viewport) else {
             self.cancel();
             self.lock_state().diagnostics.reason = Reason::WindowUnavailable;
             return;
         };
-        if screen != (viewport.width, viewport.height) {
+        // Focus can change without moving the client area. A changed window or
+        // geometry would pair the captured pixels with the wrong click regions.
+        if live
+            != (ClientViewport {
+                foreground: live.foreground,
+                ..viewport
+            })
+        {
             self.cancel();
             return;
         }
@@ -438,7 +460,7 @@ impl Recorder {
             slots,
             kind,
             (viewport.left, viewport.top),
-            screen,
+            (viewport.width, viewport.height),
             captured,
             visual,
         );

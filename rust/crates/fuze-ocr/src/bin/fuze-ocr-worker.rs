@@ -44,13 +44,17 @@ fn run() -> fuze_ocr::Result<()> {
         Preference::parse(&args[4])?,
     )?;
     engine.warm_up()?;
-    // Optional <1MB 4090 icon encoder sibling bundle (`resources/vision/`).
-    // Missing or invalid bundle fails open cleanly to PaddleOCR title recognition.
-    let mut icon_encoder = PathBuf::from(&args[1])
-        .parent()
-        .map(|p| p.join("vision"))
-        .filter(|dir| dir.join("manifest.json").is_file())
-        .and_then(|dir| fuze_ocr::icon_encoder::IconEncoder::load(&dir).ok());
+    // PaddleOCR stays authoritative by default. A missing experimental bundle
+    // also falls back to title recognition.
+    let mut icon_encoder = if std::env::var("FUZE_ENABLE_ICON_FASTPATH").as_deref() == Ok("1") {
+        PathBuf::from(&args[1])
+            .parent()
+            .map(|p| p.join("vision"))
+            .filter(|dir| dir.join("manifest.json").is_file())
+            .and_then(|dir| fuze_ocr::icon_encoder::IconEncoder::load(&dir).ok())
+    } else {
+        None
+    };
     let backend = |e: &ResilientRecognizer| {
         if e.status().active == Backend::Cpu {
             ActiveBackend::Cpu
@@ -79,14 +83,22 @@ fn run() -> fuze_ocr::Result<()> {
             return Err("worker-stale-request".into());
         }
         last = Some(id);
-        let result = if let Some(result) = reuse.get(&request) {
+        let result = if let (Some(encoder), Some(icons)) =
+            (icon_encoder.as_mut(), request.icons.as_deref())
+        {
+            // TitleReuse only compares title pixels. Icon-derived decisions
+            // must neither use that cache nor seed it.
+            let atlas = request.atlas()?;
+            engine.run("gpu_inference_failed", |e| {
+                e.recognize_atlas_with_icons(&atlas, None, Some(icons), Some(&mut *encoder))
+            })
+        } else if let Some(result) = reuse.get(&request) {
             Ok(result)
         } else {
             let cached = reuse.matching_slots(&request);
             let atlas = request.atlas()?;
-            let icons = request.icons.as_deref();
             let result = engine.run("gpu_inference_failed", |e| {
-                e.recognize_atlas_with_icons(&atlas, cached.as_ref(), icons, icon_encoder.as_mut())
+                e.recognize_atlas_reusing(&atlas, cached.as_ref())
             });
             if let Ok(result) = &result {
                 reuse.remember(request, result, cached.as_ref());

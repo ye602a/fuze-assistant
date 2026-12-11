@@ -42,10 +42,13 @@ const vcRuntime=makeRuntimeContract({policyBytes:runtimePolicyBytes,evidence:run
 const args=await prepare()
 await copy(args[1],'resources/inference.onnx')
 await copy(args[2],'resources/dictionary.json')
-for(const vf of ['manifest.json','augment_icon_encoder_fp32.onnx','icon_embeddings.json','unique_map.json']) {
- const src=path.join(root,'resources/vision',vf)
- try { await stat(src) } catch { continue }
- await copy(src,`resources/vision/${vf}`)
+if(process.env.FUZE_BUNDLE_VISION==='1') {
+ const visionFiles=['manifest.json','augment_icon_encoder_fp32.onnx','icon_embeddings.json','unique_map.json']
+ for(const vf of visionFiles) {
+  const src=path.join(root,'resources/vision',vf)
+  await stat(src)
+  await copy(src,`resources/vision/${vf}`)
+ }
 }
 const versions={}
 for(const locale of ['zh-CN']) {
@@ -59,7 +62,7 @@ for(const locale of ['zh-CN']) {
  const selected=new Set(['manifest.json','augments.json','champions.json','items.json','champion-shards/index.json'])
  for(const entry of manifest.files) {
   const file=entry.path || entry.logicalPath
-  if(typeof file==='string' && /^champion-shards\/[a-zA-Z0-9_-]+\.json$/.test(file))selected.add(file)
+  if(typeof file==='string' && (/^champion-shards\/[a-zA-Z0-9_-]+\.json$/.test(file) || file==='mechanisms.json'))selected.add(file)
  }
  await copy(path.join(root,base,pointer),`${base}/${pointer}`)
  for(const file of selected)await copy(path.join(root,prefix,file),`${prefix}/${file}`)
