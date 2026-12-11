@@ -140,10 +140,10 @@ export component NumLabel inherits Text {
     color: Theme.gold-bright; font-size: 14px; font-weight: 700; vertical-alignment: center; overflow: elide;
 }
 
-// Signature Riot-native Breaking-Out Diamond Tier Crest (S / A / B / C) — universal SVG + static Black font
+// Signature Riot-native Breaking-Out Diamond Tier Crest (crisp metallic diamond + oversized Black letter breaking past diagonal edges)
 export component TierDiamondCrest inherits Rectangle {
     in property <string> tier: "S";
-    in property <length> size: 34px;
+    in property <length> size: 40px;
     width: root.size; height: root.size;
     background: transparent;
     private property <color> fg: root.tier == "S" ? #fff3d1
@@ -152,48 +152,33 @@ export component TierDiamondCrest inherits Rectangle {
     private property <color> fill-bg: root.tier == "S" ? #1a160c
         : root.tier == "A" ? #071e20
         : root.tier == "C" ? #1d1114 : #0e1b21;
-    private property <color> rim: root.tier == "S" ? #e6c678
-        : root.tier == "A" ? #28d4c5
-        : root.tier == "C" ? #d4746a : #7c929c;
+    private property <color> rim: root.tier == "S" ? #f0d284
+        : root.tier == "A" ? #3ee5d7
+        : root.tier == "C" ? #df8278 : #8fa6b0;
+    private property <length> diamond-inset: 2px;
+    private property <length> glyph-size: root.size * 0.94;
 
-    // Inset diamond fill + double-line metallic SVG rim so the heavy letter breaks past the edges
+    // Crisp metallic diamond frame with all 4 jewel tips clearly visible behind the breaking-out letter
     Image {
-        x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
+        x: root.diamond-inset; y: root.diamond-inset;
+        width: parent.width - 2 * root.diamond-inset; height: parent.height - 2 * root.diamond-inset;
         source: @image-url("assets/tier-diamond-fill.svg");
         colorize: root.fill-bg;
         image-fit: contain;
     }
     Image {
-        x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
+        x: root.diamond-inset; y: root.diamond-inset;
+        width: parent.width - 2 * root.diamond-inset; height: parent.height - 2 * root.diamond-inset;
         source: @image-url("assets/tier-diamond-rim.svg");
         colorize: root.rim;
         image-fit: contain;
     }
-    // Dark obsidian cutout halo + oversized heavy Google Sans Flex Black letter
-    Text {
-        x: -3px; y: -3px; width: parent.width + 8px; height: parent.height + 6px;
-        text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900;
-        font-size: root.size * 0.78;
-        color: #040b0e; horizontal-alignment: center; vertical-alignment: center;
-    }
-    Text {
-        x: -5px; y: -3px; width: parent.width + 8px; height: parent.height + 6px;
-        text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900;
-        font-size: root.size * 0.78;
-        color: #040b0e; horizontal-alignment: center; vertical-alignment: center;
-    }
-    Text {
-        x: -4px; y: -2px; width: parent.width + 8px; height: parent.height + 6px;
-        text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900;
-        font-size: root.size * 0.78;
-        color: #040b0e; horizontal-alignment: center; vertical-alignment: center;
-    }
-    Text {
-        x: -4px; y: -4px; width: parent.width + 8px; height: parent.height + 6px;
-        text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900;
-        font-size: root.size * 0.78;
-        color: root.fg; horizontal-alignment: center; vertical-alignment: center;
-    }
+    // Tight dark cutout halo + oversized Google Sans Flex Black letter breaking past the 4 diagonal edges
+    Text { x: -8.8px; y: -10px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -11.2px; y: -10px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -10px; y: -8.8px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -10px; y: -11.2px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -10px; y: -10px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: root.fg; horizontal-alignment: center; vertical-alignment: center; }
 }
 
 // Unified Hextech button supporting text-only, icon-only, or centered icon + label pair.

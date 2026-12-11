@@ -484,10 +484,10 @@ impl Scene {
                 )?;
                 Ok(fmt)
             };
-            let tier_letter = make_latin(31.5, DWRITE_FONT_WEIGHT_BLACK)?;
+            let tier_letter = make_latin(38., DWRITE_FONT_WEIGHT_BLACK)?;
             tier_letter.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             tier_letter.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let tier_letter_compact = make_latin(19.5, DWRITE_FONT_WEIGHT_BLACK)?;
+            let tier_letter_compact = make_latin(23., DWRITE_FONT_WEIGHT_BLACK)?;
             tier_letter_compact.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             tier_letter_compact.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             let crown_formats = CrownFormats {
@@ -1059,16 +1059,16 @@ impl Surface {
                 cy + radius,
                 &[(0., border_top, 1.), (1., border_bot, 1.)],
             ) {
-                target.DrawGeometry(&outer, &grad, if compact { 1.35 } else { 1.85 }, None);
+                target.DrawGeometry(&outer, &grad, if compact { 1.5 } else { 2.2 }, None);
             } else {
                 self.brush.SetColor(&color(border_top));
-                target.DrawGeometry(&outer, &self.brush, if compact { 1.35 } else { 1.85 }, None);
+                target.DrawGeometry(&outer, &self.brush, if compact { 1.5 } else { 2.2 }, None);
             }
         }
-        if radius >= 10. {
-            if let Ok(inner) = diamond_path(&scene.factory, cx, cy, radius - 3.2) {
-                self.brush.SetColor(&color_a(border_top, 0.28));
-                target.DrawGeometry(&inner, &self.brush, 0.75, None);
+        if radius >= 12. {
+            if let Ok(inner) = diamond_path(&scene.factory, cx, cy, radius - 3.6) {
+                self.brush.SetColor(&color_a(border_top, 0.36));
+                target.DrawGeometry(&inner, &self.brush, 0.85, None);
             }
         }
         let fmt = if compact {
@@ -1076,8 +1076,8 @@ impl Surface {
         } else {
             &scene.crown_formats.tier_letter
         };
-        let box_r = if compact { radius + 7. } else { radius + 12. };
-        let halo = if compact { 1.1 } else { 1.65 };
+        let box_r = if compact { radius + 12. } else { radius + 18. };
+        let halo = if compact { 1.0 } else { 1.35 };
         let diag = halo * 0.72;
         for (ox, oy) in [
             (-halo, 0.),
@@ -1100,7 +1100,7 @@ impl Surface {
                     box_r * 2.,
                 ),
                 0x040b0e,
-                0.92,
+                0.94,
             );
         }
         self.draw_text_fmt(
@@ -1418,15 +1418,15 @@ impl Surface {
                 }
             }
 
-            // Signature Breaking-Out Diamond Tier Crest (S / A / B / C or Skill Key)
+            // Signature Breaking-Out Diamond Tier Crest (crisp r=17.5 metallic diamond + 38px Black letter breaking past diagonal rims)
             let skill = card.id.and_then(fuze_contract::skill_choice::get);
             if let Some(choice_info) = skill {
                 self.draw_diamond_tier(
                     scene,
                     target,
-                    x + 31.,
-                    y + 32.,
-                    13.5,
+                    x + 32.,
+                    y + 31.,
+                    17.5,
                     choice_info.key,
                     0x4df2e4,
                     0x071e20,
@@ -1440,9 +1440,9 @@ impl Surface {
                 self.draw_diamond_tier(
                     scene,
                     target,
-                    x + 31.,
-                    y + 32.,
-                    13.5,
+                    x + 32.,
+                    y + 31.,
+                    17.5,
                     letter,
                     fg,
                     fill,
@@ -1456,9 +1456,9 @@ impl Surface {
                 self.draw_diamond_tier(
                     scene,
                     target,
-                    x + 31.,
-                    y + 32.,
-                    13.5,
+                    x + 32.,
+                    y + 31.,
+                    17.5,
                     letter,
                     if best { GOLD_BRIGHT } else { MUTED },
                     0x0e1b21,
@@ -1477,7 +1477,7 @@ impl Surface {
                     target,
                     &scene.crown_formats.sub_strip,
                     &format!("强化 {} 技能", choice_info.key),
-                    rect(x + 56., y + 14., 128., 22.),
+                    rect(x + 58., y + 14., 126., 22.),
                     CYAN,
                     1.,
                 );
@@ -1485,7 +1485,7 @@ impl Surface {
                     target,
                     &scene.crown_formats.handle_zh,
                     &card.title,
-                    rect(x + 56., y + 34., 128., 18.),
+                    rect(x + 58., y + 34., 126., 18.),
                     TEXT,
                     0.92,
                 );
@@ -1499,7 +1499,7 @@ impl Surface {
                     target,
                     &scene.crown_formats.win_rate,
                     &win_text,
-                    rect(x + 55., y + 10., 84., 28.),
+                    rect(x + 58., y + 10., 84., 28.),
                     win_fg,
                     1.,
                 );
@@ -1524,15 +1524,15 @@ impl Surface {
                         target,
                         &scene.crown_formats.delta,
                         &delta_str,
-                        rect(x + 55. + win_w + 5., y + 17., 56., 18.),
+                        rect(x + 58. + win_w + 5., y + 17., 56., 18.),
                         delta_fg,
                         0.98,
                     );
                 }
                 // Sleek metallic win-rate track + hero-average diamond baseline marker
-                let bar_x = x + 56.;
+                let bar_x = x + 59.;
                 let bar_y = y + 42.;
-                let bar_w = 128.;
+                let bar_w = 125.;
                 self.rounded(target, rect(bar_x, bar_y, bar_w, 3.), 1.5, 0x12262e, None);
                 if let Some(rate) = history.rate.filter(|r| r.value > 0.) {
                     self.rounded(
@@ -1838,7 +1838,7 @@ impl Surface {
                     target,
                     x + 221.,
                     51.,
-                    8.5,
+                    10.5,
                     letter,
                     fg,
                     fill,
