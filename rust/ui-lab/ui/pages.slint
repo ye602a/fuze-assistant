@@ -151,97 +151,242 @@ export component HistoryPage inherits VerticalLayout {
     in property <float> entrance: 1;
     in property <bool> sample: false;
     in-out property <bool> tools-open: false;
-    spacing: 18px;
-    if HostState.running && (root.tools-open || HostState.history-selected >= 0): Panel { height: 68px;
-        Label { x: 21px; y: 17px; width: parent.width - 204px; height: 34px; text: "导入或分享战绩前，请暂停识别。"; wrap: word-wrap; color: Theme.muted; }
-        Action { x: parent.width - 165px; y: 17px; width: 144px; height: 34px; label: "暂停识别"; description: "暂停并管理"; enabled: HostState.connected && !HostState.busy; clicked => { HostState.command("toggle-running"); } }
+    spacing: 14px;
+
+    if HostState.running && (root.tools-open || HostState.history-selected >= 0): Panel {
+        height: 54px;
+        Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: Theme.yellow; }
+        Label { x: 16px; y: 0px; width: parent.width - 156px; height: parent.height; text: "导入或分享前需先暂停识别"; color: Theme.gold-bright; font-size: 12.5px; }
+        Action { x: parent.width - 124px; y: 11px; width: 108px; min-width: 0px; height: 32px; label: "暂停识别"; description: "暂停并管理"; enabled: HostState.connected && !HostState.busy; clicked => { HostState.command("toggle-running"); } }
     }
-    Panel { height: HostState.history-note != "" ? 150px : 106px; entrance: root.entrance;
-        SectionTitle { x: 21px; y: 17px; height: 26px; text: "海克斯大乱斗"; }
-        HorizontalLayout { x: 21px; y: 56px; width: 330px; height: 34px; spacing: 10px;
-            Action { primary: true; busy: HostState.history-busy; label: HostState.history-busy ? "正在读取…" : "刷新战绩"; enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.offline && RecordState.import-count == 0; clicked => { HostState.command("history-refresh"); } }
-            Action { label: "本地缓存"; enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.offline && RecordState.import-count == 0; clicked => { HostState.command("history-cached"); } }
-            if HostState.history-can-more: Action { label: "更多战绩"; enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.offline && RecordState.import-count == 0; clicked => { HostState.command("history-more"); } }
-        }
-        if HostState.history-note != "": Label { x: 21px; y: 102px; width: parent.width - 42px; height: 34px; text: HostState.history-note; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
-    }
-    if RecordState.import-count > 0: Panel { height: 137px;
-        SectionTitle { x: 21px; y: 17px; height: 25px; text: "导入预览 · 已选 " + RecordState.chosen-count + " / " + RecordState.import-count; }
-        Label { x: 21px; y: 49px; width: parent.width - 42px; height: 30px; text: "仅导入预览中选中的记录。确认前再次核对当前账号与区服；取消不写入。"; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
-        HorizontalLayout { x: 21px; y: 88px; width: 310px; height: 34px; spacing: 12px;
-            Action { label: "取消导入"; enabled: !HostState.busy; clicked => { RecordState.action("cancel-import",0); } }
-            Action { label: "确认导入所选"; enabled: !HostState.busy && RecordState.chosen-count > 0; primary: true; clicked => { RecordState.action("confirm-import",0); } }
-        }
-    }
-    HorizontalLayout { height: 36px; spacing: 12px;
-        LineEdit { accessible-label: "筛选英雄"; enabled: !RecordState.busy; text <=> HostState.history-query; placeholder-text: "筛选英雄"; edited(value) => { HostState.history-filter(value, HostState.history-result); } }
-        ComboBox { accessible-label: "战绩结果"; enabled: !RecordState.busy; width: 130px; model: ["全部结果", "胜利", "失败", "重开"]; current-index <=> HostState.history-result; selected(value) => { HostState.history-filter(HostState.history-query, self.current-index); } }
-    }
-    if HostState.history.length == 0: Label { text: HostState.history-query != "" || HostState.history-result != 0 ? "调整筛选条件以查看战绩。" : HostState.offline ? "连接客户端后刷新战绩，或打开本地缓存。" : "刷新战绩，或打开本地缓存。"; height: 52px; wrap: word-wrap; color: Theme.muted; }
-    for match[index] in HostState.history: Panel {
-        height: (RecordState.import-count > 0 ? 154px : 118px) + (HostState.history-selected == index ? 196px + RecordLayout.content-height + (RecordLayout.content-height > 0px ? 12px : 0px) : 0px);
-        Rectangle { x: 0px; y: 14px; width: 3px; height: 50px; border-radius: 1.5px; background: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.muted; }
-        Rectangle { x: 21px; y: 18px; width: 46px; height: 46px; background: Theme.background; border-width: 1px; border-color: Theme.stroke; border-radius: 4px;
-            Image { source: match.icon; image-fit: contain; }
-        }
-        Label { x: 81px; y: 17px; width: parent.width - 380px; height: 28px; text: match.title; font-size: 16px; font-weight: 700; }
-        Label { x: 81px; y: 49px; width: parent.width - 380px; height: 22px; text: match.duration; color: Theme.muted; font-size: 12px; }
-        Rectangle { x: parent.width - 272px; y: 20px; width: 70px; height: 28px; border-radius: 6px; background: match.won ? #0f2922 : match.result == "失败" ? #2e161d : #1a2230;
-            Label { width: parent.width; height: parent.height; text: match.result; color: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.muted; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-        }
-        Label { x: parent.width - 184px; y: 15px; width: 163px; height: 32px; text: match.kda; font-size: 22px; font-weight: 700; horizontal-alignment: right; }
-        Label { x: parent.width - 184px; y: 49px; width: 163px; height: 20px; text: "击杀 / 死亡 / 助攻"; font-size: 11px; color: Theme.muted; horizontal-alignment: right; }
-        Label { x: 21px; y: 83px; width: parent.width - 180px; height: 22px; text: match.date; color: Theme.muted; font-size: 12px; }
-        Action { x: parent.width - 135px; y: 77px; width: 114px; height: 28px; enabled: !RecordState.busy; label: HostState.history-selected == index ? "收起详情" : "查看详情"; clicked => { RecordState.action("select",index); } }
-        if RecordState.import-count > 0: Action { x: 21px; y: 116px; width: 126px; height: 28px; label: match.chosen ? "已选 · 取消" : "选择导入"; primary: match.chosen; enabled: !HostState.busy; clicked => { RecordState.action("choose",index); } }
-        if HostState.history-selected == index: Rectangle { y: RecordState.import-count > 0 ? 158px : 122px; height: 188px;
-            Rectangle { x: 21px; y: 0px; width: parent.width - 42px; height: 1px; background: Theme.stroke; opacity: 0.55; }
-            HorizontalLayout { x: 21px; y: 12px; height: 38px; width: 6 * 42px; spacing: 4px;
-                for icon in match.items: Image { source: icon; width: 38px; height: 38px; image-fit: contain; }
+
+    // Unified single-row Hextech Toolbar (Search + Outcome Filter | Refresh + Cache + More + Manage)
+    Panel {
+        height: HostState.history-note != "" ? 92px : 58px;
+        entrance: root.entrance;
+        HorizontalLayout {
+            x: 14px; y: 13px; width: min(352px, max(220px, parent.width - 420px)); height: 32px; spacing: 8px;
+            LineEdit {
+                accessible-label: "筛选英雄"; enabled: !RecordState.busy;
+                text <=> HostState.history-query; placeholder-text: "搜索英雄…";
+                edited(value) => { HostState.history-filter(value, HostState.history-result); }
             }
-            HorizontalLayout { x: parent.width - 205px; y: 12px; height: 38px; width: 184px; spacing: 4px;
-                for icon in match.augments: Image { source: icon; width: 38px; height: 38px; image-fit: contain; }
-            }
-            if match.detail != "": Label { x: 21px; y: 58px; width: parent.width - 42px; height: 82px; wrap: word-wrap; text: match.detail; color: Theme.muted; font-size: 12px; }
-            if RecordState.import-count == 0: HorizontalLayout { x: 21px; y: 148px; width: 370px; height: 34px; spacing: 12px;
-                Action { label: "匿名分享预览"; enabled: !HostState.busy && !HostState.running; clicked => { RecordState.action("share",index); } }
-                Action { label: "导入本场观察"; enabled: !HostState.busy && !HostState.running && !HostState.offline; clicked => { RecordState.action("import-journal",index); } }
+            ComboBox {
+                accessible-label: "战绩结果"; enabled: !RecordState.busy; width: 106px;
+                model: ["全部", "胜利", "失败", "重开"];
+                current-index <=> HostState.history-result;
+                selected(value) => { HostState.history-filter(HostState.history-query, self.current-index); }
             }
         }
-        if HostState.history-selected == index && RecordLayout.content-height > 0px: RecordDetails {
-            x: 21px; y: (RecordState.import-count > 0 ? 154px : 118px) + 196px; width: parent.width - 42px;
+        HorizontalLayout {
+            x: parent.width - (HostState.history-can-more ? 404px : 326px);
+            y: 13px;
+            width: HostState.history-can-more ? 390px : 312px;
+            height: 32px; spacing: 8px;
+            Action {
+                min-width: 0px; height: 32px; primary: true; has-icon: true;
+                icon: @image-url("assets/refresh.svg"); busy: HostState.history-busy;
+                label: HostState.history-busy ? "读取中" : "刷新战绩";
+                enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.offline && RecordState.import-count == 0;
+                clicked => { HostState.command("history-refresh"); }
+            }
+            Action {
+                min-width: 0px; height: 32px; has-icon: true;
+                icon: @image-url("assets/folder.svg"); label: "本地缓存";
+                enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.offline && RecordState.import-count == 0;
+                clicked => { HostState.command("history-cached"); }
+            }
+            if HostState.history-can-more: Action {
+                width: 70px; height: 32px; label: "更多";
+                enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.offline && RecordState.import-count == 0;
+                clicked => { HostState.command("history-more"); }
+            }
+            Action {
+                min-width: 0px; height: 32px; has-icon: true;
+                icon: @image-url("assets/settings.svg");
+                selected: root.tools-open;
+                label: root.tools-open ? "收起管理" : "战绩管理";
+                clicked => { root.tools-open = !root.tools-open; }
+            }
+        }
+        if HostState.history-note != "": Label {
+            x: 14px; y: 56px; width: parent.width - 28px; height: 24px;
+            text: HostState.history-note; color: Theme.muted; font-size: 11.5px;
         }
     }
-    if HostState.history.length > 0 && HostState.history-pages > 1: HorizontalLayout { height: 36px; spacing: 12px;
-        Action { label: "上一页"; enabled: !RecordState.busy && HostState.history-page > 0; clicked => { HostState.history-turn(-1); } }
-        Label { text: (HostState.history-page + 1) + " / " + HostState.history-pages; horizontal-alignment: center; color: Theme.muted; }
-        Action { label: "下一页"; enabled: !RecordState.busy && HostState.history-page + 1 < HostState.history-pages; clicked => { HostState.history-turn(1); } }
-    }
-    Action { label: root.tools-open ? "收起战绩管理" : "战绩管理"; clicked => { root.tools-open = !root.tools-open; } }
-    if root.tools-open: VerticalLayout { spacing: 12px;
-        Action { height: 34px; label: "选择旧战绩并预览"; enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.running && !HostState.offline; clicked => { RecordState.action("import-history",0); } }
-        Action { label: RecordState.unbound-open ? "收起未绑定本地观察" : "查看未绑定本地观察"; clicked => { RecordState.unbound-action("open", RecordState.unbound-open ? 0 : 1); } }
-        if RecordState.unbound-open: VerticalLayout { spacing: 10px;
-            Label { height: 60px; text: RecordState.unbound-note; wrap: word-wrap; color: Theme.muted; }
-            if RecordState.unbound-names != "": Label { height: 42px; text: RecordState.unbound-names; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
-            for row[index] in RecordState.unbound: Panel { height: RecordState.unbound-selected == index ? (RecordState.unbound-pages > 1 ? 190px : 146px) + RecordState.unbound-events.length * 150px : 126px;
-                SectionTitle { x: 21px; y: 12px; width: parent.width - 42px; height: 28px; text: row.title; font-size: 13px; }
-                Label { x: 21px; y: 47px; width: parent.width - 42px; height: 25px; text: row.hint; color: Theme.muted; font-size: 12px; }
-                Action { x: 21px; y: 81px; width: 150px; height: 32px; label: RecordState.unbound-selected == index ? "收起完整事件" : "查看完整事件"; clicked => { RecordState.unbound-action("select", index); } }
-                if RecordState.unbound-selected == index: VerticalLayout { x: 21px; y: 136px; width: parent.width - 42px; spacing: 10px;
-                    if RecordState.unbound-pages > 1: HorizontalLayout { height: 34px; spacing: 12px;
-                        Action { label: "上一页"; enabled: RecordState.unbound-page > 0; clicked => { RecordState.unbound-action("page", -1); } }
-                        Label { text: "第 " + (RecordState.unbound-page + 1) + " / " + RecordState.unbound-pages + " 页"; horizontal-alignment: center; }
-                        Action { label: "下一页"; enabled: RecordState.unbound-page + 1 < RecordState.unbound-pages; clicked => { RecordState.unbound-action("page", 1); } }
-                    }
-                    for event in RecordState.unbound-events: Rectangle { height: 140px; background: Theme.background;
-                        Label { x: 12px; y: 8px; width: parent.width - 24px; height: 24px; text: event.title; color: Theme.gold; font-size: 12px; }
-                        Label { x: 12px; y: 37px; width: parent.width - 24px; height: 67px; text: event.cards; wrap: word-wrap; font-size: 12px; }
-                        Label { x: 12px; y: 109px; width: parent.width - 24px; height: 24px; text: event.hint; color: Theme.muted; font-size: 12px; }
+
+    // Compact Management Drawer
+    if root.tools-open: Panel {
+        height: tools-box.preferred-height + 32px;
+        tools-box := VerticalLayout {
+            x: 16px; y: 16px; width: parent.width - 32px; height: self.preferred-height; spacing: 12px;
+            HorizontalLayout {
+                height: 32px; spacing: 10px; alignment: start;
+                Action {
+                    width: 148px; height: 32px; has-icon: true; icon: @image-url("assets/folder.svg");
+                    label: "导入旧战绩";
+                    enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.running && !HostState.offline;
+                    clicked => { RecordState.action("import-history", 0); }
+                }
+                Action {
+                    width: 158px; height: 32px; selected: RecordState.unbound-open;
+                    label: RecordState.unbound-open ? "收起未绑定观察" : "未绑定本地观察";
+                    clicked => { RecordState.unbound-action("open", RecordState.unbound-open ? 0 : 1); }
+                }
+            }
+            if RecordState.unbound-open: VerticalLayout {
+                spacing: 10px;
+                Label { height: max(22px, self.preferred-height); text: RecordState.unbound-note; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
+                if RecordState.unbound-names != "": Label { height: max(20px, self.preferred-height); text: RecordState.unbound-names; wrap: word-wrap; color: Theme.muted; font-size: 11.5px; }
+                for row[index] in RecordState.unbound: Rectangle {
+                    height: RecordState.unbound-selected == index ? (RecordState.unbound-pages > 1 ? 174px : 134px) + RecordState.unbound-events.length * 136px : 108px;
+                    background: #0d1522; border-width: 1px; border-color: Theme.gold-deep; border-radius: 3px;
+                    SectionTitle { x: 16px; y: 12px; width: parent.width - 32px; font-size: 13px; text: row.title; }
+                    Label { x: 16px; y: 40px; width: parent.width - 32px; height: 20px; text: row.hint; color: Theme.muted; font-size: 11.5px; }
+                    Action { x: 16px; y: 66px; width: 126px; min-width: 0px; height: 30px; label: RecordState.unbound-selected == index ? "收起事件" : "查看完整事件"; clicked => { RecordState.unbound-action("select", index); } }
+                    if RecordState.unbound-selected == index: VerticalLayout {
+                        x: 16px; y: 106px; width: parent.width - 32px; spacing: 8px;
+                        if RecordState.unbound-pages > 1: HorizontalLayout {
+                            height: 30px; spacing: 10px;
+                            Action { label: "上一页"; enabled: RecordState.unbound-page > 0; clicked => { RecordState.unbound-action("page", -1); } }
+                            Label { text: (RecordState.unbound-page + 1) + " / " + RecordState.unbound-pages; horizontal-alignment: center; color: Theme.muted; font-size: 11.5px; }
+                            Action { label: "下一页"; enabled: RecordState.unbound-page + 1 < RecordState.unbound-pages; clicked => { RecordState.unbound-action("page", 1); } }
+                        }
+                        for event in RecordState.unbound-events: Rectangle {
+                            height: 126px; background: #0a1019; border-width: 1px; border-color: #243347; border-radius: 2px;
+                            Label { x: 12px; y: 8px; width: parent.width - 24px; height: 20px; text: event.title; color: Theme.gold; font-size: 12px; font-weight: 600; }
+                            Label { x: 12px; y: 32px; height: 60px; width: parent.width - 24px; text: event.cards; wrap: word-wrap; font-size: 12px; color: Theme.ivory; }
+                            Label { x: 12px; y: 96px; width: parent.width - 24px; height: 20px; text: event.hint; color: Theme.muted; font-size: 11px; }
+                        }
                     }
                 }
             }
         }
+    }
+
+    if RecordState.import-count > 0: Panel {
+        height: 124px;
+        Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: Theme.blue; }
+        SectionTitle { x: 18px; y: 14px; text: "导入预览 · 已选 " + RecordState.chosen-count + " / " + RecordState.import-count; }
+        Label { x: 18px; y: 44px; width: parent.width - 36px; height: 24px; text: "仅写入勾选记录，取消不修改本地数据。"; color: Theme.muted; font-size: 12px; }
+        HorizontalLayout {
+            x: 18px; y: 78px; width: 280px; height: 32px; spacing: 10px;
+            Action { label: "取消导入"; enabled: !HostState.busy; clicked => { RecordState.action("cancel-import", 0); } }
+            Action { label: "确认导入"; enabled: !HostState.busy && RecordState.chosen-count > 0; primary: true; clicked => { RecordState.action("confirm-import", 0); } }
+        }
+    }
+
+    // Calm, Centered Empty State Panel
+    if HostState.history.length == 0: Panel {
+        height: 290px;
+        entrance: root.entrance; entrance-group: 1;
+        Rectangle {
+            x: (parent.width - 58px) / 2; y: 52px; width: 58px; height: 58px; border-radius: 29px;
+            background: #0d1522; border-width: 1.5px; border-color: Theme.gold-dim;
+            Image { x: 16px; y: 16px; width: 26px; height: 26px; source: @image-url("assets/history.svg"); colorize: Theme.gold; image-fit: contain; }
+        }
+        Label {
+            x: 24px; y: 126px; width: parent.width - 48px; height: 26px;
+            text: HostState.history-query != "" || HostState.history-result != 0 ? "无匹配对局记录" : "暂无海克斯大乱斗战绩";
+            color: Theme.gold-bright; font-size: 16px; font-weight: 700; horizontal-alignment: center;
+        }
+        Label {
+            x: 24px; y: 158px; width: parent.width - 48px; height: 22px;
+            text: HostState.history-query != "" || HostState.history-result != 0
+                ? "清空关键词或切换胜负筛选查看全部战绩"
+                : "连接客户端后点击「刷新战绩」，或读取本地缓存记录";
+            color: Theme.muted; font-size: 12px; horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            x: (parent.width - 236px) / 2; y: 204px; width: 236px; height: 34px; spacing: 12px;
+            Action {
+                min-width: 0px; height: 34px; primary: true; has-icon: true;
+                icon: @image-url("assets/refresh.svg"); label: "刷新战绩";
+                enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.offline;
+                clicked => { HostState.command("history-refresh"); }
+            }
+            Action {
+                min-width: 0px; height: 34px; has-icon: true;
+                icon: @image-url("assets/folder.svg"); label: "本地缓存";
+                enabled: HostState.connected && !HostState.busy && !HostState.history-busy && !HostState.offline;
+                clicked => { HostState.command("history-cached"); }
+            }
+        }
+    }
+
+    // Match Ledger Cards
+    for match[index] in HostState.history: Panel {
+        height: (RecordState.import-count > 0 ? 132px : 96px) + (HostState.history-selected == index ? 186px + RecordLayout.content-height + (RecordLayout.content-height > 0px ? 12px : 0px) : 0px);
+        Rectangle {
+            x: 1px; y: 1px; width: parent.width - 2px; height: 94px;
+            background: match.won ? @linear-gradient(90deg, #2bb6731a 0%, #10192600 55%)
+                : match.result == "失败" ? @linear-gradient(90deg, #e840571a 0%, #10192600 55%)
+                : transparent;
+        }
+        Rectangle { x: 0px; y: 0px; width: 3px; height: 96px; background: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.muted; }
+        Rectangle {
+            x: 18px; y: 23px; width: 50px; height: 50px; background: #0a1019;
+            border-width: 1.5px; border-color: match.won ? Theme.gold : Theme.gold-deep; border-radius: 3px; clip: true;
+            Image { x: 1px; y: 1px; width: 48px; height: 48px; source: match.icon; image-fit: cover; }
+        }
+        Label { x: 82px; y: 22px; width: parent.width - 420px; height: 24px; text: match.title; color: Theme.gold-bright; font-size: 16px; font-weight: 700; }
+        Label { x: 82px; y: 50px; width: parent.width - 420px; height: 20px; text: match.duration + " · " + match.date; color: Theme.muted; font-size: 11.5px; }
+
+        Rectangle {
+            x: parent.width - 318px; y: 34px; width: 62px; height: 26px; border-radius: 2px;
+            background: match.won ? #0e2d22 : match.result == "失败" ? #31141c : #17202e;
+            border-width: 1px; border-color: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.stroke;
+            Label { width: parent.width; height: parent.height; text: match.result; color: match.won ? Theme.green : match.result == "失败" ? Theme.red : Theme.muted; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
+        }
+        Label { x: parent.width - 246px; y: 21px; width: 126px; height: 28px; text: match.kda; color: Theme.gold-bright; font-size: 20px; font-weight: 700; horizontal-alignment: right; }
+        Label { x: parent.width - 246px; y: 52px; width: 126px; height: 16px; text: "K / D / A"; font-size: 10.5px; letter-spacing: 0.8px; color: Theme.muted; horizontal-alignment: right; }
+
+        Action {
+            x: parent.width - 104px; y: 32px; width: 88px; min-width: 0px; height: 30px;
+            enabled: !RecordState.busy; selected: HostState.history-selected == index;
+            label: HostState.history-selected == index ? "收起" : "详情";
+            clicked => { RecordState.action("select", index); }
+        }
+        if RecordState.import-count > 0: Action {
+            x: 18px; y: 92px; width: 116px; min-width: 0px; height: 28px;
+            label: match.chosen ? "已勾选 · 取消" : "勾选导入"; primary: match.chosen; enabled: !RecordState.busy;
+            clicked => { RecordState.action("choose", index); }
+        }
+
+        if HostState.history-selected == index: Rectangle {
+            y: RecordState.import-count > 0 ? 132px : 96px; height: 184px;
+            Rectangle { x: 18px; y: 0px; width: parent.width - 36px; height: 1px; background: Theme.gold-deep; }
+            HorizontalLayout {
+                x: 18px; y: 14px; height: 38px; width: 6 * 42px; spacing: 4px;
+                for icon in match.items: Rectangle {
+                    width: 38px; height: 38px; background: #0a1019; border-width: 1px; border-color: Theme.gold-deep; border-radius: 2px; clip: true;
+                    Image { x: 1px; y: 1px; width: 36px; height: 36px; source: icon; image-fit: contain; }
+                }
+            }
+            HorizontalLayout {
+                x: parent.width - 196px; y: 14px; height: 38px; width: 178px; spacing: 6px;
+                for icon in match.augments: Rectangle {
+                    width: 38px; height: 38px; background: #0a1019; border-width: 1px; border-color: Theme.gold-dim; border-radius: 19px; clip: true;
+                    Image { x: 2px; y: 2px; width: 34px; height: 34px; source: icon; image-fit: contain; }
+                }
+            }
+            if match.detail != "": Label { x: 18px; y: 62px; width: parent.width - 36px; height: 70px; wrap: word-wrap; text: match.detail; color: Theme.muted; font-size: 12px; }
+            if RecordState.import-count == 0: HorizontalLayout {
+                x: 18px; y: 138px; width: 290px; height: 32px; spacing: 10px;
+                Action { min-width: 0px; height: 32px; label: "匿名分享图"; enabled: !HostState.busy && !HostState.running; clicked => { RecordState.action("share", index); } }
+                Action { min-width: 0px; height: 32px; label: "导入本场观察"; enabled: !HostState.busy && !HostState.running && !HostState.offline; clicked => { RecordState.action("import-journal", index); } }
+            }
+        }
+        if HostState.history-selected == index && RecordLayout.content-height > 0px: RecordDetails {
+            x: 18px; y: (RecordState.import-count > 0 ? 132px : 96px) + 186px; width: parent.width - 36px;
+        }
+    }
+
+    if HostState.history.length > 0 && HostState.history-pages > 1: HorizontalLayout {
+        height: 32px; spacing: 12px;
+        Action { label: "上一页"; enabled: !RecordState.busy && HostState.history-page > 0; clicked => { HostState.history-turn(-1); } }
+        Label { text: (HostState.history-page + 1) + " / " + HostState.history-pages; horizontal-alignment: center; color: Theme.muted; font-size: 12px; }
+        Action { label: "下一页"; enabled: !RecordState.busy && HostState.history-page + 1 < HostState.history-pages; clicked => { HostState.history-turn(1); } }
     }
     if RecordState.journal-preview: RecordDetails { }
 }
