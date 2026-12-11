@@ -336,12 +336,12 @@ export component Workbench inherits Window {
         content := Rectangle {
             x: root.rail-width; y: root.titlebar-height;
             width: root.width - self.x;
-            height: root.height - root.titlebar-height - (root.feedback != "" ? 62px : 12px);
+            height: root.height - root.titlebar-height - 12px;
 
             scroll := Flickable {
                 x: 0px; y: 0px; width: parent.width; height: parent.height;
                 viewport-width: self.width;
-                viewport-height: max(self.height, body.height + 24px);
+                viewport-height: max(self.height, body.height + 64px);
 
                 body := VerticalLayout {
                     height: self.preferred-height;

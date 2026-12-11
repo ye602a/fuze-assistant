@@ -152,8 +152,8 @@ fn target(ui: &impl Surface, label: &str) -> Result<(f32, f32)> {
             .ok_or_else(|| format!("control-not-found:{label}"))?;
         let (x, y) = point(&item);
         let fixed = matches!(label, "最小化窗口" | "关闭窗口" | "关闭英雄详情")
-            || (label.starts_with("导入路线 ") && label.ends_with(" 到游戏商店"))
-            || label == "正在配置装备方案…"
+            || label.starts_with("一键导入方案 ")
+            || label == "正在导入…"
             || matches!(label, "关闭操作反馈" | "局内资料 · 只读参考");
         if (45. ..ui.bottom() - 6.).contains(&y) || (fixed && y >= 0. && y < h) {
             if !item.is_visible() {
@@ -305,6 +305,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     let r = ui.global::<RecordState>();
     let d = ui.global::<DiagnosticState>();
     s.set_connected(true);
+    s.set_can_show_reference(true);
     s.set_offline(false);
     s.set_running(false);
     ui.set_paused(true);
@@ -335,7 +336,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
             })
             .collect(),
     ));
-    for (label, page) in [("战绩查询", 1), ("偏好设置", 2), ("对局助手", 0)] {
+    for (label, page) in [("战绩复盘", 1), ("偏好设置", 2), ("工作台", 0)] {
         a.click(ui, label, None);
         a.check(label, ui.get_page() == page, "page changed via hit test");
     }
@@ -345,7 +346,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     click_at(ui.window(), 300., 20.);
     let dragged = a.events.borrow().last().is_some_and(|v| v == "shell:drag");
     a.check("主窗口拖动入口", dragged, "callback only; no OS drag");
-    for (label, value) in [("继续识别", true), ("暂停识别", false)] {
+    for (label, value) in [("启动识别", true), ("暂停识别", false)] {
         ui.set_paused(value);
         a.click(ui, label, Some("host:toggle-running"));
     }
@@ -397,11 +398,11 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     a.click(ui, "本地缓存", Some("host:history-cached"));
     a.check(
         "更多战绩入口按需显示",
-        target(ui, "更多战绩").is_err(),
+        target(ui, "更多").is_err(),
         "no unavailable pagination action",
     );
     s.set_history_busy(true);
-    a.disabled(ui, "正在读取…");
+    a.disabled(ui, "读取中");
     a.disabled(ui, "本地缓存");
     ui.set_history_tools_open(true);
     a.click(ui, "暂停并管理", Some("host:toggle-running"));
@@ -415,35 +416,13 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
         !ui.get_runtime_open(),
         "normal overview stays compact",
     );
-    a.click(ui, "查看运行详情", None);
+    a.click(ui, "开销", None);
     a.check(
         "展开运行详情",
         ui.get_runtime_open(),
         "details revealed via hit test",
     );
-    for label in ["等级调度 · 等待对局", "数据来源与版本"] {
-        a.click(ui, label, None);
-        a.check(
-            label,
-            if label.starts_with("等级") {
-                ui.get_level_open()
-            } else {
-                ui.get_sources_open()
-            },
-            "expanded",
-        );
-        a.click(ui, label, None);
-        a.check(
-            label,
-            if label.starts_with("等级") {
-                !ui.get_level_open()
-            } else {
-                !ui.get_sources_open()
-            },
-            "collapsed",
-        );
-    }
-    a.click(ui, "收起运行详情", None);
+    a.click(ui, "日志", None);
     a.check(
         "收起运行详情结果",
         !ui.get_runtime_open(),
@@ -504,6 +483,16 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     a.click(ui, "选择旧设置并预览", Some("record:import-settings:0"));
     a.click(ui, "检查数据更新", Some("host:data-update"));
     a.click(ui, "常用设置", None);
+    a.check(
+        "进阶选项默认收起",
+        target(ui, "识别后端").is_err(),
+        "advanced engine and directory controls collapsed",
+    );
+    a.click(
+        ui,
+        "进阶与兼容选项（识别引擎 · 客户端目录 · 缓存策略）",
+        None,
+    );
     for (key, title) in prefs {
         a.click(ui, title, Some(&format!("pref:{key}:false")));
     }
@@ -517,7 +506,6 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
             format!("index={index}; {ev:?}"),
         );
     }
-    a.click(ui, "手动指定目录", None);
     s.set_directory("".into());
     type_text(ui, "客户端目录", "fixture-client")?;
     a.check(
@@ -527,8 +515,8 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     );
     a.click(ui, "保存目录", Some("directory:fixture-client"));
     a.click(ui, "恢复自动连接", Some("directory:"));
-    a.click(ui, "收起手动目录", None);
-    a.click(ui, "重新打开局内资料", Some("host:show-reference"));
+    a.click(ui, "收起进阶与兼容选项", None);
+    a.click(ui, "重开局内资料", Some("host:show-reference"));
     a.click(ui, "帮助与反馈", None);
     a.click(ui, "查看最近状态", None);
     a.check(
@@ -551,6 +539,11 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
         "公开反馈默认收起",
         target(ui, "配置上传令牌").is_err(),
         "advanced feedback controls hidden",
+    );
+    a.click(
+        ui,
+        "开发者调试与问题上报（识别截图录制 · GitHub 诊断上传）",
+        None,
     );
     a.click(ui, "展开公开诊断反馈", None);
     d.set_upload_ready(true);
@@ -602,6 +595,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     a.disabled(ui, "补传最近对局");
     s.set_running(false);
     a.click(ui, "收起公开诊断反馈", None);
+    a.click(ui, "收起开发者调试与问题上报", None);
     a.click(ui, "数据与更新", None);
     for kind in ["clean", "available"] {
         m.set_confirmation(kind.into());
@@ -624,7 +618,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
         let ev = a.events.borrow().clone();
         a.check("维护弹窗 Escape", ev == ["maintenance:cancel"], kind);
         let page = ui.get_page();
-        click_at(ui.window(), 90., 210.);
+        click_at(ui.window(), 34., 186.);
         a.check("维护弹窗阻止穿透", ui.get_page() == page, kind);
         m.set_confirmation("".into());
     }
@@ -678,7 +672,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     for (label, cmd) in [
         ("刷新战绩", "history-refresh"),
         ("本地缓存", "history-cached"),
-        ("更多战绩", "history-more"),
+        ("更多", "history-more"),
     ] {
         s.set_history_can_more(true);
         a.click(ui, label, Some(&format!("host:{cmd}")));
@@ -694,10 +688,10 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
         ui.get_history_tools_open(),
         "management controls revealed via hit test",
     );
-    a.click(ui, "选择旧战绩并预览", Some("record:import-history:0"));
+    a.click(ui, "导入旧战绩", Some("record:import-history:0"));
     let history_fixture = s.get_history();
     s.set_history(Default::default());
-    a.click(ui, "查看未绑定本地观察", Some("unbound:open:1"));
+    a.click(ui, "未绑定本地观察", Some("unbound:open:1"));
     r.set_unbound_open(true);
     r.set_unbound(model(vec![crate::ObservationRow {
         title: "测试观察".into(),
@@ -709,20 +703,20 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     r.set_unbound_page(1);
     a.click(ui, "上一页", Some("unbound:page:-1"));
     a.click(ui, "下一页", Some("unbound:page:1"));
-    a.click(ui, "收起完整事件", Some("unbound:select:0"));
-    a.click(ui, "收起未绑定本地观察", Some("unbound:open:0"));
+    a.click(ui, "收起事件", Some("unbound:select:0"));
+    a.click(ui, "收起未绑定观察", Some("unbound:open:0"));
     r.set_unbound_open(false);
-    a.click(ui, "收起战绩管理", None);
+    a.click(ui, "收起管理", None);
     a.check(
         "收起战绩管理结果",
         !ui.get_history_tools_open(),
         "management controls collapsed",
     );
     s.set_history(history_fixture);
-    a.click(ui, "查看详情", Some("record:select:0"));
+    a.click(ui, "详情", Some("record:select:0"));
     s.set_history_selected(0);
-    a.click(ui, "收起详情", Some("record:select:0"));
-    a.click(ui, "匿名分享预览", Some("record:share:0"));
+    a.click(ui, "收起", Some("record:select:0"));
+    a.click(ui, "匿名分享图", Some("record:share:0"));
     a.click(ui, "导入本场观察", Some("record:import-journal:0"));
     r.set_observations(model(vec![crate::ObservationRow {
         title: "观察 1 · 等级 3".into(),
@@ -734,7 +728,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     a.click(ui, "上一组", Some("record:observation-page:-1"));
     a.click(ui, "下一组", Some("record:observation-page:1"));
     r.set_share_ready(true);
-    a.click(ui, "保存图片 / JSON", Some("record:save:0"));
+    a.click(ui, "保存文件", Some("record:save:0"));
     a.click(ui, "复制图片", Some("record:copy:0"));
     r.set_share_ready(false);
     s.set_history_selected(-1);
@@ -744,9 +738,9 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     a.click(ui, "下一页", Some("page:1"));
     r.set_import_count(1);
     r.set_chosen_count(1);
-    a.click(ui, "选择导入", Some("record:choose:0"));
+    a.click(ui, "勾选导入", Some("record:choose:0"));
     a.click(ui, "取消导入", Some("record:cancel-import:0"));
-    a.click(ui, "确认导入所选", Some("record:confirm-import:0"));
+    a.click(ui, "确认导入", Some("record:confirm-import:0"));
     r.set_import_count(0);
     for kind in ["settings", "journal", "history"] {
         r.set_confirmation(kind.into());
@@ -762,7 +756,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     a.click(ui, "取消", None);
     a.check("退出确认取消", !ui.get_quit_open(), "dialog closed");
     ui.set_quit_open(true);
-    a.click(ui, "退出软件", Some("shell:quit"));
+    a.click(ui, "退出", Some("shell:quit"));
     ui.set_quit_open(false);
     ui.set_quit_open(true);
     let _ = ui.window().take_snapshot()?;
@@ -774,6 +768,13 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     );
     ui.set_page(2);
     ui.set_settings_section(0);
+    ui.set_scroll_y(0.);
+    // Expand the advanced drawer so the settings viewport exceeds the tall 860px window height.
+    a.click(
+        ui,
+        "进阶与兼容选项（识别引擎 · 客户端目录 · 缓存策略）",
+        None,
+    );
     ui.set_scroll_y(0.);
     // A real tab click settles its scroll reset before a later wheel event.
     i_slint_core::properties::ChangeTracker::run_change_handlers();
@@ -922,8 +923,8 @@ fn champion(a: &mut Audit, ui: &ChampionWindow) -> Result<()> {
         );
         a.click(
             ui,
-            &format!("导入路线 {} 到游戏商店", i + 1),
-            Some("player:prepare-items:0"),
+            &format!("一键导入方案 {}", i + 1),
+            Some("player:quick-items:0"),
         );
     }
     a.click(ui, "海克斯", None);
@@ -935,12 +936,8 @@ fn champion(a: &mut Audit, ui: &ChampionWindow) -> Result<()> {
         "own component Unicode events",
     );
     ui.set_augment_query("".into());
-    for (i, title) in ["全部", "白银", "黄金", "棱彩"].iter().enumerate() {
-        a.click(
-            ui,
-            title,
-            Some(&format!("augment-filter::{}", i as i32 - 1)),
-        );
+    for (rarity, title) in [(0, "白银"), (1, "黄金"), (2, "棱彩"), (-1, "全部")] {
+        a.click_once(ui, title, Some(&format!("augment-filter::{rarity}")));
     }
     a.click(ui, "查看测试符文的说明", None);
     a.check(
@@ -1006,7 +1003,7 @@ fn champion(a: &mut Audit, ui: &ChampionWindow) -> Result<()> {
     ui.set_action_notice("".into());
     let augment_fixture = ui.get_augments();
     ui.set_augments(Default::default());
-    a.click(ui, "棱彩", Some("augment-filter::2"));
+    a.click_once(ui, "棱彩", Some("augment-filter::2"));
     let pixels = ui.window().take_snapshot()?;
     let position = |label: &str| {
         items(ui)
@@ -1038,22 +1035,22 @@ fn champion(a: &mut Audit, ui: &ChampionWindow) -> Result<()> {
     for i in 0..2 {
         a.click(
             ui,
-            &format!(
-                "在默认浏览器打开攻略：测试攻略{}",
-                if i == 0 { "一" } else { "二" }
-            ),
+            &format!("打开攻略：测试攻略{}", if i == 0 { "一" } else { "二" }),
             Some(&format!("player:guide:{i}")),
         );
     }
-    a.click(ui, "查看分阶段胜率参考", Some("stage:false"));
-    for (i, label) in ["整体", "第 1 次", "第 2 次", "第 3 次", "第 4 次"]
-        .iter()
-        .enumerate()
-    {
-        a.click(ui, label, Some(&format!("stage-select:{i}")));
+    a.click(ui, "分阶段胜率参考", Some("stage:false"));
+    for (i, label) in [
+        (1, "第 1 次"),
+        (2, "第 2 次"),
+        (3, "第 3 次"),
+        (4, "第 4 次"),
+        (0, "整体"),
+    ] {
+        a.click_once(ui, label, Some(&format!("stage-select:{i}")));
     }
-    a.click(ui, "刷新公开统计", Some("stage:true"));
-    a.click(ui, "收起分阶段胜率参考", Some("stage-reset"));
+    a.click(ui, "刷新分阶段统计", Some("stage:true"));
+    a.click(ui, "收起分阶段胜率", Some("stage-reset"));
     a.check(
         "阶段参考收起",
         !ui.get_stage_open(),
@@ -1072,14 +1069,14 @@ fn champion(a: &mut Audit, ui: &ChampionWindow) -> Result<()> {
         "keyboard cancel and clear route",
     );
     a.click(ui, "出装", None);
-    let import_label = "导入路线 4 到游戏商店";
-    a.click(ui, import_label, Some("player:prepare-items:0"));
+    let import_label = "一键导入方案 4";
+    a.click(ui, import_label, Some("player:quick-items:0"));
     ui.set_action_busy(true);
-    a.disabled(ui, "正在配置装备方案…");
+    a.disabled(ui, "正在导入…");
     ui.set_action_busy(false);
     ui.set_item_confirm(true);
     a.click(ui, "取消", Some("player:cancel:0"));
-    a.click(ui, "确认配置", Some("player:confirm-items:0"));
+    a.click(ui, "确认导入", Some("player:confirm-items:0"));
     ui.set_item_confirm(false);
     ui.set_item_confirm(true);
     let _ = ui.window().take_snapshot()?;
@@ -1120,7 +1117,7 @@ fn champion(a: &mut Audit, ui: &ChampionWindow) -> Result<()> {
         "missing data cannot dispatch equipment configuration",
     );
     ui.set_item_count(4);
-    a.click(ui, import_label, Some("player:prepare-items:0"));
+    a.click(ui, import_label, Some("player:quick-items:0"));
     a.click(ui, "关闭英雄详情", Some("champion:close"));
     Ok(())
 }
