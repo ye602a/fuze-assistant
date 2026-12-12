@@ -145,12 +145,17 @@ impl Service {
 }
 
 fn run_icons(shared: Arc<(Mutex<State>, Condvar)>, offline: bool) {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
     let (lock, wake) = &*shared;
     let cache = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .map(|p| p.join("FuzeRustPreview/icon-cache"));
-    let mut memory = HashMap::<String, Arc<Picture>>::new();
-    let mut network_retry = std::time::Instant::now();
+    let memory = Mutex::new(HashMap::<String, (Instant, Arc<Picture>)>::new());
+    // Per-URL exponential backoff so one 404 or transient error never stalls the other 95 icons.
+    let retry = Mutex::new(HashMap::<String, (Instant, u8)>::new());
     let mut seen = 0;
     loop {
         let Ok(mut s) = lock.lock() else { return };
@@ -165,7 +170,7 @@ fn run_icons(shared: Arc<(Mutex<State>, Condvar)>, offline: bool) {
         }
         seen = s.generation;
         let req = s.desired.clone().unwrap();
-        let mut reply = s.reply.clone();
+        let reply = Mutex::new(s.reply.clone());
         drop(s);
         let cancelled = || {
             lock.lock()
@@ -173,46 +178,90 @@ fn run_icons(shared: Arc<(Mutex<State>, Condvar)>, offline: bool) {
                 .unwrap_or(true)
         };
         let mut urls = req.icons.clone();
-        if let Some(d) = &reply.detail {
-            urls.extend(d.augments.iter().take(24).map(|a| a.icon.clone()));
-            for l in &d.lines {
-                urls.extend(l.icons.iter().cloned());
+        if let Ok(r) = reply.lock() {
+            if let Some(d) = &r.detail {
+                urls.extend(d.augments.iter().take(24).map(|a| a.icon.clone()));
+                for l in &d.lines {
+                    urls.extend(l.icons.iter().cloned());
+                }
             }
         }
         let mut unique = std::collections::HashSet::new();
         urls.retain(|u| unique.insert(u.clone()));
         urls.truncate(96);
-        for url in urls {
-            if cancelled() {
-                break;
+        let cursor = AtomicUsize::new(0);
+        let workers = urls.len().clamp(1, 4);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if cancelled() {
+                        break;
+                    }
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(url) = urls.get(idx) else {
+                        break;
+                    };
+                    let key = format!("{}|{url}", req.version);
+                    let cached_mem = memory.lock().ok().and_then(|mut m| {
+                        m.get_mut(&key).map(|(at, pic)| {
+                            *at = Instant::now();
+                            pic.clone()
+                        })
+                    });
+                    let pic = cached_mem.or_else(|| {
+                        let blocked = retry.lock().ok().is_some_and(|r| {
+                            r.get(&key).is_some_and(|(at, attempts)| {
+                                *attempts >= 3 || Instant::now() < *at
+                            })
+                        });
+                        let result = picture(
+                            url,
+                            &key,
+                            if offline { None } else { cache.as_ref() },
+                            offline || !req.download || blocked,
+                            &cancelled,
+                        );
+                        if result
+                            .as_ref()
+                            .err()
+                            .is_some_and(|e| e.starts_with("update-"))
+                        {
+                            if let Ok(mut r) = retry.lock() {
+                                let attempt = r.get(&key).map_or(1, |(_, n)| n.saturating_add(1));
+                                let delay = match attempt {
+                                    1 => 2,
+                                    2 => 10,
+                                    _ => 30,
+                                };
+                                r.insert(
+                                    key.clone(),
+                                    (Instant::now() + Duration::from_secs(delay), attempt),
+                                );
+                            }
+                        }
+                        result.ok().map(Arc::new)
+                    });
+                    if let Some(pic) = pic {
+                        if let Ok(mut m) = memory.lock() {
+                            if m.len() >= 256 {
+                                // Evict the oldest half instead of wiping the whole cache.
+                                let mut stamps: Vec<_> =
+                                    m.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
+                                stamps.sort_by_key(|(at, _)| *at);
+                                for (_, old_key) in stamps.into_iter().take(128) {
+                                    m.remove(&old_key);
+                                }
+                            }
+                            m.insert(key, (Instant::now(), pic.clone()));
+                        }
+                        if let Ok(mut r) = reply.lock() {
+                            r.icons.insert(url.clone(), pic);
+                            publish(lock, seen, &mut r);
+                        }
+                    }
+                });
             }
-            let key = format!("{}|{url}", req.version);
-            let pic = memory.get(&key).cloned().or_else(|| {
-                let result = picture(
-                    &url,
-                    &key,
-                    if offline { None } else { cache.as_ref() },
-                    offline || !req.download || std::time::Instant::now() < network_retry,
-                    &cancelled,
-                );
-                if result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|e| e.starts_with("update-"))
-                {
-                    network_retry = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                }
-                result.ok().map(Arc::new)
-            });
-            if let Some(pic) = pic {
-                if memory.len() >= 192 {
-                    memory.clear();
-                }
-                memory.insert(key, pic.clone());
-                reply.icons.insert(url, pic);
-                publish(lock, seen, &mut reply);
-            }
-        }
+        });
     }
 }
 impl Drop for Service {
@@ -387,26 +436,52 @@ pub fn picture(
     if offline || host == "cdn.dtodo.cn" {
         return Err("icon-offline");
     }
-    let bytes = crate::update_io::get(host, path, 512 * 1024, None, None, cancel)?;
+    let bytes = crate::update_io::retry_transient(cancel, 1, || {
+        crate::update_io::get(host, path, 512 * 1024, None, None, cancel)
+    })?;
     let pic = decode(&bytes)?;
     if !cancel() {
         if let Some(f) = file {
-            // A full cache stops growing; no broad cleanup of user directories or per-frame scans.
-            if f.parent()
-                .and_then(|p| std::fs::read_dir(p).ok())
-                .is_some_and(|e| e.take(256).count() < 256)
+            if let Some(dir) = f.parent() {
+                prune_icon_disk_cache(dir, 1024, 128);
+            }
+            if let Ok(mut out) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(f)
             {
-                if let Ok(mut out) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(f)
-                {
-                    let _ = out.write_all(&bytes);
-                }
+                let _ = out.write_all(&bytes);
             }
         }
     }
     Ok(pic)
+}
+/// Bounded LRU-by-mtime eviction for the icon disk cache so it stays capped without freezing at 256 files.
+fn prune_icon_disk_cache(dir: &std::path::Path, limit: usize, evict: usize) {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("png") {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.is_file() && meta.file_attributes() & 0x400 == 0 {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                files.push((mtime, path));
+            }
+        }
+    }
+    if files.len() < limit {
+        return;
+    }
+    files.sort_by_key(|(mtime, _)| *mtime);
+    for (_, old) in files.into_iter().take(evict) {
+        let _ = std::fs::remove_file(old);
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -113,25 +113,29 @@ impl Refresh {
                         Ok(())
                     };
                     report(crate::data_update::Progress {
-                        message: "正在检查补充识别词库…".into(),
+                        message: "正在并发检查数据站与补充词库…".into(),
                         ..Default::default()
                     });
-                    let prepared = crate::recognition_sources::prepare_refresh(&root, &|| {
-                        flag.load(Ordering::Acquire)
+                    let is_cancelled = || flag.load(Ordering::Acquire);
+                    let (prepared, result) = std::thread::scope(|scope| {
+                        let supp = scope.spawn(|| {
+                            crate::recognition_sources::prepare_refresh(&root, &is_cancelled)
+                        });
+                        let main = crate::data_update::refresh_guarded(
+                            &root,
+                            &roots,
+                            if manual {
+                                fuze_data::Locale::ZhCn
+                            } else {
+                                locale
+                            },
+                            &is_cancelled,
+                            &report,
+                            &|p, n, c| crate::update_io::aramkit_get(p, n, c),
+                            &before_activate,
+                        );
+                        (supp.join().unwrap_or(Err("recognition-worker")), main)
                     });
-                    let result = crate::data_update::refresh_guarded(
-                        &root,
-                        &roots,
-                        if manual {
-                            fuze_data::Locale::ZhCn
-                        } else {
-                            locale
-                        },
-                        &|| flag.load(Ordering::Acquire),
-                        &report,
-                        &|p, n, c| crate::update_io::aramkit_get(p, n, c),
-                        &before_activate,
-                    );
                     let supplemental = if result.is_ok() {
                         prepared.and_then(|prepared| {
                             if prepared.changed() && activation.load(Ordering::Acquire) != 2 {
