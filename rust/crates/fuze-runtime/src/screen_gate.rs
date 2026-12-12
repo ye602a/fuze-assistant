@@ -32,6 +32,12 @@ impl ScreenGate {
         };
         true
     }
+    fn has_confirmed_titles(&self) -> bool {
+        let mut known = self.titles.iter().flatten();
+        known
+            .next()
+            .is_some_and(|first| known.any(|id| id != first))
+    }
     /// A lone shop/tooltip title cannot open a recommendation. Partial OCR may
     /// only retain already admitted cards in the same slots; a reroll needs two.
     pub fn accept_titles(
@@ -57,13 +63,20 @@ impl ScreenGate {
             .is_some_and(|first| known.any(|id| id != first))
         {
             self.titles = ids;
+            self.partial_since = None;
             return true;
         }
-        ids.layout() == self.titles.layout()
+        let matched = ids.layout() == self.titles.layout()
             && ids
                 .iter()
                 .zip(self.titles.iter().copied())
-                .all(|(new, old)| new.is_none() || *new == old)
+                .all(|(new, old)| new.is_none() || *new == old);
+        if matched && ids.iter().flatten().next().is_some() {
+            // At least one confirmed card is still visibly read in its exact slot,
+            // proving the panel is open under a hover tooltip (not a background glitch).
+            self.partial_since = None;
+        }
+        matched
     }
     /// Immediately close the gate when a confirmed pick or external dismissal ended the offer.
     pub fn close_now(&mut self) {
@@ -94,10 +107,18 @@ impl ScreenGate {
             Evidence::Partial if self.open => {
                 self.missing_since = None;
                 self.absent_since = None;
-                // Cap continuous weak Partial evidence without any Visible refresh so
-                // persistent background false-positives cannot keep the crown open forever.
+                // Cap continuous weak Partial evidence without any Visible or confirmed-card refresh:
+                // - Unconfirmed opens cap at 3s so background false-positives never linger.
+                // - Confirmed offers tolerate up to 12s of full-title hover tooltip occlusion
+                //   while reroll buttons remain visible; real closure produces Absent (180ms)
+                //   or Uncertain (650ms) and still dismisses immediately.
+                let partial_cap = if self.has_confirmed_titles() {
+                    12_000
+                } else {
+                    3_000
+                };
                 let partial_since = *self.partial_since.get_or_insert(now);
-                if now.saturating_sub(partial_since) >= 3000 {
+                if now.saturating_sub(partial_since) >= partial_cap {
                     self.close_now();
                     Decision {
                         recognize: false,
@@ -277,5 +298,52 @@ mod tests {
         g.close_now();
         assert_eq!(g.active_layout(), Layout::Three);
         assert!(!g.observe(Evidence::Visible, 4600).recognize);
+    }
+
+    #[test]
+    fn hover_tooltip_partial_evidence_holds_confirmed_offer_and_closes_fast_on_absent() {
+        use fuze_contract::{wire::TitleKind, Slot};
+        let slot = |id| Slot::Known {
+            id,
+            name: format!("fixture-{id}"),
+            confidence: 1.,
+        };
+        // Unconfirmed open still caps at 3s of continuous Partial.
+        let mut unconfirmed = ScreenGate::default();
+        assert!(!unconfirmed.observe(Evidence::Visible, 0).recognize);
+        assert!(unconfirmed.observe(Evidence::Visible, 200).recognize);
+        assert!(unconfirmed.observe(Evidence::Partial, 500).recognize);
+        assert!(unconfirmed.observe(Evidence::Partial, 3_499).recognize);
+        assert!(unconfirmed.observe(Evidence::Partial, 3_500).closed);
+
+        // Confirmed offer with 1 remaining readable card resets partial timer indefinitely.
+        let mut g = ScreenGate::default();
+        assert!(!g.observe(Evidence::Visible, 0).recognize);
+        assert!(g.observe(Evidence::Visible, 200).recognize);
+        assert!(g.accept_titles(&[slot(1), slot(2), slot(3)].into(), TitleKind::Candidate));
+        for step in 1..=20 {
+            let t = 200 + step * 1_000;
+            let d = g.observe(Evidence::Partial, t);
+            assert!(d.recognize && !d.closed, "closed early at {t}ms");
+            assert!(g.accept_titles(
+                &[slot(1), Slot::Unreadable, Slot::Unreadable].into(),
+                TitleKind::Candidate
+            ));
+        }
+
+        // Confirmed offer with all 3 titles occluded holds up to 12s, then caps cleanly.
+        assert!(g.observe(Evidence::Partial, 21_000).recognize);
+        assert!(g.observe(Evidence::Partial, 32_999).recognize);
+        assert!(g.observe(Evidence::Partial, 33_000).closed);
+
+        // Real screen closure after hovering still dismisses in 180ms on Absent.
+        let mut closing = ScreenGate::default();
+        assert!(!closing.observe(Evidence::Visible, 0).recognize);
+        assert!(closing.observe(Evidence::Visible, 200).recognize);
+        assert!(closing.accept_titles(&[slot(1), slot(2), slot(3)].into(), TitleKind::Candidate));
+        assert!(closing.observe(Evidence::Partial, 500).recognize);
+        assert!(closing.observe(Evidence::Partial, 6_000).recognize);
+        assert!(!closing.observe(Evidence::Absent, 6_100).closed);
+        assert!(closing.observe(Evidence::Absent, 6_280).closed);
     }
 }
