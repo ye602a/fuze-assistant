@@ -10,14 +10,19 @@ export component MaintenancePage inherits VerticalLayout {
                 Label { x: 0px; y: 32px; width: parent.width - 180px; height: 32px; text: MaintenanceState.current-version; font-size: 22px; font-weight: 700; }
                 Action { x: parent.width - 150px; y: 30px; width: 150px; height: 34px; busy: MaintenanceState.busy; label: MaintenanceState.busy ? "正在处理…" : "检查更新"; enabled: MaintenanceState.attached && !MaintenanceState.busy; clicked => { MaintenanceState.action("check"); } }
             }
-            if MaintenanceState.update-status != "": Label { width: parent.width; height: self.preferred-height; text: MaintenanceState.update-status; wrap: word-wrap; color: MaintenanceState.installable ? Theme.blue : Theme.muted; font-size: 13px; }
-            if MaintenanceState.installable && MaintenanceState.update-notes != "": Rectangle {
+            if MaintenanceState.update-status != "": Label { width: parent.width; height: self.preferred-height; text: MaintenanceState.update-status; wrap: word-wrap; color: MaintenanceState.installable || MaintenanceState.updating ? Theme.blue : Theme.muted; font-size: 13px; }
+            if MaintenanceState.updating && MaintenanceState.update-detail != "": Label { width: parent.width; height: self.preferred-height; text: MaintenanceState.update-detail; wrap: word-wrap; color: Theme.muted; font-size: 11.5px; }
+            if MaintenanceState.installable && !MaintenanceState.updating && MaintenanceState.update-notes != "": Rectangle {
                 height: notes.preferred-height + 24px; background: Theme.background; border-radius: 6px;
                 notes := Label { x: 12px; y: 12px; width: parent.width - 24px; height: self.preferred-height; wrap: word-wrap; text: MaintenanceState.update-notes; color: Theme.ivory; font-size: 12px; }
             }
-            if MaintenanceState.installable: HorizontalLayout { height: 38px; spacing: 16px;
+            if MaintenanceState.installable && !MaintenanceState.updating: HorizontalLayout { height: 38px; spacing: 16px;
                 Action { width: 150px; horizontal-stretch: 0; primary: true; label: "更新并重启"; enabled: !MaintenanceState.busy; clicked => { MaintenanceState.action("install"); } }
-                Label { text: "下载完成后自动更新并重启。"; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
+                Label { text: "后台并发增量下载，完成后平滑切换并重启。"; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
+            }
+            if MaintenanceState.updating: HorizontalLayout { height: 34px; spacing: 12px;
+                Action { width: 112px; horizontal-stretch: 0; label: "取消更新"; enabled: MaintenanceState.update-cancellable; clicked => { MaintenanceState.action("cancel-update"); } }
+                Label { text: MaintenanceState.update-cancellable ? "下载期间可随时取消，当前识别继续运行。" : "即将切换至新版本，请稍候…"; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
             }
         }
         if MaintenanceState.updating: ActivityFill { x: 1px; y: parent.height - 5px; width: parent.width - 2px; height: 4px; active: true; fraction: MaintenanceState.update-fraction; }

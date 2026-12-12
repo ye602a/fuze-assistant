@@ -28,6 +28,8 @@ pub fn text(s: &str) -> &str {
 }
 // One row is one key, so every supported locale has identical coverage.
 const MESSAGES: &[[&str; 3]] = &[
+    ["按文件更新 · 复用本机已校验的文件", "按檔案更新 · 重用本機已驗證的檔案", "File update · reusing verified local files"],
+    ["完整包 {} MiB · 已复用 {} MiB\n本次已下载 {} MiB", "完整包 {} MiB · 已重用 {} MiB\n本次已下載 {} MiB", "Package {} MiB · reused {} MiB\nDownloaded {} MiB"],
     ["差分下载 · 复用旧包内容", "差分下載 · 重用舊包內容", "Delta download · reusing the previous package"],
     ["全量下载 · 没有可用差分基线", "完整下載 · 沒有可用差分基準", "Full download · no usable delta baseline"],
     ["继续上次下载 · 保留片段仍须整包校验", "繼續上次下載 · 保留片段仍須完整驗證", "Resuming download · cached bytes still require full verification"],

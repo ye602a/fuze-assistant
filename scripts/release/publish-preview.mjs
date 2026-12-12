@@ -3,6 +3,8 @@ import {releaseBody} from './release-body.mjs';
 import {verifyBinaries} from './verify-binaries.mjs';
 import {readFile,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {inflateRawSync} from 'node:zlib';
+import {updateEntries,updatePath} from '../rust-bundle-policy.mjs';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 const onlineOnly=process.env.FUZE_ONLINE_ONLY==='true';
@@ -28,6 +30,23 @@ verifyBinaries(zip,build,receipt.binaries);
 const crt=JSON.parse(zip.readAsText('vc-runtime-files.json'));for(const [file,digest]of Object.entries(crt))if(hash(zip.readFile(file))!==digest)throw Error('CRT mismatch');
 const manifestBytes=await readFile(path.join(directory,'rust-update.json')),manifest=JSON.parse(manifestBytes),fuz=await readFile(path.join(directory,manifest.archive)),map=await readFile(path.join(directory,manifest.archive+'.blockmap'));
 if(manifest.revision!==revision||manifest.sequence!==build.sequence||manifest.size!==fuz.length||manifest.sha512!==hash(fuz,'sha512')||manifest.blockmap_sha256!==hash(map))throw Error('Update integrity mismatch');
+const filesName=`Fuze-Rust-${revision}.files.json`,filesBytes=await readFile(path.join(directory,filesName));
+if(filesBytes.length>2*1024*1024||fuz.toString('ascii',0,8)!=='FUZEUP01')throw Error('Invalid update file manifest');
+const companion=JSON.parse(filesBytes),entries=updateEntries(zip.getEntries());
+let offset=12+fuz.readUInt32LE(8);
+const index=JSON.parse(fuz.subarray(12,offset));
+if(companion.schema!==1||companion.revision!==revision||companion.archive_size!==fuz.length||
+   index.schema!==1||index.revision!==revision||index.files.length!==entries.length||companion.files.length!==entries.length)throw Error('Update index mismatch');
+for(const [i,entry] of entries.entries()){
+ const file=companion.files[i],legacy=index.files[i],end=offset+file.compressed;
+ if(file.path!==updatePath(entry.entryName)||file.size!==entry.header.size||file.offset!==offset||
+    !Number.isSafeInteger(file.compressed)||file.compressed<=0||end>fuz.length||
+    legacy.path!==file.path||legacy.size!==file.size||legacy.compressed!==file.compressed)throw Error('Update file range mismatch');
+ const data=inflateRawSync(fuz.subarray(offset,end),{maxOutputLength:file.size+1});
+ if(data.length!==file.size||hash(data)!==file.sha256||!data.equals(entry.getData()))throw Error('Update file integrity mismatch');
+ offset=end;
+}
+if(offset!==fuz.length)throw Error('Incomplete update file manifest');
 const describedBytes=await readFile(path.join(directory,'rust-update-v2.json')),described=JSON.parse(describedBytes);
 if(describedBytes.length>16384||described.version!==version||described.notes!==await readFile('docs/RELEASE_NOTES.md','utf8')||JSON.stringify(described.manifest)!==JSON.stringify(manifest))throw Error('Update description mismatch');
 const validation=JSON.parse(await readFile('rust/artifacts/update-validation.json','utf8'));if(!validation.in_place_replacement||!validation.in_place_hidden_launch||!validation.installed||!validation.health_failure_rollback||!validation.repeat_launch||!validation.uninstall)throw Error('Package lifecycle validation absent');
@@ -41,7 +60,7 @@ async function upload(name,bytes){
 const setupName=`FUZE-Setup-${version}-preview-${revision}-windows-x64.exe`,setup=buildSetup?await readFile(path.join(directory,setupName)):null;
 const evidence={source,revision,version:version,sequence:manifest.sequence,onlineOnly,zipSha256:hash(zipBytes),setupSha256:setup?hash(setup):null,signed:false,buildRun:Number(process.env.GITHUB_RUN_ID),buildEvidence:receipt,appLocalRuntime:crt,updateValidation:validation};
 await writeFile(path.join(directory,`build-evidence-${revision}.json`),JSON.stringify(evidence,null,2));
-for(const [file,bytes]of [...(onlineOnly?[]:[[name,zipBytes],[name+'.sha256',Buffer.from(`${hash(zipBytes)}  ${name}\n`)]]),[manifest.archive,fuz],[manifest.archive+'.blockmap',map],...(setup?[[setupName,setup],[setupName+'.sha256',Buffer.from(`${hash(setup)}  ${setupName}\n`)]]:[]),[`build-evidence-${revision}.json`,Buffer.from(JSON.stringify(evidence,null,2))]])await upload(file,bytes);
+for(const [file,bytes]of [...(onlineOnly?[]:[[name,zipBytes],[name+'.sha256',Buffer.from(`${hash(zipBytes)}  ${name}\n`)]]),[manifest.archive,fuz],[manifest.archive+'.blockmap',map],[filesName,filesBytes],...(setup?[[setupName,setup],[setupName+'.sha256',Buffer.from(`${hash(setup)}  ${setupName}\n`)]]:[]),[`build-evidence-${revision}.json`,Buffer.from(JSON.stringify(evidence,null,2))]])await upload(file,bytes);
 const old=preview.assets.find(a=>a.name==='rust-update.json');if(!old)throw Error('Missing current update manifest');
 const previous=JSON.parse(await downloadReleaseAsset(api,old,60000));
 if(previous.revision!==revision){

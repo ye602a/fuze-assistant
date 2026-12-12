@@ -207,33 +207,12 @@ pub fn unpack(archive: &Path, destination: &Path, revision: &str) -> Result<()> 
     {
         return Err("install-index");
     }
-    let mut total = 0u64;
-    let mut names = HashSet::new();
-    for e in &index.files {
-        if !allowed(&e.path)
-            || !names.insert(e.path.to_ascii_lowercase())
-            || e.size > 128 * 1024 * 1024
-            || e.compressed > 128 * 1024 * 1024
-        {
-            return Err("install-entry");
-        }
-        total = total
-            .checked_add(e.size)
-            .filter(|v| *v <= 512 * 1024 * 1024)
-            .ok_or("install-expanded-limit")?;
-    }
-    for required in [
-        "fuze-rust-host.exe",
-        "fuze-ocr-worker.exe",
-        "fuze-update.exe",
-        "preview.json",
-        "build.json",
-        "onnxruntime.dll",
-    ] {
-        if !names.contains(required) {
-            return Err("install-missing-file");
-        }
-    }
+    validate_entries(
+        index
+            .files
+            .iter()
+            .map(|e| (e.path.as_str(), e.size, e.compressed)),
+    )?;
     for e in index.files {
         let path = destination.join(e.path);
         safe_dir(path.parent().ok_or("install-path")?)?;
@@ -251,11 +230,47 @@ pub fn unpack(archive: &Path, destination: &Path, revision: &str) -> Result<()> 
         if compressed.limit() != 0 {
             return Err("install-compressed-size");
         }
-        output.sync_all().map_err(|_| "install-write")?;
     }
     if input.read(&mut [0]).map_err(|_| "install-archive")? != 0 {
         return Err("install-trailing-data");
     }
+    validate_unpacked_policy(destination, revision)
+}
+
+pub(crate) fn validate_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, u64, u64)>,
+) -> Result<()> {
+    let mut total = 0u64;
+    let mut names = HashSet::new();
+    for (path, size, compressed) in entries {
+        if !allowed(path)
+            || !names.insert(path.to_ascii_lowercase())
+            || size > 128 * 1024 * 1024
+            || compressed > 128 * 1024 * 1024
+        {
+            return Err("install-entry");
+        }
+        total = total
+            .checked_add(size)
+            .filter(|v| *v <= 512 * 1024 * 1024)
+            .ok_or("install-expanded-limit")?;
+    }
+    for required in [
+        "fuze-rust-host.exe",
+        "fuze-ocr-worker.exe",
+        "fuze-update.exe",
+        "preview.json",
+        "build.json",
+        "onnxruntime.dll",
+    ] {
+        if !names.contains(required) {
+            return Err("install-missing-file");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_unpacked_policy(destination: &Path, revision: &str) -> Result<()> {
     let config: serde_json::Value = serde_json::from_slice(&update_channel::bounded(
         &destination.join("preview.json"),
         16384,

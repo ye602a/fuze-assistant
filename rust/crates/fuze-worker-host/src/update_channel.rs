@@ -6,10 +6,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::{mpsc, Arc, Mutex},
 };
+mod direct;
 pub const RELEASE: &str =
     "https://api.github.com/repos/ye602a/fuze-assistant/releases/tags/rust-preview";
 pub const PUBLIC_DOWNLOAD: &str =
@@ -17,27 +20,74 @@ pub const PUBLIC_DOWNLOAD: &str =
 pub struct Session {
     secret: Option<Secret>,
 }
+// A route belongs to a single archive. Serialize only discovery/refresh, never
+// requests using a known route. Arc identity distinguishes concurrent expiry
+// responses even when GitHub issues the same URL twice.
 struct ArchiveRoute<'a> {
     original: &'a str,
-    resolved: std::sync::OnceLock<String>,
+    resolved: Mutex<Option<Result<Arc<str>>>>,
 }
 impl<'a> ArchiveRoute<'a> {
     fn new(original: &'a str) -> Self {
         Self {
             original,
-            resolved: std::sync::OnceLock::new(),
+            resolved: Mutex::new(None),
         }
     }
-    fn fetch<T>(&self, request: impl FnOnce(&str) -> Result<(String, T)>) -> Result<T> {
-        let (target, value) = request(self.resolved.get().map_or(self.original, String::as_str))?;
-        // The serial probe has already validated the response before publishing its route.
-        self.resolved.get_or_init(|| target);
-        Ok(value)
+    fn fetch<T>(&self, request: impl Fn(&str, &dyn Fn(&str)) -> Result<(String, T)>) -> Result<T> {
+        let mut route = self.resolved.lock().map_err(|_| "update-download-worker")?;
+        if let Some(cached) = route.clone().transpose()? {
+            drop(route);
+            match request(&cached, &|_| {}) {
+                Ok((_, value)) => return Ok(value),
+                Err("update-forbidden" | "update-unauthorized" | "update-http-status")
+                    if &*cached != self.original => {}
+                Err(error) => return Err(error),
+            }
+            route = self.resolved.lock().map_err(|_| "update-download-worker")?;
+            if let Some(new) = route
+                .clone()
+                .transpose()?
+                .filter(|new| !Arc::ptr_eq(&cached, new))
+            {
+                drop(route);
+                return request(&new, &|_| {}).map(|(_, value)| value);
+            }
+            *route = None;
+        }
+        // WinHTTP validates the redirect, 206 and Content-Range before the
+        // first body write. Release waiting workers at that point, even if
+        // the rest of this first response is slow.
+        let discovery = Cell::new(Some(route));
+        let publish = |target: &str| {
+            if let Some(mut guard) = discovery.take() {
+                *guard = Some(Ok(target.into()));
+            }
+        };
+        match request(self.original, &publish) {
+            Ok((target, value)) => {
+                publish(&target);
+                Ok(value)
+            }
+            Err(error) => {
+                // A terminal rejection from the original route is shared
+                // with outstanding workers, including a server ignoring Range.
+                if matches!(
+                    error,
+                    "update-forbidden" | "update-unauthorized" | "update-http-status"
+                ) {
+                    if let Some(mut guard) = discovery.take() {
+                        *guard = Some(Err(error));
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 }
 struct Received<'a> {
     out: &'a mut dyn Write,
-    progress: &'a (dyn Fn(u64) + Sync),
+    progress: &'a dyn Fn(u64),
 }
 impl Write for Received<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -135,6 +185,54 @@ impl Session {
         self.download(url, limit, None, &mut b, cancel)?;
         Ok(b)
     }
+    /// Reuse the validated redirect across all requests for this archive.
+    pub fn range_fetcher<'a>(
+        &'a self,
+        release: &'a Release,
+        cancel: &'a (dyn Fn() -> bool + Sync),
+        progress: &'a (dyn Fn(u64) + Sync),
+    ) -> impl Fn(u64, u64) -> Result<Vec<u8>> + Sync + 'a {
+        self.ranges(&release.archive, release.manifest.size, cancel, progress)
+    }
+    fn ranges<'a>(
+        &'a self,
+        url: &'a str,
+        size: u64,
+        cancel: &'a (dyn Fn() -> bool + Sync),
+        progress: &'a (dyn Fn(u64) + Sync),
+    ) -> impl Fn(u64, u64) -> Result<Vec<u8>> + Sync + 'a {
+        let route = ArchiveRoute::new(url);
+        move |offset: u64, length: u64| {
+            if length == 0 || offset.checked_add(length).is_none_or(|end| end > size) {
+                return Err("update-range");
+            }
+            route.fetch(|target, publish| {
+                let mut bytes = Vec::with_capacity(length as usize);
+                let final_url =
+                    self.download_resolved_with(target, &mut bytes, &|host, path, auth, out| {
+                        let first = Cell::new(true);
+                        update_io::transfer(
+                            host,
+                            path,
+                            length as usize,
+                            auth,
+                            Some((offset, offset + length - 1, size)),
+                            cancel,
+                            &mut Received {
+                                out,
+                                progress: &|count| {
+                                    if first.replace(false) {
+                                        publish(&format!("https://{host}{path}"));
+                                    }
+                                    progress(count);
+                                },
+                            },
+                        )
+                    })?;
+                Ok((final_url, bytes))
+            })
+        }
+    }
     /// Full archive transfer with bounded range requests. All bytes are downloaded; no baseline
     /// is trusted. This avoids a single slow response holding an update worker for minutes.
     pub fn archive(
@@ -177,41 +275,30 @@ impl Session {
         }
         let started = std::time::Instant::now();
         let cancelled = || cancel() || started.elapsed() > std::time::Duration::from_secs(600);
-        // Filled only after the serial probe succeeds. Never persisted or shared with
-        // another archive; signed CDN addresses expire and must not become a disk cache.
-        let resolved = ArchiveRoute::new(url);
-        let fetch = |offset, length| {
-            resolved.fetch(|target| {
-                let mut bytes = Vec::with_capacity(length as usize);
-                let final_url = self.download_resolved(
-                    target,
-                    length as usize,
-                    Some((offset, offset + length - 1, size)),
-                    &mut Received {
-                        out: &mut bytes,
-                        progress,
-                    },
-                    &cancelled,
-                )?;
-                Ok((final_url, bytes))
-            })
-        };
-        let first = (size - offset).min(1024 * 1024);
-        match fetch(offset, first) {
-            Ok(bytes) => out.write_all(&bytes).map_err(|_| "update-write")?,
-            // Probe once before concurrency; no partial 200 body has been written.
-            Err("update-http-status") if offset == 0 => {
-                return self.download(
-                    url,
-                    size as usize,
-                    None,
-                    &mut Received { out, progress },
-                    &cancelled,
-                )
-            }
-            Err(error) => return Err(error),
+        let fetch = self.ranges(url, size, &cancelled, progress);
+        let written = Cell::new(false);
+        let result = transfer_chunks(
+            offset,
+            size,
+            &mut Received {
+                out,
+                progress: &|_| written.set(true),
+            },
+            &fetch,
+            &cancelled,
+        );
+        // A non-range server may be retried as a stream only before the first
+        // sequential write. Resumed transfers reset their own prefix first.
+        if result == Err("update-http-status") && offset == 0 && !written.get() && !cancelled() {
+            return self.download(
+                url,
+                size as usize,
+                None,
+                &mut Received { out, progress },
+                &cancelled,
+            );
         }
-        transfer_chunks(offset + first, size, out, &fetch, &cancelled)
+        result
     }
     pub fn check(&self, cancel: &dyn Fn() -> bool) -> Result<Release> {
         if self.secret.is_none() {
@@ -265,7 +352,12 @@ impl Session {
         if bytes != manifest.size || mapbytes > 8 * 1024 * 1024 {
             return Err("update-asset-size");
         }
+        let files = asset(&format!("Fuze-Rust-{}.files.json", manifest.revision))
+            .ok()
+            .filter(|(_, size)| *size <= direct::LIMIT as u64)
+            .map(|(url, _)| url);
         Ok(Release {
+            files,
             notes: release_notes(raw["body"].as_str().unwrap_or_default()),
             version: release_version(assets, &manifest.revision),
             manifest,
@@ -300,6 +392,10 @@ fn described_release(bytes: &[u8]) -> Result<Release> {
         return Err("update-manifest-policy");
     }
     Ok(Release {
+        files: Some(format!(
+            "{PUBLIC_DOWNLOAD}Fuze-Rust-{}.files.json",
+            data.manifest.revision
+        )),
         archive: format!("{PUBLIC_DOWNLOAD}{}", data.manifest.archive),
         map: format!("{PUBLIC_DOWNLOAD}{}.blockmap", data.manifest.archive),
         manifest: data.manifest,
@@ -311,6 +407,10 @@ fn public_release(bytes: &[u8]) -> Result<Release> {
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| "update-manifest-format")?;
     manifest.validate()?;
     Ok(Release {
+        files: Some(format!(
+            "{PUBLIC_DOWNLOAD}Fuze-Rust-{}.files.json",
+            manifest.revision
+        )),
         archive: format!("{PUBLIC_DOWNLOAD}{}", manifest.archive),
         map: format!("{PUBLIC_DOWNLOAD}{}.blockmap", manifest.archive),
         manifest,
@@ -343,63 +443,109 @@ fn apply_description(release: &mut Release, details: Result<Vec<u8>>) {
     release.version = Some(version);
     release.notes = release_notes(raw["body"].as_str().unwrap_or_default());
 }
-/// Ordered writes, at most four 1 MiB buffers and four scoped IO workers; never a game-loop task.
-fn transfer_chunks(
-    mut offset: u64,
-    total: u64,
-    out: &mut dyn Write,
-    fetch: &(dyn Fn(u64, u64) -> Result<Vec<u8>> + Sync),
-    cancel: &dyn Fn() -> bool,
+pub(crate) const CHUNK: u64 = 2 * 1024 * 1024;
+const WORKERS: usize = 6;
+const BUFFERED: usize = 12;
+
+/// At most six tasks in flight. The caller consumes completions immediately and
+/// reports how many are still buffered awaiting an earlier sequential write.
+/// Reserve one slot for the missing head so the reorder map cannot deadlock.
+pub(crate) fn run_pool<T: Send>(
+    count: usize,
+    work: impl Fn(usize) -> Result<T> + Sync,
+    mut consume: impl FnMut(usize, T) -> Result<usize>,
 ) -> Result<()> {
+    let workers = count.min(WORKERS);
+    let (dispatch, jobs) = mpsc::sync_channel(workers);
+    let jobs = Mutex::new(jobs);
+    let (finished, results) = mpsc::sync_channel(workers);
     std::thread::scope(|scope| {
-        let mut jobs = std::collections::VecDeque::new();
+        for _ in 0..workers {
+            let (jobs, finished, work) = (&jobs, finished.clone(), &work);
+            scope.spawn(move || loop {
+                let job = jobs.lock().unwrap().recv();
+                let Ok(index) = job else { break };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(index)))
+                    .unwrap_or(Err("update-download-worker"));
+                if finished.send((index, result)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(finished);
+        let (mut next, mut active, mut buffered) = (0, 0, 0);
         let mut error = None;
         loop {
-            if cancel() {
-                error = Some("update-cancelled-or-timeout");
+            while error.is_none()
+                && next < count
+                && active < workers
+                && active + buffered <= BUFFERED
+            {
+                dispatch.send(next).map_err(|_| "update-download-worker")?;
+                next += 1;
+                active += 1;
             }
-            // Refill after each ordered write, without waiting for the slowest member
-            // of a four-request batch. Pending/completed buffers remain bounded by four.
-            while error.is_none() && jobs.len() < 4 && offset < total {
-                let start = offset;
-                let length = (total - offset).min(1024 * 1024);
-                jobs.push_back((length, scope.spawn(move || fetch(start, length))));
-                offset += length;
-            }
-            let Some((length, job)) = jobs.pop_front() else {
+            if active == 0 {
                 break;
-            };
-            let block = job
-                .join()
-                .unwrap_or(Err("update-download-worker"))
-                .and_then(|bytes| {
-                    if bytes.len() as u64 == length {
-                        Ok(bytes)
-                    } else {
-                        Err("update-range")
-                    }
-                });
-            if cancel() {
-                error = Some("update-cancelled-or-timeout");
             }
-            match block {
-                Ok(bytes) if error.is_none() => {
-                    if out.write_all(&bytes).is_err() {
-                        error = Some("update-write");
-                    }
+            let (index, result) = results.recv().map_err(|_| "update-download-worker")?;
+            active -= 1;
+            let result = result.and_then(|value| {
+                if error.is_none() {
+                    buffered = consume(index, value)?;
                 }
-                Err(e) => {
-                    // Drain all in-flight workers after failure. An access-policy error
-                    // must not be hidden by a transient error and cause a full retry.
-                    if error.is_none_or(|prior| can_retry_full(prior) && !can_retry_full(e)) {
-                        error = Some(e);
-                    }
+                Ok(())
+            });
+            // Drain in-flight requests. A transport fault must not hide an
+            // access-policy or local IO failure and trigger a full retry.
+            if let Err(e) = result {
+                if error.is_none_or(|prior| can_retry_full(prior) && !can_retry_full(e)) {
+                    error = Some(e);
                 }
-                _ => {}
             }
         }
+        drop(dispatch);
         error.map_or(Ok(()), Err)
     })
+}
+
+fn transfer_chunks(
+    offset: u64,
+    total: u64,
+    out: &mut dyn Write,
+    fetch: &RangeFetch<'_>,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
+    let mut pending = std::collections::BTreeMap::new();
+    let mut head = 0;
+    run_pool(
+        (total - offset).div_ceil(CHUNK) as usize,
+        |index| {
+            let start = offset + index as u64 * CHUNK;
+            let length = (total - start).min(CHUNK);
+            let bytes = update_io::retry_transient(cancel, 2, || fetch(start, length))?;
+            if bytes.len() as u64 != length {
+                return Err("update-range");
+            }
+            Ok(bytes)
+        },
+        |index, bytes| {
+            if cancel() {
+                return Err("update-cancelled-or-timeout");
+            }
+            if index != head {
+                pending.insert(index, bytes);
+            } else {
+                out.write_all(&bytes).map_err(|_| "update-write")?;
+                head += 1;
+                while let Some(block) = pending.remove(&head) {
+                    out.write_all(&block).map_err(|_| "update-write")?;
+                    head += 1;
+                }
+            }
+            Ok(pending.len())
+        },
+    )
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -449,6 +595,7 @@ pub struct Release {
     pub manifest: Manifest,
     pub archive: String,
     pub map: String,
+    pub files: Option<String>,
 }
 // Read the version only from a Setup asset tied to the selected manifest revision.
 // Do not extend the strict manifest: deployed v0.7.0 updaters reject unknown fields.
@@ -472,10 +619,11 @@ pub struct Transfer {
     pub downloaded: u64,
     pub fallback: bool,
 }
-type RangeFetch<'a> = dyn Fn(u64, u64) -> Result<Vec<u8>> + 'a;
+type RangeFetch<'a> = dyn Fn(u64, u64) -> Result<Vec<u8>> + Sync + 'a;
 type FullFetch<'a> = dyn Fn(&mut File) -> Result<()> + 'a;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TransferEvent {
+    Files { size: u64, reuse: u64 },
     Delta { size: u64, reuse: u64 },
     Full { size: u64, fallback: bool },
     Verify,
@@ -506,7 +654,7 @@ pub fn fetch_with(
     new_map: &[u8],
     range: &RangeFetch<'_>,
     full: &FullFetch<'_>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<Transfer> {
     fetch_observed(
         manifest,
@@ -526,7 +674,7 @@ pub fn fetch_observed(
     new_map: &[u8],
     range: &RangeFetch<'_>,
     full: &FullFetch<'_>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     notify: &dyn Fn(TransferEvent),
 ) -> Result<Transfer> {
     manifest.validate()?;
@@ -564,6 +712,7 @@ pub fn fetch_observed(
                 size: manifest.size,
                 reuse,
             });
+            output.set_len(manifest.size).map_err(|_| "update-stage")?;
             private_update::reconstruct_observed(
                 &mut old,
                 &mut output,
@@ -663,7 +812,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.get(), 2);
-        for url in [&release.archive, &release.map] {
+        for url in [
+            &release.archive,
+            &release.map,
+            release.files.as_ref().unwrap(),
+        ] {
             assert!(matches!(
                 private_update::target(url),
                 Ok(Target::Cdn {
@@ -753,7 +906,6 @@ mod tests {
         ));
     }
     use super::*;
-    use std::cell::Cell;
     #[test]
     fn archive_reuses_validated_route_without_reauthorizing_cdn_or_retrying_denial() {
         let session = Session::with_secret(Secret::new(b"fixture".to_vec()).unwrap());
@@ -761,7 +913,7 @@ mod tests {
         let api = std::sync::atomic::AtomicUsize::new(0);
         let cdn = std::sync::atomic::AtomicUsize::new(0);
         let fetch = |_, length| {
-            route.fetch(|url| {
+            route.fetch(|url, _| {
                 let mut bytes = Vec::new();
                 let target =
                     session.download_resolved_with(url, &mut bytes, &|host, _, auth, out| {
@@ -785,9 +937,9 @@ mod tests {
         let mut out = Vec::new();
         transfer_chunks(16, 4 * 1024 * 1024 + 17, &mut out, &fetch, &|| false).unwrap();
         assert_eq!(api.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(cdn.load(std::sync::atomic::Ordering::Relaxed), 6);
+        assert_eq!(cdn.load(std::sync::atomic::Ordering::Relaxed), 4);
         assert!(out.iter().all(|b| *b == 7));
-        let denied: Result<()> = route.fetch(|url| {
+        let denied: Result<()> = route.fetch(|url, _| {
             session
                 .download_resolved_with(url, &mut Vec::new(), &|host, _, auth, _| {
                     assert_ne!(host, "api.github.com");
@@ -797,13 +949,113 @@ mod tests {
                 .map(|target| (target, ()))
         });
         assert_eq!(denied, Err("update-access-or-release"));
-        assert!(ArchiveRoute::new(RELEASE).resolved.get().is_none());
+        assert!(ArchiveRoute::new(RELEASE)
+            .resolved
+            .lock()
+            .unwrap()
+            .is_none());
         let failed = ArchiveRoute::new(RELEASE);
         assert_eq!(
-            failed.fetch::<()>(|_| Err("update-range")),
+            failed.fetch::<()>(|_, _| Err("update-range")),
             Err("update-range")
         );
-        assert!(failed.resolved.get().is_none());
+        assert!(failed.resolved.lock().unwrap().is_none());
+    }
+    #[test]
+    fn initial_route_releases_workers_before_the_first_body_finishes() {
+        let route = ArchiveRoute::new(RELEASE);
+        let (sent, ready) = mpsc::channel();
+        let ready = Mutex::new(ready);
+        run_pool(
+            2,
+            |_| {
+                route.fetch(|url, publish| {
+                    if url == RELEASE {
+                        publish("resolved");
+                        ready
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(3))
+                            .map_err(|_| "validation-window-stalled")?;
+                    } else {
+                        assert_eq!(url, "resolved");
+                        sent.send(()).unwrap();
+                    }
+                    Ok(("resolved".into(), ()))
+                })
+            },
+            |_, ()| Ok(0),
+        )
+        .unwrap();
+        let denied = ArchiveRoute::new(RELEASE);
+        let attempts = Cell::new(0);
+        for _ in 0..WORKERS {
+            assert_eq!(
+                denied.fetch::<()>(|_, _| {
+                    attempts.set(attempts.get() + 1);
+                    Err("update-http-status")
+                }),
+                Err("update-http-status")
+            );
+        }
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn expired_cdn_is_refreshed_once_across_concurrent_requests() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+        for error in [
+            "update-forbidden",
+            "update-unauthorized",
+            "update-http-status",
+        ] {
+            let route = ArchiveRoute::new(RELEASE);
+            route.fetch(|_, _| Ok(("expired".into(), ()))).unwrap();
+            let together = Barrier::new(WORKERS);
+            let refreshed = AtomicUsize::new(0);
+            run_pool(
+                WORKERS,
+                |_| {
+                    route.fetch(|url, _| match url {
+                        "expired" => {
+                            together.wait();
+                            Err(error)
+                        }
+                        RELEASE => {
+                            refreshed.fetch_add(1, Ordering::Relaxed);
+                            Ok(("new".into(), ()))
+                        }
+                        "new" => Ok(("new".into(), ())),
+                        _ => panic!("unexpected route"),
+                    })
+                },
+                |_, ()| Ok(0),
+            )
+            .unwrap();
+            assert_eq!(refreshed.load(Ordering::Relaxed), 1);
+            let attempts = Cell::new(0);
+            assert_eq!(
+                route.fetch::<()>(|_, _| {
+                    attempts.set(attempts.get() + 1);
+                    Err(error)
+                }),
+                Err(error)
+            );
+            assert_eq!(attempts.get(), 2);
+        }
+        for (suffix, ok) in [
+            ("0123456789ab.files.json", true),
+            ("0123456789AB.files.json", false),
+            ("0123456789ab.files.json?x", false),
+        ] {
+            assert_eq!(
+                private_update::target(&format!("{PUBLIC_DOWNLOAD}Fuze-Rust-{suffix}")).is_ok(),
+                ok
+            );
+        }
     }
     #[test]
     fn redirects_strip_authorization_and_never_return_to_api() {
@@ -980,7 +1232,7 @@ mod tests {
     }
     #[test]
     fn bounded_parallel_chunks_preserve_order_and_reject_short_ranges() {
-        let total = 4 * 1024 * 1024 + 17;
+        let total = 14 * CHUNK + 17;
         let active = std::sync::atomic::AtomicUsize::new(0);
         let peak = std::sync::atomic::AtomicUsize::new(0);
         let mut out = Vec::new();
@@ -992,7 +1244,7 @@ mod tests {
                 let count = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 peak.fetch_max(count, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                let result = vec![(offset / (1024 * 1024)) as u8; length as usize];
+                let result = vec![(offset / CHUNK) as u8; length as usize];
                 active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(result)
             },
@@ -1000,10 +1252,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len() as u64, total);
-        for (i, block) in out.chunks(1024 * 1024).enumerate() {
+        for (i, block) in out.chunks(CHUNK as usize).enumerate() {
             assert!(block.iter().all(|b| *b == i as u8));
         }
-        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= 4);
+        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= WORKERS);
         assert_eq!(
             transfer_chunks(0, 16, &mut Vec::new(), &|_, _| Ok(vec![]), &|| false),
             Err("update-range")
@@ -1021,18 +1273,18 @@ mod tests {
         let mut out = Vec::new();
         transfer_chunks(
             0,
-            5 * 1024 * 1024,
+            15 * CHUNK,
             &mut out,
             &|offset, length| {
-                let index = offset / (1024 * 1024);
-                if index == 1 {
+                let index = offset / CHUNK;
+                if index == 0 {
                     ready
                         .lock()
                         .unwrap()
                         .recv_timeout(std::time::Duration::from_secs(2))
                         .map_err(|_| "validation-window-stalled")?;
                 }
-                if index == 4 {
+                if index == BUFFERED as u64 {
                     started.send(()).unwrap();
                 }
                 Ok(vec![index as u8; length as usize])
@@ -1040,18 +1292,18 @@ mod tests {
             &|| false,
         )
         .unwrap();
-        for (index, block) in out.chunks(1024 * 1024).enumerate() {
+        for (index, block) in out.chunks(CHUNK as usize).enumerate() {
             assert!(block.iter().all(|b| *b == index as u8));
         }
         let calls = std::sync::atomic::AtomicUsize::new(0);
         assert_eq!(
             transfer_chunks(
                 0,
-                5 * 1024 * 1024,
+                6 * CHUNK,
                 &mut Vec::new(),
                 &|offset, _| {
                     calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Err(if offset == 1024 * 1024 {
+                    Err(if offset == CHUNK {
                         "update-access-or-release"
                     } else {
                         "update-network"
@@ -1061,7 +1313,7 @@ mod tests {
             ),
             Err("update-access-or-release")
         );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1 + 5 * 3);
     }
     #[test]
     fn full_fallback_is_once_and_cancellation_never_retries() {

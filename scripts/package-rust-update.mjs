@@ -20,9 +20,10 @@ for(const e of entries){
  if(data.length!==e.header.size)throw new Error('Invalid update file size')
  const packed=deflateRawSync(data,{level:6})
  if(packed.length>128*1024*1024)throw new Error('Invalid compressed update size')
- files.push({path:updatePath(e.entryName),size:data.length,compressed:packed.length,packed})
+ files.push({path:updatePath(e.entryName),size:data.length,compressed:packed.length,sha256:createHash('sha256').update(data).digest('hex'),packed})
 }
-const index=Buffer.from(JSON.stringify({schema:1,revision,files:files.map(({packed,...f})=>f)}))
+// Deployed installers reject unknown fields in the FUZEUP01 index.
+const index=Buffer.from(JSON.stringify({schema:1,revision,files:files.map(({path,size,compressed})=>({path,size,compressed}))}))
 if(index.length>512*1024)throw new Error('Invalid update index size')
 const header=Buffer.alloc(12);header.write('FUZEUP01');header.writeUInt32LE(index.length,8)
 const archive=`Fuze-Rust-${revision}.fuz`
@@ -38,6 +39,14 @@ try{
 const map=gzipSync(JSON.stringify({version:'2',files:[{name:'file',offset:0,sizes,checksums}]}))
 await writeFile(path.join(directory,archive+'.blockmap'),map)
 const manifest={schema:1,channel:'rust-preview',revision,sequence,archive,size:(await stat(path.join(directory,archive))).size,sha512:hash.digest('hex'),blockmap_sha256:createHash('sha256').update(map).digest('hex')}
+let offset=header.length+index.length
+const companion=JSON.stringify({schema:1,revision,archive_size:manifest.size,files:files.map(({path,size,sha256,compressed})=>{
+ const entry={path,size,sha256,offset,compressed}
+ offset+=compressed
+ return entry
+})})
+if(offset!==manifest.size||Buffer.byteLength(companion)>2*1024*1024)throw new Error('Invalid update file manifest')
+await writeFile(path.join(directory,`Fuze-Rust-${revision}.files.json`),companion)
 await writeFile(path.join(directory,'rust-update.json'),JSON.stringify(manifest,null,2))
 const build=JSON.parse(zip.readAsText('build.json'))
 const notes=await readFile(path.join(root,'docs/RELEASE_NOTES.md'),'utf8')

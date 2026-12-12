@@ -294,10 +294,83 @@ fn message(error: &str) -> &'static str {
             "清理预览已失效，请重新扫描后确认。"
         }
         "storage-reparse" => "目录包含链接，已停止清理；请重新扫描确认结果。",
+        "update-final-hash" => "下载包校验失败，当前版本未受影响，请重试。",
+        "update-file-in-use" | "install-close-preview-first" => {
+            "程序文件仍被占用，请退出其他 FUZE 实例后重试。"
+        }
+        "update-release-changed" => "线上版本已更新，请重新检查更新。",
         "update-helper-missing" => "缺少更新程序，请重新下载完整安装包。",
         "install-build" => "无法读取当前版本信息，请重新安装 FUZE。",
         _ => "操作未完成，请稍后重试。",
     }
+}
+fn format_live_progress(
+    live: &fuze_worker_host::update_progress::LiveProgress,
+) -> (String, String, f32, bool) {
+    if let Some(err) = live.error.as_deref() {
+        return (message(err).into(), String::new(), -1., false);
+    }
+    let mib = |b: u64| b as f64 / 1_048_576.0;
+    let mode_label = match live.mode {
+        6 => "文件级增量复用",
+        1 => "差分复用",
+        2 => "并发下载",
+        3 => "全量下载（已回退）",
+        4 => "整包校验",
+        5 => "断点续传",
+        _ => "准备中",
+    };
+    let (status, detail, fraction) = match live.stage {
+        0 | 1 => ("正在检查更新清单…".into(), String::new(), -1.),
+        2 if live.mode == 4 => (
+            "下载完成 · 正在校验完整性…".into(),
+            format!("完整包 {:.1} MiB · 校验通过前不会改动程序", mib(live.size)),
+            1.,
+        ),
+        2 => {
+            let pct = (live.permille as f32 / 10.0).clamp(0.0, 100.0);
+            let detail = if live.size > 0 {
+                let speed = mib(live.speed_bps);
+                let need = live.size.saturating_sub(live.reuse);
+                if live.reuse > 0 {
+                    format!(
+                        "{mode_label} · {:.1} MB/s · 已复用 {:.1} MiB · 已下载 {:.1} / {:.1} MiB",
+                        speed,
+                        mib(live.reuse),
+                        mib(live.received),
+                        mib(need)
+                    )
+                } else {
+                    format!(
+                        "{mode_label} · {:.1} MB/s · 已下载 {:.1} / {:.1} MiB",
+                        speed,
+                        mib(live.received),
+                        mib(live.size)
+                    )
+                }
+            } else {
+                format!("{mode_label} · 正在建立高速连接…")
+            };
+            (
+                format!("正在后台下载更新 · {pct:.1}%"),
+                detail,
+                (live.permille as f32 / 1000.0).clamp(0.0, 1.0),
+            )
+        }
+        3 => (
+            "下载完成 · 正在校验新版本…".into(),
+            "校验通过后将自动平滑切换，无需手动干预。".into(),
+            1.,
+        ),
+        4 | 5 | 6 => (
+            "校验通过 · 正在切换至新版本…".into(),
+            "即将自动重启 FUZE。".into(),
+            1.,
+        ),
+        _ => ("正在准备更新…".into(), String::new(), -1.),
+    };
+    let cancellable = live.stage < 4;
+    (status, detail, fraction, cancellable)
 }
 pub fn attach(
     ui: &Workbench,
@@ -314,6 +387,8 @@ pub fn attach(
             std::process::Child,
         )>,
     ));
+    let last_update_error = Rc::new(RefCell::new(None::<String>));
+    let cancel_requested = Rc::new(std::cell::Cell::new(false));
     let target = Rc::new(RefCell::new(String::new()));
     let startup_check = Rc::new(std::cell::Cell::new(!offline));
     let state = ui.global::<MaintenanceState>();
@@ -336,12 +411,25 @@ pub fn attach(
     let poll = timer.clone();
     let active_start = active.clone();
     let target_start = target.clone();
+    let err_start = last_update_error.clone();
+    let cancel_start = cancel_requested.clone();
     state.on_action(move |name| {
         let Some(ui) = weak.upgrade() else { return };
         let state = ui.global::<MaintenanceState>();
         if name == "cancel" {
             state.set_confirmation("".into());
             state.set_notice("已取消本次操作。".into());
+            return;
+        }
+        if name == "cancel-update" {
+            if let Some((_, child)) = active_start.borrow().as_ref() {
+                if fuze_worker_host::update_progress::request_cancel(child.id()) {
+                    cancel_start.set(true);
+                    state.set_update_cancellable(false);
+                    state.set_update_status("正在取消更新…".into());
+                    state.set_notice("正在取消后台下载，当前版本不受影响。".into());
+                }
+            }
             return;
         }
         if state.get_busy() {
@@ -403,11 +491,17 @@ pub fn attach(
             match result {
                 Ok(update) => {
                     *active_start.borrow_mut() = Some(update);
+                    *err_start.borrow_mut() = None;
+                    cancel_start.set(false);
                     state.set_updating(true);
+                    state.set_update_cancellable(true);
                     state.set_update_fraction(-1.);
+                    state.set_update_detail("正在连接更新源并检查本地可复用文件…".into());
                     state.set_busy(true);
                     state.set_confirmation("".into());
-                    state.set_notice("正在后台下载，完成后自动更新并重启；识别继续运行。".into());
+                    state.set_notice(
+                        "正在后台静默下载，进度实时显示在设置页；识别继续运行。".into(),
+                    );
                     poll.restart();
                 }
                 Err(e) => state.set_notice(message(e).into()),
@@ -465,26 +559,41 @@ pub fn attach(
             {
                 let mut slot = active.borrow_mut();
                 if let Some((signal, child)) = slot.as_mut() {
-                    if let (Some(ui), Some((stage, done))) = (
-                        weak.upgrade(),
-                        fuze_worker_host::update_progress::process_progress(child.id()),
-                    ) {
+                    if let Some(ui) = weak.upgrade() {
                         let state = ui.global::<MaintenanceState>();
-                        state.set_updating(stage != 255);
-                        state.set_update_fraction(if stage == 2 {
-                            done as f32 / 1000.
-                        } else {
-                            -1.
-                        });
-                        state.set_update_status(
-                            match stage {
-                                255 => "更新未完成，请查看更新窗口中的具体原因。".into(),
-                                2 => format!("正在下载更新 · {:.1}%", done as f32 / 10.),
-                                3 => "下载完成，正在校验…".into(),
-                                _ => "正在准备更新…".into(),
+                        if let Some(live) =
+                            fuze_worker_host::update_progress::process_live_progress(child.id())
+                        {
+                            if let Some(err) = &live.error {
+                                *last_update_error.borrow_mut() = Some(err.clone());
                             }
-                            .into(),
-                        );
+                            let (status, detail, fraction, cancellable) =
+                                format_live_progress(&live);
+                            state.set_updating(live.error.is_none());
+                            state.set_update_cancellable(cancellable && !cancel_requested.get());
+                            state.set_update_fraction(fraction);
+                            state.set_update_status(status.into());
+                            state.set_update_detail(detail.into());
+                        } else if let Some((stage, done)) =
+                            fuze_worker_host::update_progress::process_progress(child.id())
+                        {
+                            state.set_updating(stage != 255);
+                            state.set_update_cancellable(stage < 4 && !cancel_requested.get());
+                            state.set_update_fraction(if stage == 2 {
+                                done as f32 / 1000.
+                            } else {
+                                -1.
+                            });
+                            state.set_update_status(
+                                match stage {
+                                    255 => "更新未完成，请稍后重试。".into(),
+                                    2 => format!("正在后台下载更新 · {:.1}%", done as f32 / 10.),
+                                    3 => "下载完成，正在校验…".into(),
+                                    _ => "正在准备更新…".into(),
+                                }
+                                .into(),
+                            );
+                        }
                     }
                     if signal.ready() {
                         // Normal shutdown already joins capture/OCR and releases the instance lock.
@@ -496,14 +605,31 @@ pub fn attach(
                         let _ = slint::quit_event_loop();
                         return;
                     }
-                    if child.try_wait().ok().flatten().is_some() {
+                    if let Ok(Some(exit)) = child.try_wait() {
+                        let final_live =
+                            fuze_worker_host::update_progress::process_live_progress(child.id());
+                        if let Some(err) = final_live.and_then(|l| l.error) {
+                            *last_update_error.borrow_mut() = Some(err);
+                        }
                         *slot = None;
                         if let Some(ui) = weak.upgrade() {
-                            ui.global::<MaintenanceState>().set_busy(false);
-                            ui.global::<MaintenanceState>().set_updating(false);
-                            ui.global::<MaintenanceState>().set_notice(
-                                "更新已结束，当前 FUZE 继续运行；可重新检查更新。".into(),
-                            );
+                            let state = ui.global::<MaintenanceState>();
+                            state.set_busy(false);
+                            state.set_updating(false);
+                            state.set_update_cancellable(false);
+                            state.set_update_fraction(-1.);
+                            state.set_update_detail("".into());
+                            let notice = if cancel_requested.replace(false) {
+                                "已取消本次更新，当前版本继续运行。".to_owned()
+                            } else if let Some(err) = last_update_error.borrow_mut().take() {
+                                message(&err).to_owned()
+                            } else if exit.success() {
+                                "已是最新版本。".to_owned()
+                            } else {
+                                "更新未完成，当前 FUZE 继续运行；可重新检查更新。".to_owned()
+                            };
+                            state.set_update_status(notice.clone().into());
+                            state.set_notice(notice.into());
                         }
                         if let Some(timer) = tick.upgrade() {
                             timer.stop();
