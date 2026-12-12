@@ -10,7 +10,7 @@ import {playerPath as previewPath} from './rust-bundle-policy.mjs'
 import {makeRuntimeContract} from './rust-runtime-contract.mjs'
 const revision=execFileSync('git',['rev-parse','--short=12','HEAD'],{cwd:root,encoding:'utf8',windowsHide:true}).trim()
 const version=(await readFile(path.join(root,'rust/app-version.txt'),'utf8')).trim()
-if(!/^0\.7\.(0|[1-9]\d*)$/.test(version))throw new Error('Invalid application version')
+if(!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version))throw new Error('Invalid application version')
 if(!/^[a-f0-9]{12}$/.test(revision))throw new Error('Invalid revision')
 const releaseChannel=process.env.FUZE_RELEASE_CHANNEL || 'preview'
 if(!['stable','preview'].includes(releaseChannel))throw new Error('Invalid release channel')

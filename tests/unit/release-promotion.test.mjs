@@ -65,5 +65,7 @@ test('retained downloads search beyond online releases and keep older Setup',asy
  const mk=(version,setup)=>({tag_name:`rust-v${version}`,assets:[{name:setup?`FUZE-Setup-${version}-windows-x64.exe`:`FUZE-${version}-windows-x64.zip`,state:'uploaded',size:10,browser_download_url:version}]});
  const result=await retainedDownloads(async()=>++calls===1?Array(100).fill(empty):[mk('0.7.14',false),mk('0.7.13',true)],'api');
  assert.equal(calls,2);assert.equal(result.zip.version,'0.7.14');assert.equal(result.setup.version,'0.7.13');
+ const minorBump=await retainedDownloads(async()=>[mk('0.7.19',false),mk('0.8.0',false),mk('0.7.19',true),mk('0.8.0',true)],'api');
+ assert.equal(minorBump.zip.version,'0.8.0');assert.equal(minorBump.setup.version,'0.8.0');
  await assert.rejects(retainedDownloads(async()=>[empty],'api'),/No retained/);
 });

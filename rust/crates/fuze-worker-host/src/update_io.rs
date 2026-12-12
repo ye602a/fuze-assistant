@@ -2,12 +2,16 @@
 //! Release distribution follows the user's system proxy routing, without ambient authentication.
 use crate::Result;
 use std::{
+    collections::HashMap,
     ffi::c_void,
     ptr::{null, null_mut},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{Networking::WinHttp::*, Security::Cryptography::*};
 struct Handle(*mut c_void);
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
 struct TransferTrace {
     enabled: bool,
     started: Instant,
@@ -43,14 +47,132 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 fn access_type(host: &str) -> u32 {
-    // Match the existing desktop updater's system routing only for fixed release hosts.
-    // Other data requests retain their existing direct policy; LCU uses a separate client.
+    // Allowlisted public HTTPS endpoints follow the user's Windows system proxy routing
+    // (without ambient authentication); loopback/unknown hosts remain strictly direct.
     match host {
         "api.github.com"
         | "github.com"
         | "release-assets.githubusercontent.com"
-        | "objects.githubusercontent.com" => WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        | "objects.githubusercontent.com"
+        | "data.aramkit.cn"
+        | "arammayhem.com"
+        | "ddragon.leagueoflegends.com"
+        | "raw.communitydragon.org"
+        | "game.gtimg.cn"
+        | "mlol.qt.qq.com" => WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         _ => WINHTTP_ACCESS_TYPE_NO_PROXY,
+    }
+}
+fn open_session(access: u32) -> Result<Handle> {
+    unsafe {
+        let session = handle(WinHttpOpen(
+            wide("Fuze-Rust-update").as_ptr(),
+            access,
+            null(),
+            null(),
+            0,
+        ))?;
+        if WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 20000) == 0 {
+            return Err("update-network");
+        }
+        // Raise per-host connection ceiling so concurrent chunk/data workers never queue behind
+        // WinHTTP's legacy 2-connection HTTP/1.1 default.
+        let max_conns: u32 = 16;
+        let _ = WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_MAX_CONNS_PER_SERVER,
+            (&max_conns as *const u32).cast(),
+            4,
+        );
+        // Best-effort HTTP/2 multiplexing over TLS (Win10 1607+); silently falls back to HTTP/1.1 Keep-Alive.
+        let http2: u32 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        let _ = WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+            (&http2 as *const u32).cast(),
+            4,
+        );
+        Ok(session)
+    }
+}
+fn shared_session(access: u32) -> Result<&'static Handle> {
+    static PROXY_SESSION: OnceLock<Mutex<Option<&'static Handle>>> = OnceLock::new();
+    static DIRECT_SESSION: OnceLock<Mutex<Option<&'static Handle>>> = OnceLock::new();
+    let slot = if access == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY {
+        PROXY_SESSION.get_or_init(|| Mutex::new(None))
+    } else {
+        DIRECT_SESSION.get_or_init(|| Mutex::new(None))
+    };
+    let mut guard = slot.lock().map_err(|_| "update-network")?;
+    if let Some(handle) = *guard {
+        return Ok(handle);
+    }
+    let leaked: &'static Handle = Box::leak(Box::new(open_session(access)?));
+    *guard = Some(leaked);
+    Ok(leaked)
+}
+/// Thread-safe per-host WinHTTP connection pool. Holding an `Arc<Handle>` keeps the
+/// parent connection handle alive until every concurrent request opened on it finishes.
+fn pooled_connection(host: &str) -> Result<Arc<Handle>> {
+    static POOL: OnceLock<Mutex<HashMap<(u32, String), Arc<Handle>>>> = OnceLock::new();
+    let access = access_type(host);
+    let key = (access, host.to_ascii_lowercase());
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = pool.lock() {
+        if let Some(existing) = map.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+    let session = shared_session(access)?;
+    let created =
+        Arc::new(unsafe { handle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))? });
+    if let Ok(mut map) = pool.lock() {
+        if let Some(existing) = map.get(&key) {
+            return Ok(existing.clone());
+        }
+        if map.len() >= 32 {
+            map.clear();
+        }
+        map.insert(key, created.clone());
+    }
+    Ok(created)
+}
+fn is_transient(error: &str) -> bool {
+    matches!(
+        error,
+        "update-network" | "update-cancelled-or-timeout" | "update-rate-limited"
+    )
+}
+/// Bounded cancellable retry with short backoff for transient transport faults only.
+pub(crate) fn retry_transient<T>(
+    cancel: &dyn Fn() -> bool,
+    max_retries: u8,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut attempt = 0u8;
+    loop {
+        if cancel() {
+            return Err("update-cancelled-or-timeout");
+        }
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt < max_retries && !cancel() && is_transient(error) => {
+                attempt += 1;
+                let backoff_ms = match attempt {
+                    1 => 300u64,
+                    2 => 900,
+                    _ => 1800,
+                };
+                let until = Instant::now() + Duration::from_millis(backoff_ms);
+                while Instant::now() < until {
+                    if cancel() {
+                        return Err("update-cancelled-or-timeout");
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 fn handle(p: *mut c_void) -> Result<Handle> {
@@ -133,7 +255,9 @@ pub fn aramkit_get(path: &str, limit: usize, cancel: &dyn Fn() -> bool) -> Resul
     {
         return Err("update-url");
     }
-    get(fuze_data::aramkit::HOST, path, limit, None, None, cancel)
+    retry_transient(cancel, 2, || {
+        get(fuze_data::aramkit::HOST, path, limit, None, None, cancel)
+    })
 }
 /// Callers select a fixed host and path through the private-channel policy, never LCU auth.
 pub(crate) fn get(
@@ -187,17 +311,7 @@ pub(crate) fn transfer(
     };
     check()?;
     unsafe {
-        let session = handle(WinHttpOpen(
-            wide("Fuze-Rust-update").as_ptr(),
-            access_type(host),
-            null(),
-            null(),
-            0,
-        ))?;
-        if WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 20000) == 0 {
-            return Err("update-network");
-        }
-        let connection = handle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
+        let connection = pooled_connection(host)?;
         let request = handle(WinHttpOpenRequest(
             connection.0,
             wide("GET").as_ptr(),
@@ -220,6 +334,18 @@ pub(crate) fn transfer(
             if WinHttpSetOption(request.0, name, (&value as *const u32).cast(), 4) == 0 {
                 return Err("update-network");
             }
+        }
+        // Enable transparent gzip/deflate decompression on full-body requests (JSON/manifests)
+        // to cut wire transfer 5-8x, while keeping byte-range binary transfers raw and exact.
+        if range.is_none() {
+            let decompression: u32 =
+                WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+            let _ = WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_DECOMPRESSION,
+                (&decompression as *const u32).cast(),
+                4,
+            );
         }
         let mut headers = if path.contains("/releases/tags/") || path.ends_with("/releases/latest")
         {
@@ -431,16 +557,18 @@ fn request_budget(limit: usize, ranged: bool) -> Duration {
 mod tests {
     use super::*;
     #[test]
-    fn system_proxy_routing_is_confined_to_release_distribution() {
+    fn system_proxy_routing_is_confined_to_allowlisted_public_hosts() {
         for host in [
             "api.github.com",
             "release-assets.githubusercontent.com",
             "objects.githubusercontent.com",
+            "data.aramkit.cn",
+            "arammayhem.com",
+            "ddragon.leagueoflegends.com",
         ] {
             assert_eq!(access_type(host), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
         }
         for host in [
-            "data.aramkit.cn",
             "localhost",
             "127.0.0.1",
             "api.github.com.other",
@@ -448,6 +576,37 @@ mod tests {
         ] {
             assert_eq!(access_type(host), WINHTTP_ACCESS_TYPE_NO_PROXY);
         }
+    }
+    #[test]
+    fn retry_transient_retries_network_faults_only_and_honors_cancel() {
+        let calls = std::cell::Cell::new(0);
+        let ok = retry_transient(&|| false, 2, || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n < 2 {
+                Err("update-network")
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(ok, Ok(42));
+        assert_eq!(calls.get(), 2);
+
+        calls.set(0);
+        let denied = retry_transient(&|| false, 2, || {
+            calls.set(calls.get() + 1);
+            Err::<(), _>("update-not-found")
+        });
+        assert_eq!(denied, Err("update-not-found"));
+        assert_eq!(calls.get(), 1);
+
+        calls.set(0);
+        let cancelled = retry_transient(&|| true, 2, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(cancelled, Err("update-cancelled-or-timeout"));
+        assert_eq!(calls.get(), 0);
     }
     #[test]
     fn fixed_buffer_preserves_short_read_eof_size_and_cancellation_boundaries() {
