@@ -10,7 +10,7 @@ import path from 'node:path';
 const onlineOnly=process.env.FUZE_ONLINE_ONLY==='true';
 const buildSetup=!onlineOnly&&process.env.FUZE_BUILD_SETUP!=='false';
 const version=process.env.FUZE_RELEASE_VERSION;
-if(!/^0\.7\.\d+$/.test(version||''))throw Error('Release version required');
+if(!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version||''))throw Error('Release version required');
 const source=process.env.SOURCE_SHA,revision=source?.slice(0,12),root=process.cwd();
 if(!/^[a-f0-9]{40}$/.test(source||''))throw Error('Source SHA required');
 const require=createRequire(path.join(root,'package.json')),AdmZip=require('adm-zip');

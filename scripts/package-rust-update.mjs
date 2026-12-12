@@ -50,7 +50,7 @@ await writeFile(path.join(directory,`Fuze-Rust-${revision}.files.json`),companio
 await writeFile(path.join(directory,'rust-update.json'),JSON.stringify(manifest,null,2))
 const build=JSON.parse(zip.readAsText('build.json'))
 const notes=await readFile(path.join(root,'docs/RELEASE_NOTES.md'),'utf8')
-if(build.revision!==revision||!/^0\.7\.\d+$/.test(build.version)||Buffer.byteLength(notes)>8192)throw new Error('Invalid update description')
+if(build.revision!==revision||!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(build.version)||Buffer.byteLength(notes)>8192)throw new Error('Invalid update description')
 const described=JSON.stringify({version:build.version,notes,manifest},null,2)
 if(Buffer.byteLength(described)>16384)throw new Error('Update description too large')
 await writeFile(path.join(directory,'rust-update-v2.json'),described)
