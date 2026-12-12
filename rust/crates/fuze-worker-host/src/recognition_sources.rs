@@ -48,7 +48,7 @@ pub fn load(roots: &[fuze_data::Root]) -> Result<(fuze_data::recognition::Catalo
     };
     Ok((chosen, summary))
 }
-pub fn refresh(cache: &Path, cancel: &dyn Fn() -> bool) -> Result<()> {
+pub fn refresh(cache: &Path, cancel: &(dyn Fn() -> bool + Sync)) -> Result<()> {
     prepare_refresh(cache, cancel)?.apply(cache)
 }
 pub(crate) struct Prepared {
@@ -77,66 +77,79 @@ impl Prepared {
         catalog.and(reference)
     }
 }
-pub(crate) fn prepare_refresh(cache: &Path, cancel: &dyn Fn() -> bool) -> Result<Prepared> {
+pub(crate) fn prepare_refresh(
+    cache: &Path,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Prepared> {
     let dir = cache
         .parent()
         .ok_or("recognition-root")?
         .join("recognition-data");
-    let catalog = (|| {
-        let bytes = crate::update_io::get(
-            "arammayhem.com",
-            "/data/v1/latest/augments.json",
-            2 * 1024 * 1024,
-            None,
-            None,
-            cancel,
-        )?;
-        let candidate = fuze_data::recognition::Catalog::parse(&bytes)?;
-        let old = load(&[fuze_data::Root {
-            path: cache.to_owned(),
-            source: fuze_data::Source::Cache,
-        }])?
-        .0;
-        if candidate.order() < old.order() {
-            return Err("recognition-older");
-        }
-        if cancel() {
-            return Err("recognition-cancelled");
-        }
-        if candidate == old {
-            return Ok(None);
-        }
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| "recognition-format")?;
-        Ok(Some(value))
-    })();
+    let (catalog, reference) = std::thread::scope(|scope| {
+        let cat = scope.spawn(|| {
+            let bytes = crate::update_io::retry_transient(cancel, 1, || {
+                crate::update_io::get(
+                    "arammayhem.com",
+                    "/data/v1/latest/augments.json",
+                    2 * 1024 * 1024,
+                    None,
+                    None,
+                    cancel,
+                )
+            })?;
+            let candidate = fuze_data::recognition::Catalog::parse(&bytes)?;
+            let old = load(&[fuze_data::Root {
+                path: cache.to_owned(),
+                source: fuze_data::Source::Cache,
+            }])?
+            .0;
+            if candidate.order() < old.order() {
+                return Err("recognition-older");
+            }
+            if cancel() {
+                return Err("recognition-cancelled");
+            }
+            if candidate == old {
+                return Ok(None);
+            }
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "recognition-format")?;
+            Ok(Some(value))
+        });
+        let patch_ref = scope.spawn(|| {
+            let bytes = crate::update_io::retry_transient(cancel, 1, || {
+                crate::update_io::get(
+                    "ddragon.leagueoflegends.com",
+                    "/api/versions.json",
+                    2 * 1024 * 1024,
+                    None,
+                    None,
+                    cancel,
+                )
+            })?;
+            let v: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "recognition-reference")?;
+            let patch = v[0]
+                .as_str()
+                .filter(|p| fuze_data::recognition::patch(p).is_some())
+                .ok_or("recognition-reference")?;
+            if cancel() {
+                return Err("recognition-cancelled");
+            }
+            let value = serde_json::json!({"patch":patch,"source":"riot-ddragon"});
+            let old = crate::update_channel::bounded(&dir.join("reference.json"), 4096)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            Ok((old.as_ref() != Some(&value)).then_some(value))
+        });
+        (
+            cat.join().unwrap_or(Err("recognition-worker")),
+            patch_ref.join().unwrap_or(Err("recognition-worker")),
+        )
+    });
     if cancel() {
         return Err("recognition-cancelled");
     }
-    let reference = (|| {
-        let bytes = crate::update_io::get(
-            "ddragon.leagueoflegends.com",
-            "/api/versions.json",
-            2 * 1024 * 1024,
-            None,
-            None,
-            cancel,
-        )?;
-        let v: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| "recognition-reference")?;
-        let patch = v[0]
-            .as_str()
-            .filter(|p| fuze_data::recognition::patch(p).is_some())
-            .ok_or("recognition-reference")?;
-        if cancel() {
-            return Err("recognition-cancelled");
-        }
-        let value = serde_json::json!({"patch":patch,"source":"riot-ddragon"});
-        let old = crate::update_channel::bounded(&dir.join("reference.json"), 4096)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        Ok((old.as_ref() != Some(&value)).then_some(value))
-    })();
     Ok(Prepared { catalog, reference })
 }
 

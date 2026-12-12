@@ -1,13 +1,17 @@
 //! Separate updater process UI; all network and install work stays on its worker thread.
 use std::{
+    fs,
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*,
+    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
+    UI::WindowsAndMessaging::*,
 };
 #[cfg(test)]
 pub(crate) static TEST_STATE: Mutex<()> = Mutex::new(());
@@ -51,6 +55,11 @@ pub fn reset_transfer() {
 pub fn transfer_event(event: crate::update_channel::TransferEvent) {
     use crate::update_channel::TransferEvent::*;
     match event {
+        Files { size, reuse } => {
+            SIZE.store(size, Ordering::Relaxed);
+            REUSE.store(reuse, Ordering::Relaxed);
+            MODE.store(6, Ordering::Release);
+        }
         Delta { size, reuse } => {
             SIZE.store(size, Ordering::Relaxed);
             REUSE.store(reuse, Ordering::Relaxed);
@@ -135,6 +144,7 @@ fn status_text(view: View) -> String {
         3 => "已回退全量下载 · 差分未成功",
         4 => "正在校验完整包 · 校验通过前不会安装",
         5 => "继续上次下载 · 保留片段仍须整包校验",
+        6 => "按文件更新 · 复用本机已校验的文件",
         _ => "正在准备下载方案",
     });
     format!(
@@ -194,6 +204,100 @@ pub fn present_for_handoff() -> crate::Result<()> {
     Ok(())
 }
 const QUERY_PROGRESS: u32 = WM_APP + 42;
+const CANCEL_UPDATE: u32 = WM_APP + 43;
+
+/// Stage 2 modes: 0 planning, 1 delta, 2 full, 3 fallback, 4 verifying,
+/// 5 resume, 6 direct files. Byte counters use compressed transport units.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct LiveProgress {
+    pub stage: u8,
+    pub mode: u8,
+    pub permille: u32,
+    pub received: u64,
+    pub reuse: u64,
+    pub size: u64,
+    pub speed_bps: u64,
+    pub error: Option<String>,
+}
+
+fn status_path(pid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("fuze-update-status-{pid}.json"))
+}
+
+pub fn process_live_progress(pid: u32) -> Option<LiveProgress> {
+    let bytes = crate::update_channel::bounded(&status_path(pid), 4096).ok()?;
+    let status: LiveProgress = serde_json::from_slice(&bytes).ok()?;
+    (status.permille <= 1000).then_some(status)
+}
+
+struct StatusFile(PathBuf);
+impl StatusFile {
+    fn publish(&self, view: View, speed: u64, error: Option<&str>) {
+        use std::io::Write;
+        let status = LiveProgress {
+            stage: view.stage,
+            mode: view.mode,
+            permille: PERMILLE.load(Ordering::Relaxed) as u32,
+            received: view.received,
+            reuse: view.reuse,
+            size: view.size,
+            speed_bps: speed,
+            error: error.map(str::to_owned),
+        };
+        // A reader sees either complete snapshot. IPC failure must never abort installation.
+        let Ok(bytes) = serde_json::to_vec(&status) else {
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = self.0.with_extension(format!("{stamp}.tmp"));
+        let Ok(mut file) = fs::File::create_new(&tmp) else {
+            return;
+        };
+        let written = file.write_all(&bytes).is_ok();
+        drop(file);
+        if !written || fs::rename(&tmp, &self.0).is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+impl Drop for StatusFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Returns true only if the target updater accepted cancellation before handoff.
+pub fn request_cancel(pid: u32) -> bool {
+    unsafe {
+        let mut hwnd = null_mut();
+        let class = wide("FuzeRustUpdateProgress");
+        loop {
+            hwnd = FindWindowExW(null_mut(), hwnd, class.as_ptr(), null());
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner == pid {
+                let mut accepted = 0;
+                return SendMessageTimeoutW(
+                    hwnd,
+                    CANCEL_UPDATE,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    500,
+                    &mut accepted,
+                ) != 0
+                    && accepted == 1;
+            }
+        }
+    }
+}
+
 static PERMILLE: AtomicU64 = AtomicU64::new(0);
 /// Returns stage and real per-mille progress from this updater's window only.
 pub fn process_progress(pid: u32) -> Option<(u8, u32)> {
@@ -227,8 +331,101 @@ pub fn process_progress(pid: u32) -> Option<(u8, u32)> {
     }
     q.result
 }
+// Win32 COLORREF stores red in the low byte.
+const BACKGROUND: COLORREF = 0x191407;
+const PANEL: COLORREF = 0x231c0b;
+const IVORY: COLORREF = 0xd2e6f0;
+const GOLD: COLORREF = 0x3c9bc8;
+const TEXT_WIDTH: i32 = 520;
+const TEXT_HEIGHT: i32 = 94;
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        attribute: u32,
+        value: *const std::ffi::c_void,
+        size: u32,
+    ) -> i32;
+}
+
+struct Font(HFONT);
+impl Font {
+    unsafe fn new(height: i32, weight: i32) -> Self {
+        Self(CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        ))
+    }
+}
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => {
+            let dc = w as HDC;
+            let mut bounds = std::mem::zeroed();
+            GetClientRect(hwnd, &mut bounds);
+            SetDCBrushColor(dc, BACKGROUND);
+            FillRect(dc, &bounds, GetStockObject(DC_BRUSH));
+            1
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let dc = w as HDC;
+            let detail = GetDlgCtrlID(l as HWND) == 4;
+            let background = if detail { PANEL } else { BACKGROUND };
+            SetTextColor(dc, if detail { IVORY } else { GOLD });
+            SetBkColor(dc, background);
+            SetDCBrushColor(dc, background);
+            GetStockObject(DC_BRUSH) as LRESULT
+        }
+        WM_DRAWITEM if w == 2 => {
+            use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
+            let button = &*(l as *const DRAWITEMSTRUCT);
+            let dc = button.hDC;
+            let mut bounds = button.rcItem;
+            let brush = GetStockObject(DC_BRUSH);
+            let pressed = button.itemState & ODS_SELECTED != 0;
+            let edge = if button.itemState & ODS_DISABLED != 0 {
+                0x625646
+            } else {
+                GOLD
+            };
+            SetDCBrushColor(dc, if pressed { edge } else { PANEL });
+            FillRect(dc, &bounds, brush);
+            SetDCBrushColor(dc, edge);
+            FrameRect(dc, &bounds, brush);
+            let mut label = [0u16; 64];
+            let length = GetWindowTextW(button.hwndItem, label.as_mut_ptr(), label.len() as i32);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, if pressed { BACKGROUND } else { edge });
+            DrawTextW(
+                dc,
+                label.as_mut_ptr(),
+                length,
+                &mut bounds,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            1
+        }
         QUERY_PROGRESS => {
             ((if ERROR_SHOWN.load(Ordering::Acquire) {
                 255
@@ -238,19 +435,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 << 16
                 | (PERMILLE.load(Ordering::Relaxed) as usize + 1)) as LRESULT
         }
+        CANCEL_UPDATE => {
+            if STAGE.load(Ordering::Acquire) >= 4 || ERROR_SHOWN.load(Ordering::Acquire) {
+                return 0;
+            }
+            CANCEL.store(true, Ordering::Release);
+            1
+        }
         PRESENT_FOR_HANDOFF => {
+            if cancelled() {
+                return 0;
+            }
             ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetWindowTextW(
                 GetDlgItem(hwnd, 1),
                 wide("下载已完成 · 正在关闭 FUZE，随后替换文件").as_ptr(),
             );
-            windows_sys::Win32::Graphics::Gdi::RedrawWindow(
-                hwnd,
-                null(),
-                null_mut(),
-                0x0100 | 0x0001 | 0x0080,
-            );
+            RedrawWindow(hwnd, null(), null_mut(), 0x0100 | 0x0001 | 0x0080);
             (IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd)
                 as LRESULT
         }
@@ -274,6 +477,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
+    run_window(work, std::env::var_os("FUZE_UPDATE_READY").is_some())
+}
+
+fn parent_exited() -> bool {
+    use windows_sys::Win32::System::Threading::*;
+    let Some(pid) = std::env::var("FUZE_UPDATE_PARENT")
+        .ok()
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|&p| p > 0)
+    else {
+        return false;
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        exited
+    }
+}
+
+fn run_window(work: fn() -> crate::Result<()>, background: bool) -> crate::Result<()> {
     let locale = crate::i18n::locale();
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -282,7 +509,7 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
             lpfnWndProc: Some(proc),
             hInstance: instance,
             lpszClassName: class.as_ptr(),
-            hbrBackground: (16usize) as _,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..std::mem::zeroed()
         };
         if RegisterClassW(&wc) == 0 {
@@ -292,36 +519,37 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
             0,
             class.as_ptr(),
             wide("FUZE · 软件更新").as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            720,
-            480,
+            576,
+            352,
             null_mut(),
             null_mut(),
             instance,
             null(),
         );
         if hwnd.is_null() {
+            UnregisterClassW(class.as_ptr(), instance);
             return Err("update-window");
         }
-        // Override even a legacy launcher that supplied SW_HIDE at process creation.
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        ShowWindow(hwnd, SW_SHOW);
-        if IsWindowVisible(hwnd) == 0 {
-            DestroyWindow(hwnd);
-            return Err("update-window");
-        }
-        OWNER.store(hwnd as isize, Ordering::Release);
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        let dark: BOOL = 1;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
         CreateWindowExW(
             0,
             wide("STATIC").as_ptr(),
             wide("正在准备更新 · 下载完成后自动更新并重启").as_ptr(),
             WS_CHILD | WS_VISIBLE,
             20,
-            20,
-            660,
-            120,
+            18,
+            TEXT_WIDTH,
+            TEXT_HEIGHT,
             hwnd,
             1usize as HMENU,
             instance,
@@ -331,11 +559,11 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
             0,
             wide("BUTTON").as_ptr(),
             wide("取消").as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            560,
-            390,
-            110,
-            30,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+            432,
+            262,
+            108,
+            32,
             hwnd,
             2usize as HMENU,
             instance,
@@ -352,14 +580,18 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
             null(),
             WS_CHILD | WS_VISIBLE,
             20,
-            145,
-            660,
-            18,
+            118,
+            TEXT_WIDTH,
+            8,
             hwnd,
             3usize as HMENU,
             instance,
             null(),
         );
+        let empty = [0u16];
+        SetWindowTheme(bar, empty.as_ptr(), empty.as_ptr());
+        SendMessageW(bar, PBM_SETBKCOLOR, 0, PANEL as isize);
+        SendMessageW(bar, PBM_SETBARCOLOR, 0, GOLD as isize);
         SendMessageW(bar, PBM_SETRANGE32, 0, 1000);
         CreateWindowExW(
             0,
@@ -372,14 +604,45 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
                 | ES_READONLY as u32
                 | ES_AUTOVSCROLL as u32,
             20,
-            180,
-            660,
-            200,
+            144,
+            TEXT_WIDTH,
+            100,
             hwnd,
             4usize as HMENU,
             instance,
             null(),
         );
+        let title = Font::new(17, 500);
+        let body = Font::new(15, 400);
+        for (id, font) in [(1, &title), (2, &body), (4, &body)] {
+            SendMessageW(GetDlgItem(hwnd, id), WM_SETFONT, font.0 as usize, 1);
+        }
+        let padding = RECT {
+            left: 12,
+            top: 8,
+            right: TEXT_WIDTH - 30,
+            bottom: 94,
+        };
+        SendMessageW(
+            GetDlgItem(hwnd, 4),
+            EM_SETRECT,
+            0,
+            &padding as *const RECT as LPARAM,
+        );
+        if !background {
+            // A legacy launcher may have supplied SW_HIDE at process creation.
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            ShowWindow(hwnd, SW_SHOW);
+            if IsWindowVisible(hwnd) == 0 {
+                DestroyWindow(hwnd);
+                UnregisterClassW(class.as_ptr(), instance);
+                return Err("update-window");
+            }
+        }
+        OWNER.store(hwnd as isize, Ordering::Release);
+        PERMILLE.store(0, Ordering::Relaxed);
+        let status = StatusFile(status_path(std::process::id()));
+        status.publish(snapshot(), 0, None);
         let result = Arc::new(Mutex::new(None));
         let output = result.clone();
         std::thread::spawn(move || {
@@ -391,7 +654,8 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
         });
         let mut previous = None;
         let mut failed = None;
-        let mut speed_at = std::time::Instant::now();
+        let mut speed_at = Instant::now();
+        let mut published_at = speed_at;
         let mut speed_bytes = 0;
         let mut speed = 0.;
         let mut last_detail = String::new();
@@ -403,9 +667,13 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
             }
             if let Some(value) = result.lock().map_err(|_| "update-worker-failed")?.take() {
                 if let Err(error) = value {
-                    failed = Some(error);
+                    failed = Some((error, Instant::now()));
                     if !cancelled() {
-                        ERROR_SHOWN.store(true, Ordering::Release);
+                        status.publish(snapshot(), 0, Some(error));
+                        if background && IsWindowVisible(hwnd) == 0 && parent_exited() {
+                            ShowWindow(hwnd, SW_SHOWNORMAL);
+                            ShowWindow(hwnd, SW_SHOW);
+                        }
                         SetWindowTextW(
                             GetDlgItem(hwnd, 1),
                             wide(&format!(
@@ -417,7 +685,7 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
                                     "update-not-found" => "更新文件暂时不可用，请重新检查更新。",
                                     "update-proxy-auth" => "网络代理要求身份验证，请检查代理设置。",
                                     "update-rate-limited" => "请求暂时受限，请稍后重试。",
-                                    "update-final-hash" => "下载文件校验失败。",
+                                    "update-final-hash" | "update-file-hash" => "下载文件校验失败。",
                                     "update-compare-file" => "无法读取待更新文件。",
                                     "update-replace-file" => "无法写入程序文件。",
                                     "runtime-required" | "runtime-inspection-failed" => "无法读取所需运行库。",
@@ -456,6 +724,7 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
                             GetDlgItem(hwnd, 2),
                             1,
                         );
+                        ERROR_SHOWN.store(true, Ordering::Release);
                     }
                 } else {
                     OWNER.store(0, Ordering::Release);
@@ -464,22 +733,26 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
                     return value;
                 }
             }
-            if let Some(error) = failed {
-                if cancelled() {
+            if let Some((error, since)) = failed {
+                // Allow the desktop several poll intervals to consume a terminal
+                // error. A hidden updater must never wait for a manual close.
+                if cancelled()
+                    || (IsWindowVisible(hwnd) == 0 && since.elapsed() >= Duration::from_secs(1))
+                {
                     OWNER.store(0, Ordering::Release);
                     DestroyWindow(hwnd);
                     UnregisterClassW(class.as_ptr(), instance);
                     return Err(error);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                MsgWaitForMultipleObjects(0, null(), 0, 100, QS_ALLINPUT);
                 continue;
             }
             let view = snapshot();
-            if speed_at.elapsed().as_millis() >= 500 {
+            if speed_at.elapsed() >= Duration::from_millis(250) {
                 let bytes = received_bytes();
                 speed = bytes.saturating_sub(speed_bytes) as f64 / speed_at.elapsed().as_secs_f64();
                 speed_bytes = bytes;
-                speed_at = std::time::Instant::now();
+                speed_at = Instant::now();
             }
             let (done, total, current, recent) =
                 FILES.lock().map(|f| f.clone()).unwrap_or_default();
@@ -495,6 +768,12 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
                 0.
             };
             PERMILLE.store((fraction * 1000.) as u64, Ordering::Relaxed);
+            if published_at.elapsed() >= Duration::from_millis(250)
+                || previous.is_none_or(|p: View| (p.stage, p.mode) != (view.stage, view.mode))
+            {
+                status.publish(view, speed as u64, None);
+                published_at = Instant::now();
+            }
             SendMessageW(bar, PBM_SETPOS, (fraction * 1000.) as usize, 0);
             let detail = if view.stage == 4 || view.stage == 6 {
                 format!(
@@ -525,7 +804,7 @@ pub fn run(work: fn() -> crate::Result<()>) -> crate::Result<()> {
                 SetWindowTextW(GetDlgItem(hwnd, 1), wide(&status_text(view)).as_ptr());
                 previous = Some(view);
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            MsgWaitForMultipleObjects(0, null(), 0, 50, QS_ALLINPUT);
         }
     }
 }
@@ -583,6 +862,103 @@ mod tests {
         assert!(text.contains("update-replace-file"));
         assert!(text.contains("2 / 5"));
         assert!(text.contains("FUZE.exe"));
+    }
+    #[test]
+    fn live_snapshot_and_cancel_reach_only_the_hidden_updater_before_handoff() {
+        use super::*;
+        use std::{os::windows::process::CommandExt, process::Command};
+        const FIXTURE: &str = "fuze-hidden-ipc-fixture";
+        if std::env::var("FUZE_UPDATE_READY").as_deref() == Ok(FIXTURE) {
+            fn work() -> crate::Result<()> {
+                let hwnd = OWNER.load(Ordering::Acquire) as HWND;
+                assert!(!hwnd.is_null() && unsafe { IsWindowVisible(hwnd) == 0 });
+                STAGE.store(4, Ordering::Release);
+                assert!(!request_cancel(std::process::id()));
+                assert!(!cancelled());
+                transfer_event(crate::update_channel::TransferEvent::Files {
+                    size: 1000,
+                    reuse: 250,
+                });
+                received(500);
+                STAGE.store(2, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !cancelled() {
+                    assert!(Instant::now() < deadline, "no cancellation received");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+                Err("update-cancelled")
+            }
+            assert_eq!(run(work), Err("update-cancelled"));
+            return;
+        }
+        // Run just this inert worker in a separate process, using the same
+        // hidden-window path the installed desktop selects.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("update_progress::tests::live_snapshot_and_cancel_reach_only_the_hidden_updater_before_handoff")
+            .env("FUZE_UPDATE_READY", FIXTURE)
+            .env_remove("FUZE_UPDATE_PARENT")
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut live = None;
+        while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            live = process_live_progress(pid).filter(|p| p.speed_bps > 0 && p.stage == 2);
+            if live.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let legacy = process_progress(pid);
+        let wrong_pid = request_cancel(u32::MAX);
+        let accepted = request_cancel(pid);
+        let result = child.wait().unwrap();
+        let live = live.expect("no live progress");
+        assert_eq!((live.stage, live.mode, live.permille), (2, 6, 750));
+        assert_eq!((live.received, live.reuse, live.size), (500, 250, 1000));
+        assert_eq!(live.error, None);
+        assert_eq!(legacy, Some((2, 750)));
+        assert!(!wrong_pid && accepted && result.success());
+        assert!(process_live_progress(pid).is_none());
+        assert!(!request_cancel(pid));
+    }
+
+    #[test]
+    fn hidden_error_is_published_and_exits_without_a_manual_close() {
+        let _state = super::TEST_STATE.lock().unwrap();
+        use super::*;
+        CANCEL.store(false, Ordering::Release);
+        STAGE.store(2, Ordering::Release);
+        ERROR_SHOWN.store(false, Ordering::Release);
+        let observer = std::thread::spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if let Some(p) =
+                    process_live_progress(std::process::id()).filter(|p| p.error.is_some())
+                {
+                    let hwnd = OWNER.load(Ordering::Acquire) as HWND;
+                    return (
+                        p.error,
+                        !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) == 0 },
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            CANCEL.store(true, Ordering::Release);
+            (None, false)
+        });
+        let result = run_window(|| Err("update-file-hash"), true);
+        let observed = observer.join().unwrap();
+        CANCEL.store(false, Ordering::Release);
+        ERROR_SHOWN.store(false, Ordering::Release);
+        STAGE.store(0, Ordering::Release);
+        assert_eq!(result, Err("update-file-hash"));
+        assert_eq!(observed, (Some("update-file-hash".into()), true));
+        assert!(!status_path(std::process::id()).exists());
     }
     #[test]
     fn restart_failure_keeps_progress_visible_until_closed() {
@@ -657,7 +1033,6 @@ mod tests {
     #[test]
     fn hidden_native_progress_text_fits_without_input() {
         use super::*;
-        use windows_sys::Win32::Graphics::Gdi::*;
         unsafe {
             // Own hidden STATIC window only; no screen capture, show, focus or input calls.
             let hwnd = CreateWindowExW(
@@ -667,8 +1042,8 @@ mod tests {
                 WS_POPUP,
                 0,
                 0,
-                660,
-                120,
+                TEXT_WIDTH,
+                TEXT_HEIGHT,
                 null_mut(),
                 null_mut(),
                 GetModuleHandleW(null()),
@@ -677,10 +1052,12 @@ mod tests {
             assert!(!hwnd.is_null());
             let dc = GetDC(hwnd);
             assert!(!dc.is_null());
+            let font = Font::new(17, 500);
+            let prior = SelectObject(dc, font.0);
             let mut fits = true;
             for locale in ["zh-CN", "zh-TW", "en-US"] {
                 crate::i18n::set(locale);
-                for mode in 1..=5 {
+                for mode in 1..=6 {
                     let text = status_text(View {
                         stage: 2,
                         mode,
@@ -697,8 +1074,8 @@ mod tests {
                     let mut rect = RECT {
                         left: 0,
                         top: 0,
-                        right: 660,
-                        bottom: 120,
+                        right: TEXT_WIDTH,
+                        bottom: TEXT_HEIGHT,
                     };
                     let height = DrawTextW(
                         dc,
@@ -707,10 +1084,11 @@ mod tests {
                         &mut rect,
                         DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
                     );
-                    fits &= height > 0 && rect.bottom <= 120 && rect.right <= 660;
+                    fits &= height > 0 && rect.bottom <= TEXT_HEIGHT && rect.right <= TEXT_WIDTH;
                 }
             }
             let hidden = IsWindowVisible(hwnd) == 0;
+            SelectObject(dc, prior);
             ReleaseDC(hwnd, dc);
             DestroyWindow(hwnd);
             crate::i18n::set("zh-CN");

@@ -44,6 +44,15 @@ fn clean_dir(path: &Path) -> Result<()> {
     }
     fs::create_dir_all(path).map_err(|_| "data-update-directory")
 }
+fn write_staged(path: &Path, bytes: &[u8]) -> Result<()> {
+    clean_dir(path.parent().ok_or("data-update-path")?)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|_| "data-update-write")?;
+    f.write_all(bytes).map_err(|_| "data-update-write")
+}
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     clean_dir(path.parent().ok_or("data-update-path")?)?;
     let mut f = OpenOptions::new()
@@ -71,7 +80,7 @@ impl Drop for Stage {
         }
     }
 }
-pub fn refresh(root: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<String>> {
+pub fn refresh(root: &Path, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Vec<String>> {
     refresh_with(root, cancel, &|p, n, c| update_io::aramkit_get(p, n, c))
 }
 #[cfg(test)]
@@ -175,7 +184,7 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let dir = Stage(fs::canonicalize(dir).unwrap(), false);
-        let fetch = |path: &str, _: usize, _: &dyn Fn() -> bool| {
+        let fetch = |path: &str, _: usize, _: &(dyn Fn() -> bool + Sync)| {
             let tail = path.rsplit('/').next().unwrap();
             let name = if path.contains("champion-details/") {
                 format!("aramkit-detail-{tail}")
@@ -363,8 +372,8 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let dir = Stage(fs::canonicalize(dir).unwrap(), false);
-        let events = std::cell::RefCell::new(Vec::new());
-        let fetch = |p: &str, _: usize, _: &dyn Fn() -> bool| {
+        let events = std::sync::Mutex::new(Vec::new());
+        let fetch = |p: &str, _: usize, _: &(dyn Fn() -> bool + Sync)| {
             assert!(!p.contains("zh-TW") && !p.contains("en-US"));
             fixture(p, "1.0.0", false)
         };
@@ -374,13 +383,14 @@ mod tests {
                 &[],
                 Locale::ZhCn,
                 &|| false,
-                &|p| events.borrow_mut().push(p),
+                &|p| events.lock().unwrap().push(p),
                 &fetch
             ),
             Ok(true)
         );
         let counts: Vec<_> = events
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .filter(|p| p.total > 0)
             .map(|p| (p.completed, p.total))
@@ -428,13 +438,13 @@ mod tests {
 
         // A stopped transfer must keep both the previous pointer and honest partial progress.
         let before = fs::read(dir.0.join("current.json")).unwrap();
-        events.borrow_mut().clear();
+        events.lock().unwrap().clear();
         let interrupted = refresh_current_with(
             &dir.0,
             &roots,
             Locale::ZhCn,
             &|| false,
-            &|p| events.borrow_mut().push(p),
+            &|p| events.lock().unwrap().push(p),
             &|p, _, _| {
                 if p.ends_with("/items.json") {
                     Err("update-network")
@@ -445,7 +455,7 @@ mod tests {
         );
         assert_eq!(interrupted, Err("update-network"));
         assert_eq!(fs::read(dir.0.join("current.json")).unwrap(), before);
-        let events = events.borrow();
+        let events = events.lock().unwrap();
         let last = events.last().unwrap();
         assert_eq!((last.completed, last.total), (0, 0));
         assert!(last.message.contains("装备资料"));
@@ -453,15 +463,45 @@ mod tests {
         assert!(result_message(&Err("update-cancelled"), None).contains("已取消"));
         assert!(result_message(&Err("data-update-busy"), None).contains("正在进行"));
     }
+    #[test]
+    fn concurrent_base_and_detail_fetches_overlap_across_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!(
+            ".pending-fuze-concurrent-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dir = Stage(fs::canonicalize(dir).unwrap(), false);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        refresh_with(&dir.0, &|| false, &|p, _, _| {
+            if !p.ends_with("versions.json") {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                active.fetch_sub(1, Ordering::SeqCst);
+            }
+            fixture(p, "1.0.0", false)
+        })
+        .unwrap();
+        assert!(
+            peak.load(Ordering::SeqCst) >= 3,
+            "expected concurrent base fetches, got peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+    }
 }
-type Fetch<'a> = dyn Fn(&str, usize, &dyn Fn() -> bool) -> Result<Vec<u8>> + 'a;
+type Fetch<'a> = dyn Fn(&str, usize, &(dyn Fn() -> bool + Sync)) -> Result<Vec<u8>> + Sync + 'a;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
     pub message: String,
     pub completed: usize,
     pub total: usize,
 }
-type Report<'a> = dyn Fn(Progress) + 'a;
+type Report<'a> = dyn Fn(Progress) + Sync + 'a;
 pub fn result_message(result: &Result<bool>, supplemental_error: Option<&str>) -> String {
     let main = match result {
         Ok(true) => "推荐数据已更新，下次识别使用新数据。",
@@ -527,7 +567,11 @@ fn phase(report: &Report<'_>, message: &str) {
         ..Default::default()
     });
 }
-fn refresh_with(root: &Path, cancel: &dyn Fn() -> bool, fetch: &Fetch<'_>) -> Result<Vec<String>> {
+fn refresh_with(
+    root: &Path,
+    cancel: &(dyn Fn() -> bool + Sync),
+    fetch: &Fetch<'_>,
+) -> Result<Vec<String>> {
     refresh_for(root, &[Locale::ZhCn], cancel, fetch)
 }
 #[cfg(test)]
@@ -535,7 +579,7 @@ fn refresh_current_with(
     root: &Path,
     roots: &[Root],
     locale: Locale,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     report: &Report<'_>,
     fetch: &Fetch<'_>,
 ) -> Result<bool> {
@@ -545,7 +589,7 @@ pub(crate) fn refresh_guarded(
     root: &Path,
     roots: &[Root],
     locale: Locale,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     report: &Report<'_>,
     fetch: &Fetch<'_>,
     before_activate: &dyn Fn() -> Result<()>,
@@ -591,7 +635,7 @@ pub(crate) fn refresh_guarded(
 fn refresh_for(
     root: &Path,
     locales: &[Locale],
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     fetch: &Fetch<'_>,
 ) -> Result<Vec<String>> {
     refresh_for_progress(root, locales, cancel, fetch, &|_| {})
@@ -599,7 +643,7 @@ fn refresh_for(
 fn refresh_for_progress(
     root: &Path,
     locales: &[Locale],
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     fetch: &Fetch<'_>,
     report: &Report<'_>,
 ) -> Result<Vec<String>> {
@@ -608,7 +652,7 @@ fn refresh_for_progress(
 fn refresh_transaction(
     root: &Path,
     locales: &[Locale],
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
     fetch: &Fetch<'_>,
     report: &Report<'_>,
     before_activate: &dyn Fn() -> Result<()>,
@@ -653,19 +697,67 @@ fn refresh_transaction(
                 continue;
             }
         }
-        phase(report, "正在下载 ARAMKit 资料与统计…");
-        let read = |path: &str| -> Result<Value> {
-            check()?;
-            serde_json::from_slice(&fetch(path, 8 * 1024 * 1024, cancel)?)
-                .map_err(|_| "data-update-json")
+        phase(report, "正在并发下载英雄、海克斯与装备资料…");
+        let abort = std::sync::atomic::AtomicBool::new(false);
+        let is_aborted = || {
+            abort.load(std::sync::atomic::Ordering::Acquire)
+                || cancel()
+                || started.elapsed().as_secs() > 300
         };
-        let heroes = read(&release.resource(locale, "champions"))?;
-        let augments = read(&release.resource(locale, "augments"))?;
-        phase(report, "正在下载装备资料…");
-        let items = read(&release.resource(locale, "items"))?;
-        let spells = read(&release.resource(locale, "summoner-spells"))?;
-        let hero_ranks = read(&release.stats("champion-rankings"))?;
-        let augment_ranks = read(&release.stats("augment-rankings"))?;
+        let read = |path: &str| -> Result<Value> {
+            if is_aborted() {
+                return Err("data-update-cancelled");
+            }
+            let bytes = fetch(path, 8 * 1024 * 1024, &is_aborted)?;
+            serde_json::from_slice(&bytes).map_err(|_| "data-update-json")
+        };
+        let base_paths = [
+            release.resource(locale, "champions"),
+            release.resource(locale, "augments"),
+            release.resource(locale, "items"),
+            release.resource(locale, "summoner-spells"),
+            release.stats("champion-rankings"),
+            release.stats("augment-rankings"),
+        ];
+        let base_root_error = std::sync::Mutex::new(None::<&'static str>);
+        let mut base_values: Vec<Result<Value>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = base_paths
+                .iter()
+                .map(|p| {
+                    scope.spawn(|| {
+                        let res = read(p);
+                        if let Err(err) = res {
+                            abort.store(true, std::sync::atomic::Ordering::Release);
+                            if let Ok(mut slot) = base_root_error.lock() {
+                                if slot.is_none()
+                                    || (*slot == Some("data-update-cancelled")
+                                        && err != "data-update-cancelled")
+                                {
+                                    *slot = Some(err);
+                                }
+                            }
+                        }
+                        res
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(Err("data-update-worker")))
+                .collect()
+        });
+        if let Some(err) = base_root_error.into_inner().ok().flatten() {
+            return Err(err);
+        }
+        let mut take_base = |idx: usize| -> Result<Value> {
+            std::mem::replace(&mut base_values[idx], Err("data-update-json"))
+        };
+        let heroes = take_base(0)?;
+        let augments = take_base(1)?;
+        let items = take_base(2)?;
+        let spells = take_base(3)?;
+        let hero_ranks = take_base(4)?;
+        let augment_ranks = take_base(5)?;
         let catalog = fuze_data::aramkit::Catalog::new(
             release.clone(),
             locale,
@@ -691,42 +783,86 @@ fn refresh_transaction(
         )?;
         let relative = prefix(locale, version);
         let destination = stage.0.join(&relative);
+        let shards_dir = destination.join("champion-shards");
+        clean_dir(&shards_dir)?;
         let count = 4 + catalog.champions.len();
-        let mut completed = 0;
-        let mut total = 0usize;
-        let mut files = Vec::new();
-        let mut save = |name: &str, value: Value| -> Result<()> {
-            check()?;
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+        let total = std::sync::atomic::AtomicUsize::new(0);
+        let files = std::sync::Mutex::new(Vec::with_capacity(count));
+        let report_lock = std::sync::Mutex::new(());
+        let save = |name: &str, value: Value| -> Result<()> {
+            if is_aborted() {
+                return Err("data-update-cancelled");
+            }
             let bytes = serde_json::to_vec(&value).map_err(|_| "data-update-json")?;
-            total += bytes.len();
-            if bytes.len() > 32 * 1024 * 1024 || total > 128 * 1024 * 1024 {
+            let new_total = total
+                .fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(bytes.len());
+            if bytes.len() > 32 * 1024 * 1024 || new_total > 128 * 1024 * 1024 {
                 return Err("data-update-size");
             }
-            write(&destination.join(name), &bytes)?;
-            files.push(json!({"path":name,"bytes":bytes.len()}));
-            completed += 1;
-            report(Progress {
-                message: format!("已准备 · {completed}/{count} 个文件"),
-                completed,
-                total: count,
-            });
+            write_staged(&destination.join(name), &bytes)?;
+            if let Ok(mut list) = files.lock() {
+                list.push(json!({"path":name,"bytes":bytes.len()}));
+            }
+            if let Ok(_guard) = report_lock.lock() {
+                let done = completed.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                report(Progress {
+                    message: format!("已准备 · {done}/{count} 个文件"),
+                    completed: done,
+                    total: count,
+                });
+            }
             Ok(())
         };
         report(Progress {
-            message: "正在整理英雄、海克斯与装备资料…".into(),
+            message: "正在并发整理英雄、海克斯与装备资料…".into(),
             completed: 0,
             total: count,
         });
         for (name, value) in catalog.documents() {
             save(&name, value)?;
         }
-        for id in catalog.champions.keys() {
-            let value = read(&release.stats(&format!("champion-details/{id}")))?;
-            save(
-                &format!("champion-shards/{id}.json"),
-                catalog.detail(*id, &value)?,
-            )?;
+        let ids: Vec<u32> = catalog.champions.keys().copied().collect();
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let first_error = std::sync::Mutex::new(None::<&'static str>);
+        let workers = ids.len().clamp(1, 8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if is_aborted() {
+                        break;
+                    }
+                    let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&id) = ids.get(idx) else {
+                        break;
+                    };
+                    let step = (|| -> Result<()> {
+                        let value = read(&release.stats(&format!("champion-details/{id}")))?;
+                        let detail = catalog.detail(id, &value)?;
+                        save(&format!("champion-shards/{id}.json"), detail)
+                    })();
+                    if let Err(err) = step {
+                        abort.store(true, std::sync::atomic::Ordering::Release);
+                        if let Ok(mut slot) = first_error.lock() {
+                            if slot.is_none()
+                                || (*slot == Some("data-update-cancelled")
+                                    && err != "data-update-cancelled")
+                            {
+                                *slot = Some(err);
+                            }
+                        }
+                        break;
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_error.into_inner().ok().flatten() {
+            return Err(err);
         }
+        check()?;
+        let mut files = files.into_inner().map_err(|_| "data-update-write")?;
+        files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
         let manifest = json!({"source":fuze_data::aramkit::SOURCE,"locale":locale.code(),"dataVersion":version,"gamePatch":release.patch,"dataDate":release.date,"dataPath":release.data,"resourcePath":release.resources,"files":files});
         write(
             &destination.join("manifest.json"),

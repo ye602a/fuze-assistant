@@ -7,7 +7,7 @@ import {verifyBinaries} from './verify-binaries.mjs';
 import {releaseBody} from './release-body.mjs';
 const api='https://api.github.com/repos/ye602a/fuze-assistant';
 const version=process.env.FUZE_RELEASE_VERSION;
-if(!/^0\.7\.\d+$/.test(version||''))throw Error('Invalid version');
+if(!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version||''))throw Error('Invalid version');
 const out=path.resolve('rust/artifacts/repackage'),tag=`rust-v${version}`;
 const hash=(bytes,algorithm='sha256')=>createHash(algorithm).update(bytes).digest('hex');
 async function request(url,method='GET',body,raw=false){

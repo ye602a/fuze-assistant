@@ -57,6 +57,7 @@ fn recent(s: &Snapshot, at: u64) -> bool {
     })
 }
 impl Cache {
+    #[cfg(test)]
     fn get(
         &mut self,
         id: u32,
@@ -127,35 +128,79 @@ pub fn fetch(id: u32, cancel: &dyn Fn() -> bool) -> Result<Snapshot> {
     if id == 0 || id > 10000 {
         return Err("tencent-champion");
     }
+    if cancel() {
+        return Err("tencent-cancelled");
+    }
+    let at = now();
+    let file = path(id);
     let store = CACHE.get_or_init(|| Mutex::new(Cache::default()));
-    let mut cache = loop {
+    let previous = {
+        let mut cache = store.lock().map_err(|_| "tencent-cache")?;
+        if !cache.entries.contains_key(&id) {
+            if let Some(p) = &file {
+                if let Ok(bytes) =
+                    crate::update_channel::bounded(p, (fuze_data::tencent::LIMIT * 5) as u64)
+                {
+                    if let Ok(entry) = serde_json::from_slice::<Entry>(&bytes) {
+                        cache.entries.insert(id, entry);
+                    }
+                }
+            }
+        }
+        let prev = cache
+            .entries
+            .get(&id)
+            .filter(|e| e.fetched <= at && at - e.fetched <= 2 * 86400)
+            .and_then(|e| fuze_data::tencent::parse(&e.bytes, id).ok())
+            .filter(|s| recent(s, at));
+        if prev.is_some()
+            && cache
+                .entries
+                .get(&id)
+                .is_some_and(|e| at - e.fetched < FRESH)
+        {
+            return Ok(prev.unwrap());
+        }
+        if cache.retry.get(&id).is_some_and(|t| *t > at) {
+            return prev.ok_or("tencent-unavailable");
+        }
+        cache.retry.insert(id, at + 300);
+        prev
+    };
+    // Perform network I/O outside the global cache mutex.
+    let result = crate::update_io::get(
+        "mlol.qt.qq.com",
+        &format!("{}{id}", fuze_data::tencent::DETAIL_PATH),
+        fuze_data::tencent::LIMIT,
+        None,
+        None,
+        cancel,
+    )
+    .and_then(|bytes| {
+        let snapshot = fuze_data::tencent::parse(&bytes, id)?;
+        if !recent(&snapshot, at) || previous.as_ref().is_some_and(|p| snapshot.date < p.date) {
+            return Err("tencent-date");
+        }
         if cancel() {
             return Err("tencent-cancelled");
         }
-        match store.try_lock() {
-            Ok(cache) => break cache,
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err("tencent-cache"),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(20))
-            }
+        let entry = Entry { fetched: at, bytes };
+        if let Some(file) = &file {
+            let _ = crate::preferences::save_json(file, &entry);
         }
-    };
-    cache.get(
-        id,
-        now(),
-        path(id),
-        &|| {
-            crate::update_io::get(
-                "mlol.qt.qq.com",
-                &format!("{}{id}", fuze_data::tencent::DETAIL_PATH),
-                fuze_data::tencent::LIMIT,
-                None,
-                None,
-                cancel,
-            )
-        },
-        cancel,
-    )
+        if let Ok(mut cache) = store.lock() {
+            if cache.entries.len() >= 16 {
+                cache.entries.clear();
+                cache.retry.retain(|_, v| *v > at);
+            }
+            cache.entries.insert(id, entry);
+        }
+        Ok(snapshot)
+    });
+    if cancel() {
+        return Err("tencent-cancelled");
+    }
+    result.or_else(|e| previous.ok_or(e))
 }
 pub struct Supplement {
     pub detail: Detail,

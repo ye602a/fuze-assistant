@@ -36,7 +36,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content rust/app-version.txt -Raw).Trim()
-          if ($version -notmatch '^0\.7\.\d+$') { throw 'invalid-release-version' }
+          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'invalid-release-version' }
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
           $response = Invoke-WebRequest -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/rust-v$version" -Headers $headers -SkipHttpErrorCheck
           if ($response.StatusCode -eq 200) { throw 'Version already published. Bump app version before building.' }
@@ -45,7 +45,7 @@ jobs:
           $description = @($preview.assets | Where-Object name -eq 'rust-update-v2.json')
           if ($description.Count -ne 1) { throw 'Current online update description missing' }
           $current = Invoke-RestMethod -Uri $description[0].browser_download_url
-          if ($current.version -notmatch '^0\.7\.\d+$') { throw 'Current online update version invalid' }
+          if ($current.version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Current online update version invalid' }
           if ([version]$version -le [version]$current.version) { throw 'Version already available online. Bump app version before building.' }
           "FUZE_RELEASE_VERSION=$version" >> $env:GITHUB_ENV
       - uses: actions/setup-node@v7.1.0

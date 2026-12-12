@@ -1,5 +1,8 @@
 //! Bounded differential reconstruction, shared by explicit public and private updates.
-use crate::{update_io, Result};
+use crate::{
+    update_channel::{run_pool, CHUNK},
+    update_io, Result,
+};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -130,8 +133,8 @@ pub fn reconstruct<R: Read + Seek, W: Read + Write + Seek>(
     operations: &[Operation],
     size: u64,
     expected_sha512: &[u8],
-    fetch: &dyn Fn(u64, u64) -> Result<Vec<u8>>,
-    cancel: &dyn Fn() -> bool,
+    fetch: &(dyn Fn(u64, u64) -> Result<Vec<u8>> + Sync),
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64> {
     reconstruct_observed(
         old,
@@ -150,8 +153,8 @@ pub fn reconstruct_observed<R: Read + Seek, W: Read + Write + Seek>(
     operations: &[Operation],
     size: u64,
     expected_sha512: &[u8],
-    fetch: &dyn Fn(u64, u64) -> Result<Vec<u8>>,
-    cancel: &dyn Fn() -> bool,
+    fetch: &(dyn Fn(u64, u64) -> Result<Vec<u8>> + Sync),
+    cancel: &(dyn Fn() -> bool + Sync),
     before_verify: &dyn Fn(),
 ) -> Result<u64> {
     if size == 0
@@ -164,6 +167,8 @@ pub fn reconstruct_observed<R: Read + Seek, W: Read + Write + Seek>(
     out.seek(SeekFrom::Start(0)).map_err(|_| "delta-write")?;
     let mut written = 0u64;
     let mut downloaded = 0u64;
+    let mut ranges = Vec::new();
+    let mut buffer = [0u8; 65536];
     for operation in operations {
         let (offset, length, copy) = match operation {
             Operation::Copy { offset, length } => (*offset, *length, true),
@@ -178,36 +183,61 @@ pub fn reconstruct_observed<R: Read + Seek, W: Read + Write + Seek>(
         if !copy && offset != written {
             return Err("delta-range");
         }
+        if cancel() {
+            return Err("delta-cancelled");
+        }
         if copy {
             old.seek(SeekFrom::Start(offset))
                 .map_err(|_| "delta-baseline")?;
-        }
-        let mut consumed = 0;
-        while consumed < length {
-            if cancel() {
-                return Err("delta-cancelled");
-            }
-            let count = (length - consumed).min(if copy { 65536 } else { 1024 * 1024 }) as usize;
-            let bytes = if copy {
-                let mut b = vec![0; count];
-                old.read_exact(&mut b).map_err(|_| "delta-baseline")?;
-                b
-            } else {
-                let b = fetch(offset + consumed, count as u64)?;
-                if b.len() != count {
-                    return Err("delta-range");
+            out.seek(SeekFrom::Start(written))
+                .map_err(|_| "delta-write")?;
+            let mut remaining = length;
+            while remaining > 0 {
+                if cancel() {
+                    return Err("delta-cancelled");
                 }
-                downloaded += count as u64;
-                b
-            };
-            out.write_all(&bytes).map_err(|_| "delta-write")?;
-            consumed += count as u64;
+                let n = remaining.min(buffer.len() as u64) as usize;
+                old.read_exact(&mut buffer[..n])
+                    .map_err(|_| "delta-baseline")?;
+                out.write_all(&buffer[..n]).map_err(|_| "delta-write")?;
+                remaining -= n as u64;
+            }
+        } else {
+            let mut consumed = 0;
+            while consumed < length {
+                let count = (length - consumed).min(CHUNK);
+                ranges.push((offset + consumed, count));
+                consumed += count;
+            }
+            downloaded += length;
         }
         written += length;
     }
     if written != size {
         return Err("delta-size");
     }
+    // Only the coordinator owns the file cursor. Completed ranges can land
+    // immediately, even while a lower offset is retrying.
+    run_pool(
+        ranges.len(),
+        |i| {
+            let (start, length) = ranges[i];
+            let bytes = update_io::retry_transient(cancel, 2, || fetch(start, length))?;
+            if bytes.len() as u64 != length {
+                return Err("delta-range");
+            }
+            Ok(bytes)
+        },
+        |i, bytes| {
+            if cancel() {
+                return Err("delta-cancelled");
+            }
+            out.seek(SeekFrom::Start(ranges[i].0))
+                .and_then(|_| out.write_all(&bytes))
+                .map_err(|_| "delta-write")?;
+            Ok(0)
+        },
+    )?;
     out.flush().map_err(|_| "delta-write")?;
     if out.seek(SeekFrom::End(0)).map_err(|_| "delta-write")? != size {
         return Err("delta-size");
@@ -309,6 +339,7 @@ pub fn target(url: &str) -> Result<Target<'_>> {
             || asset.strip_prefix("Fuze-Rust-").is_some_and(|name| {
                 let revision = name
                     .strip_suffix(".fuz.blockmap")
+                    .or_else(|| name.strip_suffix(".files.json"))
                     .or_else(|| name.strip_suffix(".fuz"));
                 revision.is_some_and(crate::update_channel::revision)
             })
@@ -336,7 +367,7 @@ pub fn range(
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>> {
     if length == 0
-        || length > 1024 * 1024
+        || length > CHUNK
         || offset
             .checked_add(length)
             .filter(|end| *end <= total)
@@ -412,6 +443,65 @@ mod tests {
         gzip.write_all(v.to_string().as_bytes()).unwrap();
         gzip.finish().unwrap()
     }
+    #[test]
+    fn concurrent_delta_splits_ranges_and_writes_around_a_slow_first_chunk() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Mutex,
+        };
+        let (sent, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        let transient = AtomicBool::new(true);
+        let mut wanted = vec![1; CHUNK as usize * 2 + 11];
+        let split = wanted.len() as u64;
+        wanted.extend_from_slice(b"old!");
+        wanted.extend_from_slice(b"last");
+        let plan = [
+            Operation::Download {
+                offset: 0,
+                length: split,
+            },
+            Operation::Copy {
+                offset: 1,
+                length: 4,
+            },
+            Operation::Download {
+                offset: split + 4,
+                length: 4,
+            },
+        ];
+        let mut output = Cursor::new(Vec::new());
+        let count = reconstruct(
+            &mut Cursor::new(b"-old!"),
+            &mut output,
+            &plan,
+            wanted.len() as u64,
+            &update_io::digest(&wanted, true).unwrap(),
+            &|offset, len| {
+                assert!(len <= CHUNK);
+                if offset == 0 {
+                    waiting
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(3))
+                        .map_err(|_| "validation-window-stalled")?;
+                }
+                if offset == CHUNK && transient.swap(false, Ordering::Relaxed) {
+                    return Err("update-network");
+                }
+                if offset == split + 4 {
+                    sent.send(()).unwrap();
+                }
+                Ok(wanted[offset as usize..(offset + len) as usize].to_vec())
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(count, split + 4);
+        assert_eq!(output.into_inner(), wanted);
+        assert!(!transient.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn private_policy_and_reconstruction_reject_corruption_and_cancellation() {
         assert!(matches!(
