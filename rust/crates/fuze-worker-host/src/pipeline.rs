@@ -37,6 +37,7 @@ pub struct Pipeline {
     tiers: std::collections::HashMap<u32, u64>,
     pub(crate) art: Option<crate::overlay_art::Art>,
     retention: crate::retention::Retention,
+    offer_confirmed_at: u64,
     screen_gate: fuze_runtime::screen_gate::ScreenGate,
     pub capture_state: &'static str,
     pub last_capture: Option<Instant>,
@@ -77,6 +78,34 @@ fn finish_session(
         Err("worker-result-expired")
     } else {
         Ok(snapshot)
+    }
+}
+
+fn select_occlusion_policy(
+    evidence: Option<fuze_contract::selection_pixels::Evidence>,
+    click_observer_active: bool,
+    offer_confirmed_at: u64,
+    invalidated_at: u64,
+) -> crate::retention::OcclusionPolicy {
+    use crate::retention::OcclusionPolicy;
+    use fuze_contract::selection_pixels::Evidence;
+    let open_screen = matches!(
+        evidence,
+        Some(Evidence::Visible | Evidence::TitlesOnly | Evidence::Partial)
+    );
+    if !open_screen {
+        return OcclusionPolicy::Strict;
+    }
+    if click_observer_active {
+        if offer_confirmed_at != 0 && invalidated_at <= offer_confirmed_at {
+            OcclusionPolicy::UnclickedOpenScreen
+        } else {
+            // A click occurred since this offer was confirmed (e.g. reroll or pick):
+            // use strict short grace so rerolled or closed slots never linger.
+            OcclusionPolicy::Strict
+        }
+    } else {
+        OcclusionPolicy::ScreenOpen
     }
 }
 
@@ -183,6 +212,7 @@ impl Pipeline {
             tiers,
             art: None,
             retention: Default::default(),
+            offer_confirmed_at: 0,
             screen_gate: Default::default(),
             capture_state: "waiting",
             last_capture: None,
@@ -219,6 +249,40 @@ impl Pipeline {
         if let Some(job) = &mut self.in_flight {
             job.discarded = true;
         }
+    }
+    fn reset_retention(&mut self) {
+        self.retention = Default::default();
+        self.offer_confirmed_at = 0;
+    }
+    fn occlusion_policy(
+        &self,
+        evidence: Option<fuze_contract::selection_pixels::Evidence>,
+    ) -> crate::retention::OcclusionPolicy {
+        select_occlusion_policy(
+            evidence,
+            self.picks.click_observer_active(),
+            self.offer_confirmed_at,
+            self.picks.invalidated_at(),
+        )
+    }
+    fn apply_retention(
+        &mut self,
+        slots: &fuze_contract::CardSlots<fuze_contract::Slot>,
+        title_kind: TitleKind,
+        evidence: Option<fuze_contract::selection_pixels::Evidence>,
+        captured: u64,
+        now: u64,
+    ) -> crate::retention::Display {
+        let policy = self.occlusion_policy(evidence);
+        let display = self
+            .retention
+            .apply_with_policy(slots, title_kind, now, policy);
+        if !display.visible {
+            self.offer_confirmed_at = 0;
+        } else if !display.retained {
+            self.offer_confirmed_at = captured;
+        }
+        display
     }
     pub fn dataset(&self) -> &str {
         &self.dataset
@@ -278,7 +342,7 @@ impl Pipeline {
     pub fn phase(&mut self, phase: Phase) -> Result<()> {
         if let Some(cleanup) = self.session.update_phase(phase)? {
             self.discard_in_flight();
-            self.retention = Default::default();
+            self.reset_retention();
             self.screen_gate = Default::default();
             self.frames.clear();
             if cleanup.stop_capture {
@@ -322,7 +386,7 @@ impl Pipeline {
         }
         self.capture = None;
         self.discard_in_flight();
-        self.retention = Default::default();
+        self.reset_retention();
         self.screen_gate = Default::default();
         self.frames.clear();
         let cleanup = self.session.capture_replaced()?;
@@ -345,7 +409,7 @@ impl Pipeline {
         }
         self.capture = None;
         self.discard_in_flight();
-        self.retention = Default::default();
+        self.reset_retention();
         self.screen_gate = Default::default();
         self.frames.clear();
         let cleanup = self.session.capture_replaced()?;
@@ -369,13 +433,15 @@ impl Pipeline {
         Ok(())
     }
     pub fn recognize(&mut self, key: FrameKey, atlas: &Atlas<'_>) -> Result<Option<Delivery>> {
-        self.recognize_with_icons(key, atlas, None)
+        self.recognize_with_icons(key, atlas, None, None, 0)
     }
     fn recognize_with_icons(
         &mut self,
         key: FrameKey,
         atlas: &Atlas<'_>,
         icons: Option<Vec<u8>>,
+        evidence: Option<fuze_contract::selection_pixels::Evidence>,
+        captured: u64,
     ) -> Result<Option<Delivery>> {
         if self.closed || self.cancel_if_requested()? {
             return Ok(None);
@@ -453,9 +519,8 @@ impl Pipeline {
             return Ok(None);
         };
         self.title_reads = title_reads;
-        let display = self
-            .retention
-            .apply(&snapshot.slots, title_kind, self.now());
+        let now = self.now();
+        let display = self.apply_retention(&snapshot.slots, title_kind, evidence, captured, now);
         let mut shown = snapshot.clone();
         self.capture_state = if title_kind == TitleKind::StatShard {
             "stat-shards"
@@ -606,9 +671,9 @@ impl Pipeline {
             return Ok(None);
         };
         self.title_reads = title_reads;
-        let display = self
-            .retention
-            .apply(&snapshot.slots, title_kind, self.now());
+        let now = self.now();
+        let display =
+            self.apply_retention(&snapshot.slots, title_kind, job.evidence, job.captured, now);
         let mut shown = snapshot.clone();
         self.capture_state = if title_kind == TitleKind::StatShard {
             "stat-shards"
@@ -642,8 +707,13 @@ impl Pipeline {
             self.picks
                 .offer_visual(&snapshot.slots, title_kind, job.captured, job.pick_visual);
         }
-        if job.evidence == Some(fuze_contract::selection_pixels::Evidence::Visible)
-            || title_kind == TitleKind::SkillChoice
+        if matches!(
+            job.evidence,
+            Some(
+                fuze_contract::selection_pixels::Evidence::Visible
+                    | fuze_contract::selection_pixels::Evidence::Partial
+            )
+        ) || title_kind == TitleKind::SkillChoice
         {
             self.session.screen_visible(self.now());
         }
@@ -782,7 +852,7 @@ impl Pipeline {
                             // advance selection_cycle (unlocking any prior manual dismissal)
                             // and discard any older round's in-flight OCR without closing the new screen.
                             self.discard_in_flight();
-                            self.retention = Default::default();
+                            self.reset_retention();
                             self.frames.clear();
                             self.frames.advance_cycle();
                             self.overlay.visible(false)?;
@@ -851,7 +921,8 @@ impl Pipeline {
                     None
                 };
                 if diagnostic_due {
-                    let delivery = self.recognize_with_icons(key, &atlas, icons)?;
+                    let delivery =
+                        self.recognize_with_icons(key, &atlas, icons, evidence, captured)?;
                     if visible {
                         if let Some(d) = &delivery {
                             // The raw snapshot identifies only freshly read slots. Never
@@ -866,10 +937,15 @@ impl Pipeline {
                             self.picks.clear_offer();
                         }
                     }
-                    if visible
-                        || delivery
-                            .as_ref()
-                            .is_some_and(|d| d.title_kind == TitleKind::SkillChoice)
+                    if matches!(
+                        evidence,
+                        Some(
+                            fuze_contract::selection_pixels::Evidence::Visible
+                                | fuze_contract::selection_pixels::Evidence::Partial
+                        )
+                    ) || delivery
+                        .as_ref()
+                        .is_some_and(|d| d.title_kind == TitleKind::SkillChoice)
                     {
                         self.session.screen_visible(self.now());
                     }
@@ -890,7 +966,7 @@ impl Pipeline {
                 self.picks.cancel();
                 self.discard_in_flight();
                 self.capture_state = "resizing";
-                self.retention = Default::default();
+                self.reset_retention();
                 self.screen_gate = Default::default();
                 self.frames.clear();
                 let cleanup = self.session.capture_replaced()?;
@@ -917,7 +993,7 @@ impl Pipeline {
                 self.picks.cancel();
                 self.discard_in_flight();
                 self.capture_state = "suspended";
-                self.retention = Default::default();
+                self.reset_retention();
                 self.screen_gate = Default::default();
                 self.frames.clear();
                 self.overlay.visible(false)?;
@@ -970,7 +1046,7 @@ impl Pipeline {
         let discard = matches!(result, Err("capture-frame" | "capture-atlas"));
         if discard || matches!(result, Err("capture-bitmap")) {
             self.capture_state = "recovering";
-            self.retention = Default::default();
+            self.reset_retention();
             self.screen_gate = Default::default();
             self.frames.clear();
             let cleanup = self.session.capture_replaced()?;
@@ -987,12 +1063,13 @@ impl Pipeline {
     }
     fn clear_selection(&mut self) -> Result<()> {
         self.discard_in_flight();
-        self.retention = Default::default();
+        self.reset_retention();
         self.frames.end_selection();
         self.overlay.visible(false).map(|_| ())
     }
     fn expire_retained(&mut self) -> Result<()> {
         if self.retention.expire(self.now()) {
+            self.offer_confirmed_at = 0;
             self.frames.clear();
             self.overlay.visible(false)?;
             self.capture_state = "waiting-frame";
@@ -1086,5 +1163,42 @@ mod tests {
         }
         assert!(session.faulted());
         assert!(session.wake_at(100_000).is_none());
+    }
+
+    #[test]
+    fn occlusion_policy_holds_unclicked_hover_and_returns_to_strict_after_click() {
+        use crate::retention::OcclusionPolicy;
+        use fuze_contract::selection_pixels::Evidence;
+        assert_eq!(
+            select_occlusion_policy(None, true, 1000, 0),
+            OcclusionPolicy::Strict
+        );
+        assert_eq!(
+            select_occlusion_policy(Some(Evidence::Absent), true, 1000, 0),
+            OcclusionPolicy::Strict
+        );
+        assert_eq!(
+            select_occlusion_policy(Some(Evidence::Uncertain), true, 1000, 0),
+            OcclusionPolicy::Strict
+        );
+        // Hovering card 3 without clicking keeps the full confirmed offer locked.
+        assert_eq!(
+            select_occlusion_policy(Some(Evidence::Visible), true, 1000, 950),
+            OcclusionPolicy::UnclickedOpenScreen
+        );
+        assert_eq!(
+            select_occlusion_policy(Some(Evidence::Partial), true, 1000, 1000),
+            OcclusionPolicy::UnclickedOpenScreen
+        );
+        // Clicking reroll or pick advances invalidated_at past offer_confirmed_at -> Strict.
+        assert_eq!(
+            select_occlusion_policy(Some(Evidence::Visible), true, 1000, 1001),
+            OcclusionPolicy::Strict
+        );
+        // Without a click observer on an open screen, fall back to bounded ScreenOpen grace.
+        assert_eq!(
+            select_occlusion_policy(Some(Evidence::Partial), false, 1000, 0),
+            OcclusionPolicy::ScreenOpen
+        );
     }
 }

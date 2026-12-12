@@ -19,6 +19,7 @@ pub const REPOSITORY: &str = "ye602a/fuze-assistant";
 const TARGET: &str = "Fuze/Rust/GitHubFeedback/ye602a/fuze-assistant";
 const MAX_EVENTS: usize = 48;
 const MAX_QUEUE: usize = 32;
+const MAX_PAYLOAD_BYTES: usize = 60 * 1024;
 pub fn configure_credential() -> Result<()> {
     crate::update_credential::prompt_target(TARGET, "符择 · 自动诊断上传凭据", "密码栏填写仅 ye602a/fuze-assistant 的 Issues 读写令牌。独立于更新令牌；不需要 Contents 写入权限。令牌只保存在本机 Windows 凭据管理器。")
 }
@@ -107,11 +108,13 @@ impl Report {
                     .valid()
             })
     }
-    fn payload(&self) -> Result<Vec<u8>> {
-        if !self.valid() {
-            return Err("feedback-invalid");
+    fn encode_payload(&self, pretty: bool) -> Result<Vec<u8>> {
+        let safe = if pretty {
+            serde_json::to_string_pretty(self)
+        } else {
+            serde_json::to_string(self)
         }
-        let safe = serde_json::to_string_pretty(self).map_err(|_| "feedback-invalid")?;
+        .map_err(|_| "feedback-invalid")?;
         let status = match self.end {
             End::Fault => "局中状态快照，赛后会更新",
             End::PostGame => "已观察到赛后阶段",
@@ -125,12 +128,55 @@ impl Report {
             "自动跟踪：开启后的对局记录。"
         };
         let body = format!("符择诊断 · {status}\n{source}\n\n反馈格式：rust-public-feedback-2；截图来源和回退状态以记录字段为准。\npackageRevision 是报告生成包；runtimeRevision 是记录对应的运行包，缺失表示未知，不能从生成包推断历史版本。\n仅受限构建标识、固定状态、相对耗时、计数及三个卡位的识别分类。没有账号、对局 ID、截图、路径、OCR 原文或凭据。\n整体胜率推荐；实际领取轮次未知。分析耗时不代表弹窗出现后的等待时间。\n\n```json\n{safe}\n```\n");
-        let bytes = serde_json::to_vec(&serde_json::json!({"title": self.title(), "body": body}))
-            .map_err(|_| "feedback-invalid")?;
-        if bytes.len() > 60 * 1024 {
-            return Err("feedback-limit");
+        serde_json::to_vec(&serde_json::json!({"title": self.title(), "body": body}))
+            .map_err(|_| "feedback-invalid")
+    }
+    fn payload(&self) -> Result<Vec<u8>> {
+        self.payload_within(MAX_PAYLOAD_BYTES)
+    }
+    fn payload_within(&self, limit: usize) -> Result<Vec<u8>> {
+        if !self.valid() {
+            return Err("feedback-invalid");
         }
-        Ok(bytes)
+        // Prefer readable indented JSON for small reports, then drop indentation bloat
+        // (pretty whitespace + double-escaped newlines) before trimming any events.
+        let pretty = self.encode_payload(true)?;
+        if pretty.len() <= limit {
+            return Ok(pretty);
+        }
+        let compact = self.encode_payload(false)?;
+        if compact.len() <= limit {
+            return Ok(compact);
+        }
+        // Worst-case safeguard: progressively drop oldest non-important events (never
+        // dropping first_fault or the final event unless necessary) so a valid report
+        // can never permanently fail with feedback-limit and clog the upload queue.
+        let mut trimmed = self.clone();
+        while trimmed.events.len() > 1 {
+            let discard = trimmed
+                .events
+                .iter()
+                .take(trimmed.events.len() - 1)
+                .position(|e| !e.important)
+                .unwrap_or(0);
+            trimmed.events.remove(discard);
+            trimmed.dropped_events = trimmed.dropped_events.saturating_add(1);
+            trimmed.incomplete_log = true;
+            let bytes = trimmed.encode_payload(false)?;
+            if bytes.len() <= limit {
+                return Ok(bytes);
+            }
+        }
+        if !trimmed.events.is_empty() {
+            trimmed.events.clear();
+            trimmed.dropped_events = trimmed.dropped_events.saturating_add(1);
+            trimmed.incomplete_log = true;
+            let bytes = trimmed.encode_payload(false)?;
+            if bytes.len() <= limit {
+                return Ok(bytes);
+            }
+        }
+        Err("feedback-limit")
     }
 }
 /// In-memory match tracking. A disconnect or pause never masquerades as a finished match.

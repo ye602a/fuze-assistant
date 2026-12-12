@@ -81,11 +81,12 @@ fn scaled(n: i32, width: i32) -> i32 {
     (n * width + 640) / 1280
 }
 // 1280x720 client CSS: ten 50px portraits spaced across a 578px bench (top 10px).
+// 42px wide chamfered Hextech buttons leave 16.7px clear gap between slots and align under 48px winrate pills.
 fn button(slot: usize, width: i32) -> RECT {
     let center = 378 + (slot as i32 * 528 + 4) / 9;
     RECT {
-        left: scaled(center - 18, width),
-        right: scaled(center + 18, width),
+        left: scaled(center - 21, width),
+        right: scaled(center + 21, width),
         top: 0,
         bottom: scaled(22, width),
     }
@@ -582,6 +583,9 @@ struct PaintResources {
     width: i32,
     font: HFONT,
     arrow_border: HPEN,
+    border_idle: HPEN,
+    border_active: HPEN,
+    border_hover: HPEN,
     dark: HBRUSH,
     gold: HBRUSH,
     hover: HBRUSH,
@@ -596,7 +600,7 @@ impl PaintResources {
                 0,
                 0,
                 0,
-                600,
+                700,
                 0,
                 0,
                 0,
@@ -608,6 +612,9 @@ impl PaintResources {
                 windows_sys::w!("Microsoft YaHei UI"),
             ),
             arrow_border: CreatePen(PS_SOLID, scaled(2, width).max(1), 0x00231a10),
+            border_idle: CreatePen(PS_SOLID, 1, 0x00446888),
+            border_active: CreatePen(PS_SOLID, 1, 0x00c8e8f5),
+            border_hover: CreatePen(PS_SOLID, 1, 0x003c9bc8),
             dark: CreateSolidBrush(0x00231a10),
             gold: CreateSolidBrush(0x0085a8c8),
             hover: CreateSolidBrush(0x00514323),
@@ -620,12 +627,40 @@ impl Drop for PaintResources {
         unsafe {
             DeleteObject(self.font);
             DeleteObject(self.arrow_border);
+            DeleteObject(self.border_idle);
+            DeleteObject(self.border_active);
+            DeleteObject(self.border_hover);
             DeleteObject(self.dark);
             DeleteObject(self.gold);
             DeleteObject(self.hover);
             DeleteObject(self.pressed);
         }
     }
+}
+
+unsafe fn draw_chamfered_box(dc: HDC, r: RECT, chamfer: i32, fill: HBRUSH, border: HPEN) {
+    // Keep all vertices strictly inside [r.left, r.right - 1] x [r.top, r.bottom - 1]
+    // so color-key transparency outside the button rect remains pristine.
+    let l = r.left;
+    let t = r.top;
+    let ri = (r.right - 1).max(l);
+    let b = (r.bottom - 1).max(t);
+    let c = chamfer.min((ri - l) / 3).min((b - t) / 3).max(1);
+    let pts = [
+        POINT { x: l + c, y: t },
+        POINT { x: ri - c, y: t },
+        POINT { x: ri, y: t + c },
+        POINT { x: ri, y: b - c },
+        POINT { x: ri - c, y: b },
+        POINT { x: l + c, y: b },
+        POINT { x: l, y: b - c },
+        POINT { x: l, y: t + c },
+    ];
+    let old_fill = SelectObject(dc, fill);
+    let old_pen = SelectObject(dc, border);
+    Polygon(dc, pts.as_ptr(), pts.len() as i32);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_fill);
 }
 
 unsafe fn draw(
@@ -637,32 +672,37 @@ unsafe fn draw(
     pointer: Pointer,
 ) {
     let width = paint.width;
+    let chamfer = scaled(3, width).max(2);
     let old = SelectObject(dc, paint.font);
     SetBkMode(dc, TRANSPARENT as i32);
     for (slot, hero) in slots.into_iter().enumerate().filter(|(_, h)| *h != 0) {
-        let mut r = button(slot, width);
+        let r = button(slot, width);
         let active = active_hero == Some(hero);
         let down = pointer.pressed == Some(hero) && pointer.hover == Some(hero);
-        FillRect(
-            dc,
-            &r,
-            if down {
-                paint.pressed
-            } else if active {
-                paint.gold
-            } else if pointer.hover == Some(hero) {
-                paint.hover
-            } else {
-                paint.dark
-            },
-        );
-        FrameRect(dc, &r, paint.gold);
+        let hovering = pointer.hover == Some(hero);
+        let fill = if down {
+            paint.pressed
+        } else if active {
+            paint.gold
+        } else if hovering {
+            paint.hover
+        } else {
+            paint.dark
+        };
+        let border = if active || down {
+            paint.border_active
+        } else if hovering {
+            paint.border_hover
+        } else {
+            paint.border_idle
+        };
+        draw_chamfered_box(dc, r, chamfer, fill, border);
         SetTextColor(
             dc,
             if active || down {
                 0x00151008
             } else {
-                0x00bbdafa
+                0x00c8e8f5
             },
         );
         let label = if active {
@@ -670,23 +710,36 @@ unsafe fn draw(
         } else {
             windows_sys::w!("抢")
         };
+        // Lift 1px optically so YaHei CJK glyphs sit dead-center inside the 22px chamfered pill
+        let mut text_r = RECT {
+            left: r.left,
+            top: r.top - scaled(1, width),
+            right: r.right,
+            bottom: r.bottom,
+        };
         DrawTextW(
             dc,
             label,
             -1,
-            &mut r,
+            &mut text_r,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
     }
     if !hint.is_empty() {
-        let mut r = hint_rect(width);
-        FillRect(dc, &r, paint.dark);
-        SetTextColor(dc, 0x00bbdafa);
+        let r = hint_rect(width);
+        draw_chamfered_box(dc, r, chamfer, paint.dark, paint.border_hover);
+        SetTextColor(dc, 0x00c8e8f5);
+        let mut text_r = RECT {
+            left: r.left + scaled(6, width),
+            top: r.top - scaled(1, width),
+            right: r.right - scaled(6, width),
+            bottom: r.bottom,
+        };
         DrawTextW(
             dc,
             wide(hint).as_ptr(),
             -1,
-            &mut r,
+            &mut text_r,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
     }

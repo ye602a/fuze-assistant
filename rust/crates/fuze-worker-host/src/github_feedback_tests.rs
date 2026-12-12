@@ -568,3 +568,99 @@ fn legacy_long_reports_keep_fifo_recovery_layout() {
     );
     assert!(r.events.iter().all(|e| !e.important));
 }
+
+#[test]
+fn dense_post_game_report_compacts_json_instead_of_exceeding_60kb_and_clogging_queue() {
+    use crate::augment_combos::{DataState, Diagnostics as Combos};
+    use crate::augment_picks::{Diagnostics as Picks, Reason as PickReason};
+    use crate::runtime_log::{CaptureFallback, CaptureSource, Gate, WorkerFailure};
+    use fuze_contract::wire::TitleRead;
+    let mut t = Tracker::with_revision(99, Some(revision("4856b5cc3475")));
+    let mut s = state(Phase::Playing);
+    s.capture_source = Some(CaptureSource::ScreenBitmap);
+    s.capture_fallback = Some(CaptureFallback::BlackFrame);
+    s.gate = Gate::Selection;
+    s.interval_ms = Some(120);
+    s.level = Some(15);
+    s.readable_slots = Some([true, true, false].into());
+    s.worker_failure = Some(WorkerFailure::RecoveredUseNextFrame);
+    s.worker_cause = Some(WorkerFailure::InferenceExecution);
+    s.title_reads = [TitleRead::Exact, TitleRead::Fuzzy, TitleRead::NoCatalog].into();
+    s.analysis_ms = Some(42.5);
+    s.process_cpu_percent = Some(12.3);
+    s.process_memory_mb = Some(218.7);
+    s.picks = Some(Picks {
+        owned: 3,
+        clicks: 4,
+        cancelled: 1,
+        reason: PickReason::HudTimeout,
+        observer_failed: false,
+    });
+    s.combos = Some(Combos {
+        data: DataState::Ready,
+        rows: 128,
+        matched: 3,
+        delivered: true,
+    });
+    for n in 0..MAX_EVENTS as u64 {
+        s.analyses = n + 1;
+        s.ocr = if n % 2 == 0 {
+            Ocr::Directml
+        } else {
+            Ocr::Failed
+        };
+        t.observe(s.clone(), n * 1_000);
+    }
+    s.phase = Phase::PostGame;
+    let report = t.observe(s, 60_000).unwrap();
+    assert_eq!(report.events.len(), MAX_EVENTS);
+    assert!(report.first_fault.is_some());
+    // Pretty-printed JSON for a fully populated 48-event match exceeds 60 KB.
+    let pretty_len = report.encode_payload(true).unwrap().len();
+    assert!(
+        pretty_len > MAX_PAYLOAD_BYTES,
+        "expected pretty payload > 60KB, got {pretty_len}"
+    );
+    // payload() falls back to compact JSON, preserving all 48 events well under 60 KB.
+    let bytes = report.payload().unwrap();
+    assert!(bytes.len() <= MAX_PAYLOAD_BYTES);
+    let outer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let body = outer["body"].as_str().unwrap();
+    let json_block = body
+        .split("```json\n")
+        .nth(1)
+        .unwrap()
+        .split("\n```")
+        .next()
+        .unwrap();
+    let decoded: Report = serde_json::from_str(json_block).unwrap();
+    assert_eq!(decoded.events.len(), MAX_EVENTS);
+    assert!(decoded.first_fault.is_some());
+
+    // Queue upload succeeds cleanly and drains the completed post-game entry.
+    let mut store = Store::default();
+    store.enqueue(report.clone()).unwrap();
+    let mut api = FakeApi::default();
+    upload(&mut store, 0, |_| Ok(()), &mut api).unwrap();
+    assert!(store.entries.is_empty());
+
+    // Under a tight simulated budget, progressive trimming drops oldest non-important events
+    // while keeping first_fault and the terminal PostGame event.
+    let trimmed_bytes = report.payload_within(6 * 1024).unwrap();
+    assert!(trimmed_bytes.len() <= 6 * 1024);
+    let trimmed_outer: serde_json::Value = serde_json::from_slice(&trimmed_bytes).unwrap();
+    let trimmed_block = trimmed_outer["body"]
+        .as_str()
+        .unwrap()
+        .split("```json\n")
+        .nth(1)
+        .unwrap()
+        .split("\n```")
+        .next()
+        .unwrap();
+    let trimmed: Report = serde_json::from_str(trimmed_block).unwrap();
+    assert!(trimmed.incomplete_log);
+    assert!(trimmed.dropped_events > 0);
+    assert!(trimmed.first_fault.is_some());
+    assert_eq!(trimmed.events.back().unwrap().state.phase, Phase::PostGame);
+}

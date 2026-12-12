@@ -316,7 +316,12 @@ impl Recorder {
         self.lock_state().clear_offer();
     }
     pub fn invalidated_at(&self) -> u64 {
-        self.lock_state().invalidated_at
+        self.lock_state()
+            .invalidated_at
+            .max(self.input_lost.load(Ordering::Acquire))
+    }
+    pub fn click_observer_active(&self) -> bool {
+        self.input.is_some() && self.error.is_none()
     }
     pub fn probe(&self) -> PickProbe {
         if self.root.is_none() || self.error.is_some() {

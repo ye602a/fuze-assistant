@@ -43,6 +43,8 @@ pub struct View {
     pub team: Vec<Hero>,
     pub local_slot: Option<usize>,
     pub bench: Vec<Hero>,
+    /// Public bench champions in exact left-to-right League Client top-bar slot order.
+    pub bench_slots: Vec<Hero>,
     pub choices: Option<Vec<Hero>>,
     pub version: String,
 }
@@ -152,11 +154,12 @@ impl Catalog {
                 tier: None,
             })
         };
-        let mut bench: Vec<_> = selection.bench[..selection.count]
+        let bench_slots: Vec<_> = selection.bench[..selection.count]
             .iter()
             .copied()
             .map(hero)
             .collect();
+        let mut bench = bench_slots.clone();
         bench.sort_by(|a, b| {
             b.win
                 .partial_cmp(&a.win)
@@ -167,6 +170,7 @@ impl Catalog {
             team: selection.team.into_iter().map(hero).collect(),
             local_slot: selection.local_slot,
             bench,
+            bench_slots,
             choices: selection.choices.map(|mut ids| {
                 // The client places the third (lucky) card in the center and moves
                 // the first two left/right. Two-card choices retain endpoint order.

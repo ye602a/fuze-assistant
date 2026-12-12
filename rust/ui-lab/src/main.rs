@@ -7,6 +7,7 @@ mod art_cache;
 mod bench_strip;
 #[cfg(any(test, feature = "dev-review"))]
 mod capture_review;
+mod champ_crown;
 mod champion_actions;
 mod champion_art;
 #[cfg_attr(
