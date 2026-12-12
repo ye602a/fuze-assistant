@@ -71,6 +71,19 @@ fn title_visible(atlas: &Atlas<'_>, slot: usize) -> bool {
     bright as f64 / n >= 0.004 && dark as f64 / n >= 0.72
 }
 
+/// Relaxed dark-UI check used only alongside multiple reroll buttons so an
+/// already-open selection screen whose title bands are partially occluded by
+/// an in-game hover tooltip (dark tooltip panel + dense text/borders) stays
+/// `Partial` rather than dropping to `Uncertain` and prematurely closing.
+fn occluded_title_visible(atlas: &Atlas<'_>, slot: usize) -> bool {
+    let (mut bright, mut dark) = (0, 0);
+    let n = sample(atlas, slot, |r, g, b| {
+        bright += usize::from(r > 180 && g > 180 && b > 170);
+        dark += usize::from(r.max(g).max(b) < 75);
+    }) as f64;
+    bright as f64 / n >= 0.004 && dark as f64 / n >= 0.35
+}
+
 /// Count aligned horizontal button borders, independent of gold/gray button color.
 /// The older three-slot color probe can see the four-card frames as button pixels.
 pub fn aligned_four_buttons(atlas: &Atlas<'_>) -> usize {
@@ -150,6 +163,7 @@ pub fn has_four_card_borders(
 
 pub fn classify_four(titles: &Atlas<'_>, aligned_buttons: usize, card_borders: bool) -> Evidence {
     let has_title = (0..4).any(|slot| title_visible(titles, slot));
+    let has_occluded_title = has_title || (0..4).any(|slot| occluded_title_visible(titles, slot));
     if card_borders {
         return if has_title {
             Evidence::Visible
@@ -157,19 +171,22 @@ pub fn classify_four(titles: &Atlas<'_>, aligned_buttons: usize, card_borders: b
             Evidence::Partial
         };
     }
-    match (has_title, aligned_buttons) {
-        (true, 2..) => Evidence::Visible,
-        (true, 1) => Evidence::Partial,
-        (false, 0) => Evidence::Absent,
+    match (has_title, has_occluded_title, aligned_buttons) {
+        (true, _, 2..) => Evidence::Visible,
+        (true, _, 1) | (false, true, 2..) => Evidence::Partial,
+        (false, _, 0) => Evidence::Absent,
         _ => Evidence::Uncertain,
     }
 }
 
 pub fn classify(titles: &Atlas<'_>, buttons: &Atlas<'_>) -> Evidence {
     let mut title_slots = 0;
+    let mut occluded_title_slots = 0;
     let mut button_slots = 0;
     for slot in 0..3 {
-        title_slots += usize::from(title_visible(titles, slot));
+        let visible = title_visible(titles, slot);
+        title_slots += usize::from(visible);
+        occluded_title_slots += usize::from(visible || occluded_title_visible(titles, slot));
         let mut button = 0;
         let n = sample(buttons, slot, |r, g, b| {
             let max = r.max(g).max(b);
@@ -189,7 +206,9 @@ pub fn classify(titles: &Atlas<'_>, buttons: &Atlas<'_>) -> Evidence {
         Evidence::Visible
     } else if title_slots == 3 && button_slots == 0 {
         Evidence::TitlesOnly
-    } else if button_slots >= 1 && title_slots >= 1 {
+    } else if (button_slots >= 1 && title_slots >= 1)
+        || (button_slots >= 2 && occluded_title_slots >= 1)
+    {
         Evidence::Partial
     } else if button_slots == 0 && title_slots == 0 {
         Evidence::Absent
@@ -280,5 +299,57 @@ mod tests {
                 assert!(r.x + r.width <= w && r.y + r.height <= h);
             }
         }
+    }
+
+    #[test]
+    fn hover_tooltip_occluding_all_three_titles_stays_partial_while_buttons_remain() {
+        let (w, h) = (120usize, 48usize);
+        // Simulate a dark hover tooltip with dense text/icons across all 3 title crops:
+        // ~50% dark (<75) backdrop + ~50% brighter text/icons, so strict title_visible (dark>=72%)
+        // is false on every slot, yet occluded_title_visible is true.
+        let mut t = vec![0u8; w * h * 12];
+        for y in 0..h {
+            for x in 0..w * 3 {
+                let i = (y * w * 3 + x) * 4;
+                if y < h / 2 {
+                    t[i..i + 3].copy_from_slice(&[64, 52, 40]); // dark petrol tooltip backdrop (<75)
+                } else {
+                    t[i..i + 3].copy_from_slice(&[200, 200, 200]); // tooltip body text / icons
+                }
+            }
+        }
+        let mut b = vec![0u8; t.len()];
+        // Without reroll buttons, a lone dark tooltip must remain Absent (never opens).
+        assert_eq!(
+            classify(
+                &Atlas::new(&t, w as u32, h as u32).unwrap(),
+                &Atlas::new(&b, w as u32, h as u32).unwrap(),
+            ),
+            Evidence::Absent
+        );
+        // With 2+ visible reroll buttons at the bottom, tooltip-occluded titles stay Partial.
+        b.fill(125);
+        assert_eq!(
+            classify(
+                &Atlas::new(&t, w as u32, h as u32).unwrap(),
+                &Atlas::new(&b, w as u32, h as u32).unwrap(),
+            ),
+            Evidence::Partial
+        );
+        // Symmetric four-card hover tooltip check.
+        let mut t4 = vec![0u8; w * h * 16];
+        for y in 0..h {
+            for x in 0..w * 4 {
+                let i = (y * w * 4 + x) * 4;
+                if y < h / 2 {
+                    t4[i..i + 3].copy_from_slice(&[64, 52, 40]);
+                } else {
+                    t4[i..i + 3].copy_from_slice(&[200, 200, 200]);
+                }
+            }
+        }
+        let atlas4 = Atlas::with_layout(&t4, w as u32, h as u32, Layout::Four).unwrap();
+        assert_eq!(classify_four(&atlas4, 2, false), Evidence::Partial);
+        assert_eq!(classify_four(&atlas4, 0, false), Evidence::Absent);
     }
 }
