@@ -402,24 +402,9 @@ fn transfer_check(
     old_map: &Path,
 ) -> Result<(Manifest, serde_json::Value)> {
     use std::{
-        io::Write,
         sync::atomic::{AtomicU64, Ordering},
         time::{Duration, Instant},
     };
-    struct Received<'a> {
-        output: &'a mut Vec<u8>,
-        bytes: &'a AtomicU64,
-    }
-    impl Write for Received<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.output.extend_from_slice(bytes);
-            self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let started = Instant::now();
     let cancel = || started.elapsed() >= Duration::from_secs(600);
     // Fail locally before opening a network connection if the baseline is missing.
@@ -453,20 +438,13 @@ fn transfer_check(
     }
     let received = AtomicU64::new(0);
     let requests = AtomicU64::new(0);
+    let count = |bytes| {
+        received.fetch_add(bytes, Ordering::Relaxed);
+    };
+    let fetch = session.range_fetcher(&release, &cancel, &count);
     let range = |offset, length| {
         requests.fetch_add(1, Ordering::Relaxed);
-        let mut bytes = Vec::new();
-        session.download(
-            &release.archive,
-            length as usize,
-            Some((offset, offset + length - 1, release.manifest.size)),
-            &mut Received {
-                output: &mut bytes,
-                bytes: &received,
-            },
-            &cancel,
-        )?;
-        Ok(bytes)
+        fetch(offset, length)
     };
     let full = |out: &mut fs::File| {
         session.archive_observed(
@@ -474,9 +452,7 @@ fn transfer_check(
             release.manifest.size,
             out,
             &cancel,
-            &|bytes| {
-                received.fetch_add(bytes, Ordering::Relaxed);
-            },
+            &count,
         )
     };
     let delta_path = root.join("delta.fuz");
@@ -522,5 +498,6 @@ fn transfer_check(
         "final_hashes_verified":true, "full_fallback":true, "installed":false,
         "game_access":false, "credential_persisted":false, "process_launch":false
     });
+    drop(fetch);
     Ok((release.manifest, report))
 }

@@ -280,107 +280,116 @@ fn run() -> Result<(), &'static str> {
                 || started.elapsed() > std::time::Duration::from_secs(600)
         };
         fuze_worker_host::update_progress::reset_transfer();
-        let destination = stage.join("package.fuz");
-        let baseline_archive = root.join("package.fuz");
-        let baseline_map =
-            update_channel::bounded(&root.join("package.blockmap"), 8 * 1024 * 1024).ok();
-        let old = baseline_map
-            .as_deref()
-            .map(|map| (baseline_archive.as_path(), map))
-            .filter(|(p, _)| p.is_file());
-        // Blockmaps are optional optimization; failed/missing maps cause one full download.
-        let map = session
-            .bytes(&release.map, 8 * 1024 * 1024, &cancelled)
-            .or_else(|e| {
-                if matches!(
-                    e,
-                    "update-cancelled-or-timeout"
-                        | "update-access-or-release"
-                        | "update-unauthorized"
-                        | "update-forbidden"
-                        | "update-not-found"
-                        | "update-proxy-auth"
-                        | "update-rate-limited"
-                        | "update-redirect-policy"
-                        | "update-redirect-limit"
-                        | "private-url"
-                        | "update-auth-policy"
-                ) {
-                    Err(e)
-                } else {
-                    Ok(Vec::new())
-                }
-            })?;
-        fuze_worker_host::update_progress::STAGE.store(2, std::sync::atomic::Ordering::Release);
-        let resume = std::cell::RefCell::new(None);
-        let transfer_result = update_channel::fetch_observed(
-            &release.manifest,
-            &destination,
-            old,
-            &map,
-            &|offset, length| {
-                let mut b = Vec::new();
-                session.download(
-                    &release.archive,
-                    length as usize,
-                    Some((offset, offset + length - 1, release.manifest.size)),
-                    &mut fuze_worker_host::update_progress::Counted(&mut b),
-                    &cancelled,
-                )?;
-                Ok(b)
-            },
-            &|out| {
-                let mut cache = resume.borrow_mut();
-                *cache =
-                    fuze_worker_host::update_resume::Cache::open(&root, &release.manifest).ok();
-                let fetch = |offset, output: &mut dyn std::io::Write| {
-                    session.archive_from_observed(
-                        &release.archive,
-                        release.manifest.size,
-                        offset,
-                        output,
-                        &cancelled,
-                        &fuze_worker_host::update_progress::received,
-                    )
-                };
-                match cache.as_mut() {
-                    Some(cache) => cache.transfer(
-                        out,
-                        &fetch,
-                        &cancelled,
-                        &fuze_worker_host::update_progress::resume_prefix,
-                    ),
-                    // An unknown/locked cache is preserved; it cannot block a fresh download.
-                    None => fetch(0, out),
-                }
-            },
-            &cancelled,
-            &fuze_worker_host::update_progress::transfer_event,
-        );
-        if transfer_result.is_ok() || transfer_result == Err("update-final-hash") {
-            let mut cached = resume.borrow_mut();
-            // A later successful delta should also release an older full-download prefix.
-            if cached.is_none() && root.join("download.resume").exists() {
-                *cached =
-                    fuze_worker_host::update_resume::Cache::open(&root, &release.manifest).ok();
-            }
-            if let Some(cache) = cached.as_mut() {
-                cache.clear()?;
-            }
-        }
-        transfer_result?;
-        fuze_worker_host::update_progress::STAGE.store(3, std::sync::atomic::Ordering::Release);
         let extracted = stage.join("version");
-        install::unpack(&destination, &extracted, &release.manifest.revision)?;
+        let destination = stage.join("package.fuz");
+        fuze_worker_host::update_progress::STAGE.store(2, std::sync::atomic::Ordering::Release);
+        let archive_map = if session.direct_file_update(&release, &root, &extracted, &cancelled)? {
+            if root.join("download.resume").exists() {
+                if let Ok(mut cache) =
+                    fuze_worker_host::update_resume::Cache::open(&root, &release.manifest)
+                {
+                    cache.clear()?;
+                }
+            }
+            None
+        } else {
+            let baseline_archive = root.join("package.fuz");
+            let baseline_map =
+                update_channel::bounded(&root.join("package.blockmap"), 8 * 1024 * 1024).ok();
+            let old = baseline_map
+                .as_deref()
+                .map(|map| (baseline_archive.as_path(), map))
+                .filter(|(p, _)| p.is_file());
+            // Blockmaps are optional optimization; failed/missing maps cause one full download.
+            let map = session
+                .bytes(&release.map, 8 * 1024 * 1024, &cancelled)
+                .or_else(|e| {
+                    if matches!(
+                        e,
+                        "update-cancelled-or-timeout"
+                            | "update-access-or-release"
+                            | "update-unauthorized"
+                            | "update-forbidden"
+                            | "update-proxy-auth"
+                            | "update-rate-limited"
+                            | "update-redirect-policy"
+                            | "update-redirect-limit"
+                            | "private-url"
+                            | "update-auth-policy"
+                    ) {
+                        Err(e)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })?;
+            let resume = std::cell::RefCell::new(None);
+            let transfer_result = update_channel::fetch_observed(
+                &release.manifest,
+                &destination,
+                old,
+                &map,
+                &session.range_fetcher(
+                    &release,
+                    &cancelled,
+                    &fuze_worker_host::update_progress::received,
+                ),
+                &|out| {
+                    let mut cache = resume.borrow_mut();
+                    *cache =
+                        fuze_worker_host::update_resume::Cache::open(&root, &release.manifest).ok();
+                    let fetch = |offset, output: &mut dyn std::io::Write| {
+                        session.archive_from_observed(
+                            &release.archive,
+                            release.manifest.size,
+                            offset,
+                            output,
+                            &cancelled,
+                            &fuze_worker_host::update_progress::received,
+                        )
+                    };
+                    match cache.as_mut() {
+                        Some(cache) => cache.transfer(
+                            out,
+                            &fetch,
+                            &cancelled,
+                            &fuze_worker_host::update_progress::resume_prefix,
+                        ),
+                        // An unknown/locked cache is preserved; it cannot block a fresh download.
+                        None => fetch(0, out),
+                    }
+                },
+                &cancelled,
+                &fuze_worker_host::update_progress::transfer_event,
+            );
+            if transfer_result.is_ok() || transfer_result == Err("update-final-hash") {
+                let mut cached = resume.borrow_mut();
+                // A later successful delta should also release an older full-download prefix.
+                if cached.is_none() && root.join("download.resume").exists() {
+                    *cached =
+                        fuze_worker_host::update_resume::Cache::open(&root, &release.manifest).ok();
+                }
+                if let Some(cache) = cached.as_mut() {
+                    cache.clear()?;
+                }
+            }
+            transfer_result?;
+            Some(map)
+        };
+        fuze_worker_host::update_progress::STAGE.store(3, std::sync::atomic::Ordering::Release);
+        if archive_map.is_some() {
+            install::unpack(&destination, &extracted, &release.manifest.revision)?;
+        }
         install::check_bundle(&extracted)?;
         if fuze_worker_host::update_progress::cancelled() {
             return Err("update-cancelled");
         }
-        fs::rename(destination, extracted.join("package.fuz")).map_err(|_| "install-cache")?;
-        if !map.is_empty() {
-            let mut f = fs::File::create(extracted.join("package.blockmap"))
-                .map_err(|_| "install-cache")?;
-            f.write_all(&map).map_err(|_| "install-cache")?;
+        if let Some(map) = archive_map {
+            fs::rename(destination, extracted.join("package.fuz")).map_err(|_| "install-cache")?;
+            if !map.is_empty() {
+                let mut f = fs::File::create(extracted.join("package.blockmap"))
+                    .map_err(|_| "install-cache")?;
+                f.write_all(&map).map_err(|_| "install-cache")?;
+            }
         }
         if let Some(parent) = parent {
             fuze_worker_host::update_progress::present_for_handoff()?;

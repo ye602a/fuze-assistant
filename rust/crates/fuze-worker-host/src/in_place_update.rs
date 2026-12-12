@@ -465,6 +465,27 @@ fn resolve(directory: &Path, journal: &Journal) -> Result<()> {
         let result = (|| -> io::Result<()> {
             if exists(&path)? {
                 install::safe_dir(&path).map_err(io::Error::other)?;
+                // The stage survives until launch is confirmed. A direct update
+                // has no new archive. Leave the previous baseline intact on rollback.
+                let payload = path.join("version");
+                // On cleanup retry a partially removed stage may already have
+                // lost package.fuz. The journal still records an archive swap.
+                if journal.committed
+                    && payload.is_dir()
+                    && !journal
+                        .files
+                        .iter()
+                        .any(|entry| entry.target == "package.fuz")
+                    && !exists(&payload.join("package.fuz"))?
+                {
+                    for name in ["package.fuz", "package.blockmap"] {
+                        let cache = directory.join(name);
+                        if exists(&cache)? {
+                            crate::local_setup::regular(&cache).map_err(io::Error::other)?;
+                            remove_file(&cache)?;
+                        }
+                    }
+                }
                 fs::remove_dir_all(&path)?;
             }
             Ok(())
@@ -682,6 +703,51 @@ mod tests {
         fs::write(path.join("fuze-update.exe"), revision).unwrap();
         fs::write(path.join("fuze-ui-lab.exe"), revision).unwrap();
     }
+    #[test]
+    fn direct_commit_reclaims_only_the_obsolete_baseline_after_health_confirmation() {
+        let _state = crate::update_progress::TEST_STATE.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("fuze-direct-commit-{}", std::process::id()));
+        let stage = "pending-1-1";
+        let payload = root.join(stage).join("version");
+        let caches = ["package.fuz", "package.blockmap"];
+        bundle(&root, "111111111111", 1);
+        for name in caches {
+            fs::write(root.join(name), b"old").unwrap();
+        }
+        for commit in [false, true] {
+            bundle(&payload, "222222222222", 2);
+            let journal = replace_with(&root, &payload, Some(stage), durable_rename).unwrap();
+            for name in caches {
+                assert_eq!(fs::read(root.join(name)).unwrap(), b"old");
+            }
+            let result = if commit {
+                Ok(())
+            } else {
+                Err("install-launch")
+            };
+            assert_eq!(confirm_launch(&root, journal, || result, false), result);
+            for name in caches {
+                assert_eq!(root.join(name).exists(), !commit);
+            }
+            assert!(!root.join(stage).exists());
+        }
+        // A fallback still installs its archive even when a cleanup retry
+        // finds only part of the stage left.
+        bundle(&payload, "333333333333", 3);
+        for name in caches {
+            fs::write(payload.join(name), b"new").unwrap();
+        }
+        let mut journal = replace_with(&root, &payload, Some(stage), durable_rename).unwrap();
+        journal.committed = true;
+        save_journal(&root, &journal).unwrap();
+        fs::remove_file(payload.join("package.fuz")).unwrap();
+        recover(&root).unwrap();
+        for name in caches {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"new");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn unchanged_runtime_is_not_replaced_even_when_write_locked() {
         let _state = crate::update_progress::TEST_STATE.lock().unwrap();
