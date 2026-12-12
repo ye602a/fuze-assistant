@@ -10,7 +10,7 @@ use slint::{
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub struct Panel {
@@ -157,9 +157,6 @@ impl Panel {
         if !visible || self.dismissed.get() || self.user_dragged.get() {
             return;
         }
-        let Some(h) = hwnd(self.ui.window()) else {
-            return;
-        };
         unsafe {
             let Some(vp) = crate::champ_crown::active_client_viewport() else {
                 self.hide_now();
@@ -169,11 +166,24 @@ impl Panel {
                 self.hide_now();
                 return;
             }
+            if self.initial {
+                self.ui.set_scroll_y(0.);
+                if self.ui.show().is_err() {
+                    return;
+                }
+                self.initial = false;
+            }
+            let Some(h) = hwnd(self.ui.window()) else {
+                return;
+            };
             let work = crate::champ_crown::monitor_work_area_for(vp.rect);
             let scale = self.ui.window().scale_factor().max(1.);
             let desired_w = (400. * scale).round() as i32;
             let dock = crate::champ_crown::dock_rect_for_client(vp.rect, work, desired_w);
-            if self.last_dock != Some(dock) || IsWindowVisible(h) == 0 {
+            if self.last_dock != Some(dock)
+                || self.topmost != Some(topmost)
+                || IsWindowVisible(h) == 0
+            {
                 SetWindowPos(
                     h,
                     if topmost {
@@ -219,6 +229,11 @@ impl Panel {
             self.previous = view.cloned();
         }
         if self.dismissed.get() || !visible {
+            return Ok(());
+        }
+        // In docked-wing mode, sync_dock() exclusively owns foreground gating, positioning,
+        // and showing so the wing never flashes over other apps (e.g. Chrome) or at old coords.
+        if self.ui.get_docked_wing() {
             return Ok(());
         }
         if self.initial {
@@ -301,6 +316,103 @@ impl Drop for Panel {
         let _ = self.ui.hide();
     }
 }
+const LOCK_CONFIRM_MS: u64 = 700;
+
+/// Prevents the docked left wing from flashing during 2-pick / 3-pick hover swipes:
+/// - While no hero is locked (`local_id == 0`), auto-open stays suppressed.
+/// - After observing an unselected / subset-pick phase, a non-zero `local_id` must remain
+///   unchanged for `LOCK_CONFIRM_MS` before auto-opening the wing, while keeping the
+///   in-place Choice Crowns steady across brief hover previews.
+/// - Once confirmed locked, subsequent bench swaps update immediately with 0ms delay.
+#[derive(Default)]
+struct LockGate {
+    confirmed: bool,
+    saw_choosing: bool,
+    candidate: Option<(u32, Instant)>,
+    cached_choices: Option<Vec<fuze_worker_host::champ_select::Hero>>,
+}
+
+impl LockGate {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(&mut self, view: &View, now: Instant) {
+        let local_id = view
+            .local_slot
+            .and_then(|slot| view.team.get(slot))
+            .map(|h| h.id)
+            .unwrap_or(0);
+        if let Some(choices) = view
+            .choices
+            .as_ref()
+            .filter(|c| c.len() == 2 || c.len() == 3)
+        {
+            if !self.confirmed {
+                self.cached_choices = Some(choices.clone());
+            }
+        }
+        if local_id == 0 {
+            self.saw_choosing = true;
+            self.confirmed = false;
+            self.candidate = None;
+            return;
+        }
+        if self.confirmed {
+            self.candidate = None;
+            self.cached_choices = None;
+            return;
+        }
+        if !self.saw_choosing && view.choices.is_none() {
+            // Reconnected mid-ChampSelect or non-subset mode with an already-locked champion.
+            self.confirmed = true;
+            self.candidate = None;
+            self.cached_choices = None;
+            return;
+        }
+        match self.candidate {
+            Some((prev_id, since)) if prev_id == local_id => {
+                if now.saturating_duration_since(since) >= Duration::from_millis(LOCK_CONFIRM_MS) {
+                    self.confirmed = true;
+                    self.candidate = None;
+                    self.cached_choices = None;
+                }
+            }
+            _ => {
+                self.candidate = Some((local_id, now));
+            }
+        }
+    }
+
+    /// Tick-driven confirmation so the wing opens smoothly once `LOCK_CONFIRM_MS` elapses
+    /// even if the League Client emits no further session events after lock-in.
+    fn tick(&mut self, now: Instant) -> bool {
+        if !self.confirmed {
+            if let Some((_, since)) = self.candidate {
+                if now.saturating_duration_since(since) >= Duration::from_millis(LOCK_CONFIRM_MS) {
+                    self.confirmed = true;
+                    self.candidate = None;
+                    self.cached_choices = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn should_auto_show_wing(&self) -> bool {
+        self.confirmed
+    }
+
+    fn pinned_choices(&self) -> Option<&[fuze_worker_host::champ_select::Hero]> {
+        if !self.confirmed {
+            self.cached_choices.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
 pub struct Manager {
     pub combo_diagnostics: Option<fuze_worker_host::augment_combos::Diagnostics>,
     stages: crate::stage_cards::Reference,
@@ -310,7 +422,9 @@ pub struct Manager {
     manual_side: bool,
     docked_active: bool,
     docked_topmost: bool,
+    wing_visible: bool,
     wing_manual_open: Option<bool>,
+    lock_gate: LockGate,
     last_champ_view: Option<View>,
     last_locked: Option<View>,
     champ_crown: Option<crate::champ_crown::ChampCrownOverlay>,
@@ -325,10 +439,28 @@ impl Manager {
         if self.cards.as_mut().is_some_and(|cards| !cards.placement()) {
             return Err("overlay-position-memory");
         }
+        let now = Instant::now();
+        if self.docked_active && self.lock_gate.tick(now) && self.wing_manual_open.is_none() {
+            self.wing_visible = true;
+            if let Some(view) = self.last_champ_view.clone() {
+                let visible = self.visible;
+                let topmost = self.docked_topmost;
+                if let Ok(panel) = self.panel(false) {
+                    panel.ui.set_docked_wing(true);
+                    panel.ui.set_loading_mode(false);
+                    let _ = panel.update(Some(&view), topmost, visible);
+                    panel.sync_dock(topmost, visible);
+                }
+                if let Some(crown) = self.champ_crown.as_mut() {
+                    crown.update(Some(&view), false, None);
+                }
+            }
+        }
         if let Some(crown) = self.champ_crown.as_mut() {
             crown.tick();
             if crown.take_expand_request() {
                 self.wing_manual_open = Some(true);
+                self.wing_visible = true;
                 if let Some(view) = self.last_champ_view.clone() {
                     let visible = self.visible;
                     let topmost = self.docked_topmost;
@@ -340,8 +472,9 @@ impl Manager {
                         let _ = panel.update(Some(&view), topmost, visible);
                         panel.sync_dock(topmost, visible);
                     }
+                    let pinned = self.lock_gate.pinned_choices();
                     if let Some(c) = self.champ_crown.as_mut() {
-                        c.update(Some(&view), false);
+                        c.update(Some(&view), false, pinned);
                     }
                 }
             }
@@ -350,10 +483,12 @@ impl Manager {
             let dismissed = self.champion.as_ref().is_some_and(|p| p.dismissed.get());
             if dismissed && self.wing_manual_open != Some(false) {
                 self.wing_manual_open = Some(false);
+                self.wing_visible = false;
+                let pinned = self.lock_gate.pinned_choices();
                 if let Some(crown) = self.champ_crown.as_mut() {
-                    crown.update(self.last_champ_view.as_ref(), true);
+                    crown.update(self.last_champ_view.as_ref(), true, pinned);
                 }
-            } else if !dismissed && self.wing_manual_open != Some(false) {
+            } else if !dismissed && self.wing_visible {
                 let topmost = self.docked_topmost;
                 let visible = self.visible;
                 if let Some(panel) = self.champion.as_mut() {
@@ -379,7 +514,9 @@ impl Manager {
             manual_side: false,
             docked_active: false,
             docked_topmost: true,
+            wing_visible: false,
             wing_manual_open: None,
+            lock_gate: LockGate::default(),
             last_champ_view: None,
             last_locked: None,
             champ_crown: None,
@@ -572,12 +709,7 @@ impl Manager {
         if live_champ_select {
             let view = choose.unwrap();
             self.last_champ_view = Some(view.clone());
-            let local_id = view
-                .local_slot
-                .and_then(|slot| view.team.get(slot))
-                .map(|h| h.id)
-                .unwrap_or(0);
-            let is_subset_choosing = view.choices.is_some() && local_id == 0;
+            self.lock_gate.observe(view, Instant::now());
             if self.champ_crown.is_none() {
                 self.champ_crown = crate::champ_crown::ChampCrownOverlay::new().ok();
             }
@@ -591,10 +723,12 @@ impl Manager {
             }
             let wing_should_show = match self.wing_manual_open {
                 Some(v) => v,
-                None => !is_subset_choosing,
+                None => self.lock_gate.should_auto_show_wing(),
             };
+            self.wing_visible = wing_should_show;
+            let pinned_choices = self.lock_gate.pinned_choices();
             if let Some(crown) = self.champ_crown.as_mut() {
-                crown.update(Some(view), !wing_should_show);
+                crown.update(Some(view), !wing_should_show, pinned_choices);
             }
             let visible = self.visible;
             let panel = self.panel(false)?;
@@ -607,7 +741,7 @@ impl Manager {
                 panel.update(Some(view), status.preferences.champ_topmost, visible)?;
                 panel.sync_dock(status.preferences.champ_topmost, visible);
             } else {
-                // Keep details preloaded in background while hiding the wing during 2-pick.
+                // Keep details preloaded in background while hiding the wing during 2/3-pick.
                 if panel.previous.as_ref() != Some(view) {
                     panel.details.selection(&panel.ui, Some(view));
                     panel.previous = Some(view.clone());
@@ -618,7 +752,9 @@ impl Manager {
                 .details
                 .automatic(&panel.ui, active && status.preferences.auto_item_sets);
         } else {
+            self.wing_visible = false;
             self.wing_manual_open = None;
+            self.lock_gate.reset();
             self.last_champ_view = None;
             if let Some(crown) = self.champ_crown.as_mut() {
                 crown.hide();
@@ -700,5 +836,91 @@ impl Manager {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fuze_worker_host::champ_select::Hero;
+
+    fn hero(id: u32) -> Hero {
+        Hero {
+            id,
+            name: format!("Hero{id}"),
+            title: format!("Title{id}"),
+            icon: String::new(),
+            win: Some(0.52),
+            pick: Some(0.05),
+            games: Some(1000),
+            tier: Some(2),
+        }
+    }
+
+    fn view(local_id: u32, choices: Option<Vec<Hero>>) -> View {
+        View {
+            team: vec![hero(local_id)],
+            local_slot: Some(0),
+            bench: Vec::new(),
+            bench_slots: Vec::new(),
+            choices,
+            version: "16.24".into(),
+        }
+    }
+
+    #[test]
+    fn lock_gate_suppresses_wing_on_unselected_and_rapid_hover_swipes() {
+        let mut gate = LockGate::default();
+        let t0 = Instant::now();
+        let pair = vec![hero(245), hero(33)];
+
+        // Unselected 2-pick entry: wing stays hidden, choices are cached
+        gate.observe(&view(0, Some(pair.clone())), t0);
+        assert!(!gate.should_auto_show_wing());
+        assert_eq!(gate.pinned_choices().map(|c| c.len()), Some(2));
+
+        // Rapid left-right hover swipes (0 -> 245 -> 0 -> 33 -> 245) under 700ms
+        gate.observe(&view(245, None), t0 + Duration::from_millis(120));
+        assert!(!gate.should_auto_show_wing());
+        assert_eq!(gate.pinned_choices().map(|c| c.len()), Some(2));
+
+        gate.observe(
+            &view(0, Some(pair.clone())),
+            t0 + Duration::from_millis(260),
+        );
+        assert!(!gate.should_auto_show_wing());
+
+        gate.observe(&view(33, None), t0 + Duration::from_millis(420));
+        assert!(!gate.should_auto_show_wing());
+        assert_eq!(gate.pinned_choices().map(|c| c.len()), Some(2));
+
+        // Switch hover to 245 resets confirmation timer
+        gate.observe(&view(245, None), t0 + Duration::from_millis(620));
+        assert!(!gate.should_auto_show_wing());
+        assert!(!gate.tick(t0 + Duration::from_millis(1200)));
+        assert!(!gate.should_auto_show_wing());
+
+        // Stable lock on 245 for >= 700ms confirms via tick -> opens wing once & clears crowns
+        assert!(gate.tick(t0 + Duration::from_millis(1350)));
+        assert!(gate.should_auto_show_wing());
+        assert!(gate.pinned_choices().is_none());
+
+        // Post-lock bench swap updates immediately (0ms, stays open)
+        gate.observe(&view(266, None), t0 + Duration::from_millis(1500));
+        assert!(gate.should_auto_show_wing());
+        assert!(gate.pinned_choices().is_none());
+
+        // Leaving ChampSelect cleanly resets
+        gate.reset();
+        assert!(!gate.should_auto_show_wing());
+    }
+
+    #[test]
+    fn lock_gate_opens_immediately_when_rejoining_already_locked_lobby() {
+        let mut gate = LockGate::default();
+        let t0 = Instant::now();
+        gate.observe(&view(245, None), t0);
+        assert!(gate.should_auto_show_wing());
+        assert!(gate.pinned_choices().is_none());
     }
 }

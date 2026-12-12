@@ -294,6 +294,7 @@ struct LayeredDib {
     mem_dc: HDC,
     bitmap: HBITMAP,
     old_obj: HGDIOBJ,
+    #[cfg_attr(not(test), allow(dead_code))]
     bits: *mut u8,
     width: u32,
     height: u32,
@@ -1717,7 +1718,12 @@ impl ChampCrownOverlay {
         self.expand_requested.swap(false, Ordering::AcqRel)
     }
 
-    pub fn update(&mut self, view: Option<&View>, wing_collapsed: bool) {
+    pub fn update(
+        &mut self,
+        view: Option<&View>,
+        wing_collapsed: bool,
+        choices_override: Option<&[Hero]>,
+    ) {
         let Some(view) = view else {
             self.hide();
             return;
@@ -1727,29 +1733,31 @@ impl ChampCrownOverlay {
             .and_then(|i| view.team.get(i))
             .filter(|h| h.id > 0);
         let local_win = local_hero.and_then(|h| h.win);
-        let choices = if local_hero.is_none() {
-            view.choices
-                .as_deref()
-                .filter(|c| c.len() == 2 || c.len() == 3)
-                .map(|c| {
-                    c.iter()
-                        .map(|h| ChoiceItem {
-                            id: h.id,
-                            name: if h.title.is_empty() {
-                                h.name.clone()
-                            } else {
-                                h.title.clone()
-                            },
-                            tier: hero_tier_letter(h.tier, h.win),
-                            win: h.win,
-                            pick: h.pick,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let choice_slice = choices_override.or_else(|| {
+            if local_hero.is_none() {
+                view.choices.as_deref()
+            } else {
+                None
+            }
+        });
+        let choices = choice_slice
+            .filter(|c| c.len() == 2 || c.len() == 3)
+            .map(|c| {
+                c.iter()
+                    .map(|h| ChoiceItem {
+                        id: h.id,
+                        name: if h.title.is_empty() {
+                            h.name.clone()
+                        } else {
+                            h.title.clone()
+                        },
+                        tier: hero_tier_letter(h.tier, h.win),
+                        win: h.win,
+                        pick: h.pick,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let bench_slots: Vec<BenchItem> = view
             .bench_slots
             .iter()

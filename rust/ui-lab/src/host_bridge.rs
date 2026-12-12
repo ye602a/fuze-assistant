@@ -580,7 +580,10 @@ pub fn attach_recovered(
                                 }
                             }
                         } else if auto_tucked
-                            && matches!(cur_phase, Some(Phase::ClientReady | Phase::PostGame))
+                            && !matches!(
+                                cur_phase,
+                                Some(Phase::ChampSelect | Phase::Loading | Phase::InProgress)
+                            )
                         {
                             unsafe {
                                 if IsWindowVisible(h) == 0 {
