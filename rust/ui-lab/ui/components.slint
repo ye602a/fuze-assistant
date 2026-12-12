@@ -173,9 +173,11 @@ export component TierDiamondCrest inherits Rectangle {
         colorize: root.rim;
         image-fit: contain;
     }
-    // Crisp obsidian cutout halo + oversized Google Sans Flex Black letter breaking past the 4 diagonal edges
-    Text { x: -8.8px; y: -8.8px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    // Crisp 4-corner obsidian cutout halo + oversized Google Sans Flex Black letter breaking past the 4 diagonal edges
     Text { x: -11.2px; y: -11.2px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -8.8px; y: -11.2px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -11.2px; y: -8.8px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
+    Text { x: -8.8px; y: -8.8px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: #040b0e; horizontal-alignment: center; vertical-alignment: center; }
     Text { x: -10px; y: -10px; width: parent.width + 20px; height: parent.height + 20px; text: root.tier; font-family: "Google Sans Flex Black"; font-weight: 900; font-size: root.glyph-size; color: root.fg; horizontal-alignment: center; vertical-alignment: center; }
 }
 

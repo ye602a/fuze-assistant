@@ -304,34 +304,34 @@ export component ChampionWindow inherits Window {
                     }
                 }
 
-                // ----- B. UNIFIED HERO SUMMARY + INLINE KPI BANNER (84px — saves 76px height!) -----
+                // ----- B. UNIFIED HERO SUMMARY + INLINE KPI BANNER (84px, symmetric 14px top/bottom rhythm) -----
                 hero-summary := Panel {
                     height: 84px;
                     Rectangle { x: 0px; y: 12px; width: 3px; height: parent.height - 24px; background: root.loading-mode ? Theme.green : root.inspected-id == root.local-id ? Theme.gold : Theme.blue; }
-                    // Double-gold framed portrait or oversized Hextech Tier Diamond Crest in docked-wing mode
-                    if !root.docked-wing || root.inspected-tier == "": Rectangle {
-                        x: 14px; y: 13px; width: 56px; height: 56px; border-radius: 3px;
+                    // Always keep real double-gold framed champion portrait; in docked-wing mode tuck breaking-out TierDiamondCrest on bottom-right corner
+                    Rectangle {
+                        x: 14px; y: 14px; width: 56px; height: 56px; border-radius: 3px;
                         background: #0a1019; border-width: 1.5px; border-color: Theme.gold; clip: true;
                         Image { x: 2px; y: 2px; width: 52px; height: 52px; source: root.inspected-icon; image-fit: cover; }
                     }
                     if root.docked-wing && root.inspected-tier != "": TierDiamondCrest {
-                        x: 14px; y: 14px; size: 56px;
+                        x: 47px; y: 47px; size: 28px;
                         tier: root.inspected-tier;
                     }
-                    // Name + #Title (compact 1-line identity)
+                    // Name + #Title (compact 1-line identity, 16px top margin)
                     HorizontalLayout {
-                        x: 82px; y: 14px;
-                        width: parent.width - (root.can-configure-items && !root.loading-mode ? 186px : 96px);
+                        x: 84px; y: 16px;
+                        width: parent.width - (root.can-configure-items && !root.loading-mode ? 190px : 98px);
                         height: 24px; spacing: 6px; alignment: start;
                         Label { text: root.inspected-name; color: Theme.gold-bright; font-size: 17px; font-weight: 700; }
                         if root.inspected-title != "" && root.inspected-title != root.inspected-name: Label {
                             text: "#" + root.inspected-title; color: Theme.muted; font-size: 11.5px;
                         }
                     }
-                    // Inline Win / Pick / Games KPI strip directly below name (no wasted 68px stat boxes!)
+                    // Inline Win / Pick / Games KPI strip directly below name (16px bottom margin)
                     HorizontalLayout {
-                        x: 82px; y: 44px;
-                        width: parent.width - (root.can-configure-items && !root.loading-mode ? 186px : 96px);
+                        x: 84px; y: 44px;
+                        width: parent.width - (root.can-configure-items && !root.loading-mode ? 190px : 98px);
                         height: 24px; spacing: 14px; alignment: start;
                         if root.has-win: HorizontalLayout {
                             spacing: 4px; alignment: start;
@@ -353,7 +353,7 @@ export component ChampionWindow inherits Window {
                             color: root.loading-mode ? Theme.green : Theme.muted; font-size: 11.5px;
                         }
                     }
-                    // Quick 1-click Build Import button (right-anchored)
+                    // Quick 1-click Build Import button (right-anchored, centered vertically: 26px top & bottom)
                     if root.can-configure-items && !root.loading-mode: Action {
                         x: parent.width - 98px; y: 26px; width: 86px; min-width: 0px; height: 32px;
                         primary: true; busy: root.action-busy;
@@ -377,28 +377,51 @@ export component ChampionWindow inherits Window {
                     }
                 }
                 if root.docked-wing && root.bench.length > 0: Rectangle {
-                    height: 54px; border-radius: 3px;
-                    background: #131b1c; border-width: 1px; border-color: Theme.gold-deep;
+                    height: 60px; border-radius: 3px;
+                    background: #0d181e; border-width: 1px; border-color: Theme.gold-deep;
+                    Image {
+                        x: 10px; y: 11px; width: 7px; height: 7px;
+                        source: @image-url("assets/diamond.svg"); colorize: Theme.gold;
+                    }
                     Label {
-                        x: 10px; y: 4px; width: parent.width - 20px; height: 15px;
-                        text: "✦ 备选池高胜率速览 · 点击查看详情";
-                        color: Theme.gold-bright; font-size: 10px; font-weight: 600;
+                        x: 22px; y: 6px; width: parent.width - 32px; height: 17px;
+                        text: "备选池更优 · 顶部点 [抢] 可秒换";
+                        color: Theme.gold-bright; font-size: 10.5px; font-weight: 600;
                     }
                     HorizontalLayout {
-                        x: 8px; y: 22px; width: parent.width - 16px; height: 26px; spacing: 6px;
+                        x: 8px; y: 27px; width: parent.width - 16px; height: 26px; spacing: 6px;
                         for hero[index] in root.bench: Rectangle {
                             visible: index < 3;
                             max-width: index < 3 ? 200px : 0px;
                             private property <bool> selected: hero.id == root.inspected-id;
-                            background: selected ? #103238 : wing-bench-touch.has-hover ? #132830 : #08151b;
+                            private property <color> badge-fg: hero.tier == "S" ? #fff3d1 : hero.tier == "A" ? #4df2e4 : hero.tier == "C" ? #f09288 : #dce6ec;
+                            private property <color> badge-bg: hero.tier == "S" ? #1f190c : hero.tier == "A" ? #082022 : hero.tier == "C" ? #211215 : #101e25;
+                            private property <color> badge-bd: hero.tier == "S" ? #d8b25a : hero.tier == "A" ? #28bfb2 : hero.tier == "C" ? #c46860 : #5e7480;
+                            background: selected ? #103238 : wing-bench-touch.has-hover ? #132830 : #08141a;
                             border-width: 1px;
                             border-color: selected ? Theme.blue : index == 0 ? Theme.gold-dim : #1f353f;
                             border-radius: 3px;
                             HorizontalLayout {
-                                padding-left: 6px; padding-right: 6px; spacing: 4px; alignment: space-between;
-                                Label {
-                                    text: hero.title != "" ? hero.title : hero.name;
-                                    font-size: 10.5px; color: selected ? Theme.gold-bright : Theme.ivory;
+                                padding-left: 5px; padding-right: 7px; spacing: 5px; alignment: space-between;
+                                HorizontalLayout {
+                                    spacing: 5px; alignment: start;
+                                    // Symmetric 18x18 mini Hextech S/A/B/C badge with optical vertical & horizontal centering
+                                    Rectangle {
+                                        width: 18px; height: 18px;
+                                        y: (parent.height - 18px) / 2;
+                                        background: badge-bg;
+                                        border-width: 1px; border-color: badge-bd; border-radius: 2px;
+                                        Text {
+                                            x: 0px; y: -0.5px; width: parent.width; height: parent.height;
+                                            text: hero.tier != "" ? hero.tier : "B";
+                                            font-family: "Google Sans Flex Black"; font-weight: 900; font-size: 10.5px;
+                                            color: badge-fg; horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                    }
+                                    Label {
+                                        text: hero.title != "" ? hero.title : hero.name;
+                                        font-size: 10.5px; color: selected ? Theme.gold-bright : Theme.ivory;
+                                    }
                                 }
                                 NumLabel {
                                     text: hero.win; font-size: 11px; font-weight: 700;
@@ -489,9 +512,9 @@ export component ChampionWindow inherits Window {
                             private property <bool> has-row-win: a.win != "" && a.win != "—";
                             private property <bool> has-sig: a.signature-badge != "";
                             height: 72px;
-                            // Left 3px rarity or hero-signature bar
-                            Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: aug-row.has-sig ? (a.signature-gem ? #4df2e4 : Theme.gold-bright) : aug-row.rarity-color; }
-                            // Framed augment icon
+                            // Left 3px rarity or hero-signature accent rail (clean 6px vertical inset)
+                            Rectangle { x: 0px; y: 6px; width: 3px; height: parent.height - 12px; background: aug-row.has-sig ? (a.signature-gem ? #4df2e4 : Theme.gold-bright) : aug-row.rarity-color; }
+                            // Framed augment icon (exact vertical center: 14px top & 14px bottom)
                             Rectangle {
                                 x: 12px; y: 14px; width: 44px; height: 44px; border-radius: 3px;
                                 background: #0a1019; border-width: aug-row.has-sig ? 1.5px : 1px;
@@ -500,39 +523,46 @@ export component ChampionWindow inherits Window {
                                 Image { x: 2px; y: 2px; width: 40px; height: 40px; source: a.icon; image-fit: contain; }
                             }
                             Label {
-                                x: 66px; y: 13px;
-                                width: parent.width - (aug-row.has-row-win ? 154px : 78px); height: 22px;
+                                x: 66px; y: 14px;
+                                width: parent.width - (aug-row.has-row-win ? 156px : 78px); height: 22px;
                                 text: a.title; font-size: 14px; font-weight: 700; color: a.rarity == 2 ? #d8b4fe : a.rarity == 1 ? Theme.gold-bright : Theme.ivory;
                             }
                             if aug-row.has-sig: Rectangle {
-                                x: 66px; y: 40px; width: 52px; height: 17px; border-radius: 2px;
+                                x: 66px; y: 40px; width: 52px; height: 18px; border-radius: 2px;
                                 background: a.signature-gem ? #0a2528 : #261e0f;
                                 border-width: 1px;
                                 border-color: a.signature-gem ? #28d4c5 : Theme.gold;
-                                Label {
-                                    width: parent.width; height: parent.height;
-                                    text: a.signature-gem ? "✦ 伪彩" : "✦ 爽局";
-                                    horizontal-alignment: center; font-size: 9.5px; font-weight: 700;
-                                    color: a.signature-gem ? #4df2e4 : Theme.gold-bright;
+                                HorizontalLayout {
+                                    padding-left: 5px; padding-right: 5px; spacing: 4px; alignment: center;
+                                    Image {
+                                        width: 6px; height: 6px; y: (parent.height - 6px) / 2;
+                                        source: @image-url("assets/diamond.svg");
+                                        colorize: a.signature-gem ? #4df2e4 : Theme.gold-bright;
+                                    }
+                                    Label {
+                                        text: a.signature-gem ? "伪彩" : "爽局";
+                                        font-size: 9.5px; font-weight: 700;
+                                        color: a.signature-gem ? #4df2e4 : Theme.gold-bright;
+                                    }
                                 }
                             }
                             if a.tier != "" || (a.pick != "" && a.pick != "—"): Label {
                                 x: aug-row.has-sig ? 124px : 66px; y: 40px;
-                                width: parent.width - (aug-row.has-row-win ? (aug-row.has-sig ? 212px : 154px) : (aug-row.has-sig ? 136px : 78px)); height: 18px;
+                                width: parent.width - (aug-row.has-row-win ? (aug-row.has-sig ? 214px : 156px) : (aug-row.has-sig ? 136px : 78px)); height: 18px;
                                 text: a.tier + (a.tier != "" && (a.pick != "" && a.pick != "—") ? " · " : "") + ((a.pick != "" && a.pick != "—") ? "选 " + a.pick : "");
                                 color: Theme.muted; font-size: 11px;
                             }
                             private property <bool> has-letter-tier: a.tier-badge != "";
                             if aug-row.has-letter-tier: TierDiamondCrest {
-                                x: parent.width - 118px; y: 18px; size: 34px;
+                                x: parent.width - 118px; y: 18px; size: 36px;
                                 tier: a.tier-badge;
                             }
                             if aug-row.has-row-win: Label {
-                                x: parent.width - 80px; y: 14px; width: 68px; height: 15px;
+                                x: parent.width - 80px; y: 14px; width: 68px; height: 16px;
                                 text: "胜率"; horizontal-alignment: right; color: Theme.muted; font-size: 10.5px;
                             }
                             if aug-row.has-row-win: NumLabel {
-                                x: parent.width - 84px; y: 31px; width: 72px; height: 26px;
+                                x: parent.width - 84px; y: 32px; width: 72px; height: 26px;
                                 text: a.win; horizontal-alignment: right; font-size: 19px; font-weight: 700; color: Theme.gold-bright;
                             }
                             accessible-role: button; accessible-label: "查看" + a.title + "的说明"; forward-focus: card-focus;

@@ -20,11 +20,7 @@ use windows::{
             Dxgi::Common::*,
             Gdi::*,
         },
-        System::{
-            Com::*,
-            LibraryLoader::GetModuleHandleW,
-            Threading::GetCurrentProcessId,
-        },
+        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
 };
@@ -34,6 +30,7 @@ static GOOGLE_SANS_FLEX_BYTES: &[u8] = include_bytes!("../ui/assets/fonts/Google
 // Riot-native Hextech palette (shared 1:1 with in-game crown in direct.rs)
 const GOLD: u32 = 0xc89b3c;
 const GOLD_BRIGHT: u32 = 0xf5e8c8;
+const GOLD_DEEP: u32 = 0x785a28;
 const TEXT: u32 = 0xedf4f6;
 const MUTED: u32 = 0x8ea2ab;
 const CYAN: u32 = 0x28d4c5;
@@ -134,13 +131,13 @@ pub fn choice_card_centers(count: usize) -> &'static [f32] {
 }
 
 /// Exact 1280x720 CSS bench slot center matching `bench_strip.rs`, tucked into the bottom
-/// lip of each 50x50 portrait (`y = 43..59`) so it NEVER overlaps `[抢]` buttons (`y = 61..83`).
+/// lip of each 50x50 portrait (`y = 42.5..59.5`) so it NEVER overlaps `[抢]` buttons (`y = 61..83`).
 pub fn bench_pill_bounds(slot: usize, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     let center_1280 = 378.0 + (slot as f32 * 528.0) / 9.0;
     let cx = center_1280 / 1280.0 * cw;
     let w = (48.0 / 1280.0 * cw).max(40.0);
-    let y = 43.0 / 720.0 * ch;
-    let h = (16.5 / 720.0 * ch).max(15.0);
+    let y = 42.5 / 720.0 * ch;
+    let h = (17.0 / 720.0 * ch).max(15.0);
     (cx - w * 0.5, y, w, h)
 }
 
@@ -192,10 +189,7 @@ pub unsafe fn active_client_viewport() -> Option<ClientViewport> {
     }
     let w = client.right - client.left;
     let h = client.bottom - client.top;
-    if w < 640
-        || h < 360
-        || (i64::from(w) * 9 - i64::from(h) * 16).abs() > i64::from(w) / 8 + 32
-    {
+    if w < 640 || h < 360 || (i64::from(w) * 9 - i64::from(h) * 16).abs() > i64::from(w) / 8 + 32 {
         return None;
     }
     let mut tl = POINT {
@@ -300,6 +294,7 @@ struct LayeredDib {
     mem_dc: HDC,
     bitmap: HBITMAP,
     old_obj: HGDIOBJ,
+    bits: *mut u8,
     width: u32,
     height: u32,
 }
@@ -330,6 +325,7 @@ impl LayeredDib {
             mem_dc,
             bitmap,
             old_obj,
+            bits: bits.cast(),
             width,
             height,
         })
@@ -452,6 +448,31 @@ unsafe fn pointer_up_path(
     Ok(path)
 }
 
+unsafe fn linear_gradient_v(
+    target: &ID2D1RenderTarget,
+    top: f32,
+    bottom: f32,
+    stops: &[(f32, u32, f32)],
+) -> Result<ID2D1LinearGradientBrush> {
+    let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+        .iter()
+        .map(|&(pos, rgb, a)| D2D1_GRADIENT_STOP {
+            position: pos,
+            color: color_a(rgb, a),
+        })
+        .collect();
+    let coll =
+        target.CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    target.CreateLinearGradientBrush(
+        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: windows_numerics::Vector2 { X: 0., Y: top },
+            endPoint: windows_numerics::Vector2 { X: 0., Y: bottom },
+        },
+        None,
+        &coll,
+    )
+}
+
 unsafe fn client_animations_enabled() -> bool {
     let mut enabled: i32 = 1;
     SystemParametersInfoW(
@@ -467,6 +488,7 @@ unsafe fn client_animations_enabled() -> bool {
 #[derive(Clone, PartialEq)]
 struct ChoiceItem {
     id: u32,
+    name: String,
     tier: &'static str,
     win: Option<f64>,
     pick: Option<f64>,
@@ -489,9 +511,12 @@ struct CrownSnapshot {
 
 struct Formats {
     tier_letter: IDWriteTextFormat,
+    hero_name: IDWriteTextFormat,
+    verdict_zh: IDWriteTextFormat,
     win_rate: IDWriteTextFormat,
-    badge_zh: IDWriteTextFormat,
-    sub_zh: IDWriteTextFormat,
+    delta_num: IDWriteTextFormat,
+    pick_zh: IDWriteTextFormat,
+    insight_zh: IDWriteTextFormat,
     bench_tier: IDWriteTextFormat,
     bench_win: IDWriteTextFormat,
     ear_zh: IDWriteTextFormat,
@@ -500,7 +525,7 @@ struct Formats {
 
 struct NativeState {
     factory: ID2D1Factory,
-    _dw: IDWriteFactory,
+    dw: IDWriteFactory,
     _font: Option<EmbeddedFont>,
     formats: Formats,
     canvas_hwnd: HWND,
@@ -560,35 +585,64 @@ impl NativeState {
             )?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             fmt.SetTextAlignment(align)?;
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             Ok(fmt)
         };
-        let tier_letter = make_latin(32.0, DWRITE_FONT_WEIGHT_BLACK)?;
+        // Heavy breaking-out S/A/B/C matching in-game v0.9.3 crown (ratio ~2.18x over radius 16.5)
+        let tier_letter = make_latin(36.0, DWRITE_FONT_WEIGHT_BLACK)?;
         tier_letter.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         tier_letter.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        let win_rate = make_latin(22.0, DWRITE_FONT_WEIGHT_BOLD)?;
-        let badge_zh = make_zh(9.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        badge_zh.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        let sub_zh = make_zh(10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
-        let bench_tier = make_latin(10.0, DWRITE_FONT_WEIGHT_BLACK)?;
-        bench_tier.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+        let hero_name = make_zh(11.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let verdict_zh = make_zh(
+            9.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+
+        let win_rate = make_latin(18.5, DWRITE_FONT_WEIGHT_BOLD)?;
+        win_rate.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+        let delta_num = make_latin(10.5, DWRITE_FONT_WEIGHT_BOLD)?;
+        delta_num.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+        let pick_zh = make_zh(
+            9.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        )?;
+        let insight_zh = make_zh(
+            9.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+
+        // Top bench micro-badge: identical 9.5px Google Sans Flex family for 0.00px baseline alignment
+        let bench_tier = make_latin(9.5, DWRITE_FONT_WEIGHT_BLACK)?;
+        bench_tier.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        bench_tier.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+
         let bench_win = make_latin(9.5, DWRITE_FONT_WEIGHT_BOLD)?;
-        bench_win.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-        bench_win.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        bench_win.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        bench_win.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+
         let ear_zh = make_zh(11.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        ear_zh.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         let ear_arrow = make_latin(16.0, DWRITE_FONT_WEIGHT_BOLD)?;
         ear_arrow.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         ear_arrow.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
         Ok(Self {
             factory,
-            _dw: dw,
+            dw,
             _font: font,
             formats: Formats {
                 tier_letter,
+                hero_name,
+                verdict_zh,
                 win_rate,
-                badge_zh,
-                sub_zh,
+                delta_num,
+                pick_zh,
+                insight_zh,
                 bench_tier,
                 bench_win,
                 ear_zh,
@@ -675,63 +729,172 @@ impl NativeState {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_diamond_tier(
+        &self,
+        target: &ID2D1RenderTarget,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        letter: &str,
+        fg: u32,
+        fill: u32,
+        border_top: u32,
+        border_bot: u32,
+        alpha: f32,
+        glow: bool,
+    ) -> Result<()> {
+        if glow {
+            for (dr, a) in [(3.2, 0.14), (1.6, 0.28)] {
+                let path = diamond_path(&self.factory, cx, cy, radius + dr)?;
+                let b = target.CreateSolidColorBrush(&color_a(border_top, a * alpha), None)?;
+                target.DrawGeometry(&path, &b, 1.4, None);
+            }
+        }
+        let outer = diamond_path(&self.factory, cx, cy, radius)?;
+        let fill_b = target.CreateSolidColorBrush(&color_a(fill, 0.96 * alpha), None)?;
+        target.FillGeometry(&outer, &fill_b, None);
+        if let Ok(grad) = linear_gradient_v(
+            target,
+            cy - radius,
+            cy + radius,
+            &[(0.0, border_top, alpha), (1.0, border_bot, alpha)],
+        ) {
+            target.DrawGeometry(&outer, &grad, 2.0, None);
+        } else {
+            let bd_b = target.CreateSolidColorBrush(&color_a(border_top, alpha), None)?;
+            target.DrawGeometry(&outer, &bd_b, 2.0, None);
+        }
+        if radius >= 12.0 {
+            let inner = diamond_path(&self.factory, cx, cy, radius - 3.4)?;
+            let inner_b = target.CreateSolidColorBrush(&color_a(border_top, 0.36 * alpha), None)?;
+            target.DrawGeometry(&inner, &inner_b, 0.85, None);
+        }
+        // 8-direction obsidian cutout halo + breaking-out Google Sans Flex Black letter (1:1 v0.9.3)
+        let letter_w: Vec<u16> = letter.encode_utf16().collect();
+        let box_r = radius + 18.0;
+        let halo = 1.35;
+        let diag = halo * 0.72;
+        let halo_b = target.CreateSolidColorBrush(&color_a(0x040b0e, 0.94 * alpha), None)?;
+        for (ox, oy) in [
+            (-halo, 0.0),
+            (halo, 0.0),
+            (0.0, -halo),
+            (0.0, halo),
+            (-diag, -diag),
+            (diag, -diag),
+            (-diag, diag),
+            (diag, diag),
+        ] {
+            target.DrawText(
+                &letter_w,
+                &self.formats.tier_letter,
+                &rect_f(
+                    cx - box_r + ox,
+                    cy - box_r - 0.5 + oy,
+                    box_r * 2.0,
+                    box_r * 2.0,
+                ),
+                &halo_b,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        let fg_b = target.CreateSolidColorBrush(&color_a(fg, alpha), None)?;
+        target.DrawText(
+            &letter_w,
+            &self.formats.tier_letter,
+            &rect_f(cx - box_r, cy - box_r - 0.5, box_r * 2.0, box_r * 2.0),
+            &fg_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+        Ok(())
+    }
+
     unsafe fn paint_client_overlay(
         &self,
         target: &ID2D1RenderTarget,
         cw: f32,
         ch: f32,
     ) -> Result<()> {
-        // 1. Top Bench Micro-Badges (zero overlap with bench_strip `[抢]` buttons at y=61..83)
+        // 1. Top Bench Micro-Badges (chamfered Hextech units, 48px wide -> 10.7px clear gap,
+        //    DirectWrite-measured symmetric left/right & exact optical top/bottom padding)
         for (slot, item) in self.snapshot.bench_slots.iter().take(10).enumerate() {
             let Some(win) = item.win else { continue };
             let (x, y, w, h) = bench_pill_bounds(slot, cw, ch);
-            let (fg, bg, btop, _) = tier_palette(item.tier);
-            let pill = D2D1_ROUNDED_RECT {
-                rect: rect_f(x, y, w, h),
-                radiusX: 3.0,
-                radiusY: 3.0,
+            let (fg, bg, btop, bbot) = tier_palette(item.tier);
+            let is_gold = item.tier == "S" || item.upgrade;
+            let pill = chamfered_path(&self.factory, rect_f(x, y, w, h), 3.0)?;
+            let bg_brush = target
+                .CreateSolidColorBrush(&color_a(if is_gold { 0x16140c } else { bg }, 0.93), None)?;
+            target.FillGeometry(&pill, &bg_brush, None);
+            let border_stops = if is_gold {
+                [(0.0, GOLD_BRIGHT, 0.96), (1.0, GOLD, 0.90)]
+            } else {
+                [(0.0, btop, 0.88), (1.0, bbot, 0.78)]
             };
-            let bg_brush = target.CreateSolidColorBrush(&color_a(bg, 0.90), None)?;
-            let border_brush = target.CreateSolidColorBrush(
-                &color_a(if item.upgrade { GOLD_BRIGHT } else { btop }, 0.88),
-                None,
-            )?;
-            target.FillRoundedRectangle(&pill, &bg_brush);
-            target.DrawRoundedRectangle(
-                &pill,
-                &border_brush,
-                if item.upgrade { 1.3 } else { 0.85 },
-                None,
-            );
-            if item.upgrade {
-                let pip = pointer_up_path(&self.factory, x + w * 0.5, y, 3.5, 3.5)?;
-                let gold_b = target.CreateSolidColorBrush(&color_a(GOLD_BRIGHT, 0.96), None)?;
-                target.FillGeometry(&pip, &gold_b, None);
+            if let Ok(border_grad) = linear_gradient_v(target, y, y + h, &border_stops) {
+                target.DrawGeometry(&pill, &border_grad, if is_gold { 1.15 } else { 0.85 }, None);
+            } else {
+                let border_b = target.CreateSolidColorBrush(
+                    &color_a(if is_gold { GOLD_BRIGHT } else { btop }, 0.90),
+                    None,
+                )?;
+                target.DrawGeometry(&pill, &border_b, if is_gold { 1.15 } else { 0.85 }, None);
             }
-            let tier_b = target.CreateSolidColorBrush(&color_a(fg, 1.0), None)?;
+
+            // Measure exact glyph widths via DirectWrite TextLayout so [S] + [gap] + [56%]
+            // sits optically centered inside the pill with symmetric left/right & top/bottom margins
             let tier_w: Vec<u16> = item.tier.encode_utf16().collect();
-            target.DrawText(
-                &tier_w,
-                &self.formats.bench_tier,
-                &rect_f(x + 3.5, y, 12.0, h),
-                &tier_b,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
             let win_s = format!("{:.0}%", win * 100.0);
             let win_w: Vec<u16> = win_s.encode_utf16().collect();
-            let text_b = target.CreateSolidColorBrush(&color_a(TEXT, 0.95), None)?;
-            target.DrawText(
-                &win_w,
-                &self.formats.bench_win,
-                &rect_f(x + 12.0, y, w - 15.0, h),
+            let tier_layout = self
+                .dw
+                .CreateTextLayout(&tier_w, &self.formats.bench_tier, w, h)?;
+            let win_layout = self
+                .dw
+                .CreateTextLayout(&win_w, &self.formats.bench_win, w, h)?;
+            let mut tier_m = DWRITE_TEXT_METRICS::default();
+            let mut win_m = DWRITE_TEXT_METRICS::default();
+            tier_layout.GetMetrics(&mut tier_m)?;
+            win_layout.GetMetrics(&mut win_m)?;
+            let inner_gap = 4.0f32;
+            let group_w = tier_m.widthIncludingTrailingWhitespace
+                + inner_gap
+                + win_m.widthIncludingTrailingWhitespace;
+            let start_x = x + ((w - group_w) * 0.5).max(3.5);
+            // Both layouts share 9.5px Google Sans Flex em-box; centering on metrics.height
+            // aligns cap-height optically inside the 17px chamfered pill.
+            let tier_y = y + (h - tier_m.height) * 0.5;
+            let win_y = y + (h - win_m.height) * 0.5;
+
+            let tier_b = target.CreateSolidColorBrush(&color_a(fg, 1.0), None)?;
+            let text_b = target.CreateSolidColorBrush(
+                &color_a(if is_gold { GOLD_BRIGHT } else { TEXT }, 0.98),
+                None,
+            )?;
+            target.DrawTextLayout(
+                windows_numerics::Vector2 {
+                    X: start_x,
+                    Y: tier_y,
+                },
+                &tier_layout,
+                &tier_b,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            target.DrawTextLayout(
+                windows_numerics::Vector2 {
+                    X: start_x + tier_m.widthIncludingTrailingWhitespace + inner_gap,
+                    Y: win_y,
+                },
+                &win_layout,
                 &text_b,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
         }
 
-        // 2. Center Two-Pick / Three-Pick Choice Crowns
+        // 2. Center Two-Pick / Three-Pick Choice Crowns (1:1 v0.9.3 Riot Hextech craft)
         let centers = choice_card_centers(self.snapshot.choices.len());
         if centers.is_empty() {
             return Ok(());
@@ -752,13 +915,14 @@ impl NativeState {
         };
         let clear_winner = lead_delta.is_some_and(|d| d >= 0.015);
 
+        // 196px at 1280 => 21.5px clean breathing gap between left/right Choice Crowns
         let card_w = if centers.len() == 2 {
-            cw * 0.156
+            cw * (196.0 / 1280.0)
         } else {
-            cw * 0.148
+            cw * (186.0 / 1280.0)
         };
-        let card_h = ch * 0.118;
-        let base_top_y = ch * 0.668;
+        let card_h = ch * (98.0 / 720.0);
+        let base_top_y = ch * (478.0 / 720.0);
 
         for (i, choice) in self.snapshot.choices.iter().enumerate() {
             let Some(&cx_norm) = centers.get(i) else {
@@ -772,185 +936,250 @@ impl NativeState {
             let y0 = base_top_y + slide_y;
             let is_best = best_idx == Some(i) && clear_winner;
             let is_close = best_idx == Some(i) && !clear_winner && lead_delta.is_some();
+            let is_weak = !is_best && choice.win.is_some_and(|w| w < 0.485);
 
-            // Soft gold outer aura on clear winner
+            // 3-layer outer chamfered aura on clear winner (matching v0.9.3 in-game crown)
             if is_best {
-                let aura = chamfered_path(
-                    &self.factory,
-                    rect_f(x0 - 2.5, y0 - 2.5, card_w + 5.0, card_h + 5.0),
-                    9.0,
-                )?;
-                let aura_b = target.CreateSolidColorBrush(&color_a(GOLD, 0.22 * alpha), None)?;
-                target.FillGeometry(&aura, &aura_b, None);
+                for (expand, a) in [(4.8, 0.07), (2.7, 0.14), (1.1, 0.24)] {
+                    let aura = chamfered_path(
+                        &self.factory,
+                        rect_f(
+                            x0 - expand,
+                            y0 - expand,
+                            card_w + expand * 2.0,
+                            card_h + expand * 2.0,
+                        ),
+                        8.0 + expand * 0.4,
+                    )?;
+                    let aura_b = target.CreateSolidColorBrush(&color_a(GOLD, a * alpha), None)?;
+                    target.FillGeometry(&aura, &aura_b, None);
+                }
             }
 
-            // Upward connector notch kissing the hero card bottom edge
-            let ptr = pointer_up_path(&self.factory, cx, y0 + 0.5, 7.0, 6.0)?;
-            let ptr_b = target.CreateSolidColorBrush(
-                &color_a(if is_best { GOLD_BRIGHT } else { 0x4c6672 }, 0.90 * alpha),
-                None,
-            )?;
+            // Upward connector pointer kissing the League hero card bottom edge
+            let ptr_col = if is_best {
+                GOLD_BRIGHT
+            } else if is_close {
+                CYAN
+            } else if is_weak {
+                0x8a4844
+            } else {
+                0x4c6672
+            };
+            let ptr = pointer_up_path(&self.factory, cx, y0 + 0.5, 6.5, 5.5)?;
+            let ptr_b = target.CreateSolidColorBrush(&color_a(ptr_col, 0.92 * alpha), None)?;
             target.FillGeometry(&ptr, &ptr_b, None);
 
-            // Chamfered petrol-obsidian card body
+            // Chamfered petrol-obsidian card body with 3-stop vertical gradient fill
             let body = chamfered_path(&self.factory, rect_f(x0, y0, card_w, card_h), 7.5)?;
-            let fill_b = target.CreateSolidColorBrush(
-                &color_a(if is_best { 0x0a181e } else { 0x081318 }, 0.93 * alpha),
-                None,
+            let fill_stops = if is_best {
+                [
+                    (0.0, 0x152b31, 0.96 * alpha),
+                    (0.55, 0x09191f, 0.96 * alpha),
+                    (1.0, 0x050d11, 0.97 * alpha),
+                ]
+            } else {
+                [
+                    (0.0, 0x102026, 0.94 * alpha),
+                    (0.55, 0x08141a, 0.95 * alpha),
+                    (1.0, 0x050c10, 0.96 * alpha),
+                ]
+            };
+            if let Ok(fill_grad) = linear_gradient_v(target, y0, y0 + card_h, &fill_stops) {
+                target.FillGeometry(&body, &fill_grad, None);
+            } else {
+                let fill_b =
+                    target.CreateSolidColorBrush(&color_a(0x09191f, 0.95 * alpha), None)?;
+                target.FillGeometry(&body, &fill_b, None);
+            }
+
+            // 3-stop brushed-gold / status bevel border
+            let border_stops: [(f32, u32, f32); 3] = if is_best {
+                [
+                    (0.0, GOLD_BRIGHT, 0.98 * alpha),
+                    (0.50, GOLD, 0.95 * alpha),
+                    (1.0, GOLD_DEEP, 0.92 * alpha),
+                ]
+            } else if is_close {
+                [
+                    (0.0, 0x6bf0e5, 0.92 * alpha),
+                    (0.50, CYAN, 0.85 * alpha),
+                    (1.0, 0x145e5a, 0.85 * alpha),
+                ]
+            } else if is_weak {
+                [
+                    (0.0, 0x9b5450, 0.82 * alpha),
+                    (0.50, 0x683635, 0.78 * alpha),
+                    (1.0, 0x432224, 0.78 * alpha),
+                ]
+            } else {
+                [
+                    (0.0, 0x5c7986, 0.82 * alpha),
+                    (0.50, 0x34525e, 0.78 * alpha),
+                    (1.0, 0x1d313a, 0.78 * alpha),
+                ]
+            };
+            if let Ok(border_grad) = linear_gradient_v(target, y0, y0 + card_h, &border_stops) {
+                target.DrawGeometry(&body, &border_grad, if is_best { 1.8 } else { 1.15 }, None);
+            }
+
+            // Recessed inner filigree chamfered frame (inset 3.5px)
+            let filigree = chamfered_path(
+                &self.factory,
+                rect_f(x0 + 3.5, y0 + 3.5, card_w - 7.0, card_h - 7.0),
+                5.5,
             )?;
-            let border_b = target.CreateSolidColorBrush(
+            let fil_b = target.CreateSolidColorBrush(
                 &color_a(
                     if is_best {
-                        GOLD
-                    } else if is_close {
-                        CYAN
+                        GOLD_BRIGHT
                     } else {
-                        0x34525e
+                        border_stops[0].1
                     },
-                    0.94 * alpha,
+                    if is_best { 0.36 } else { 0.22 } * alpha,
                 ),
                 None,
             )?;
-            target.FillGeometry(&body, &fill_b, None);
-            target.DrawGeometry(&body, &border_b, if is_best { 1.6 } else { 1.1 }, None);
+            target.DrawGeometry(&filigree, &fil_b, 0.75, None);
 
-            if is_best {
-                let shimmer_b =
-                    target.CreateSolidColorBrush(&color_a(GOLD_BRIGHT, 0.85 * alpha), None)?;
-                target.DrawLine(
-                    windows_numerics::Vector2 {
-                        X: x0 + 10.0,
-                        Y: y0 + 0.8,
-                    },
-                    windows_numerics::Vector2 {
-                        X: x0 + card_w - 10.0,
-                        Y: y0 + 0.8,
-                    },
-                    &shimmer_b,
-                    1.6,
-                    None,
+            // Bottom-center diamond jewel balancing the top upward connector
+            let jewel = diamond_path(&self.factory, cx, y0 + card_h, 3.0)?;
+            let jewel_b = target.CreateSolidColorBrush(&color_a(ptr_col, 0.95 * alpha), None)?;
+            target.FillGeometry(&jewel, &jewel_b, None);
+
+            // Left breaking-out Tier Diamond Crest centered vertically in the upper block (y0+10..y0+60)
+            let (dfg, dbg, dbtop, dbbot) = tier_palette(choice.tier);
+            let dcx = x0 + 28.5;
+            let dcy = y0 + 34.5;
+            self.draw_diamond_tier(
+                target,
+                dcx,
+                dcy,
+                16.0,
+                choice.tier,
+                dfg,
+                dbg,
+                dbtop,
+                dbbot,
+                alpha,
+                is_best,
+            )?;
+
+            // Symmetric right metrics column (left margin ~12px, right margin = 11px)
+            let rx = x0 + 52.0;
+            let right_edge = x0 + card_w - 11.0;
+            let rw = (right_edge - rx).max(60.0);
+
+            // Row 1 (y0 + 10.0, h = 15.0): Hero name (left) & verdict label (right) on identical center-line
+            let hero_w: Vec<u16> = choice.name.encode_utf16().collect();
+            let hero_b = target.CreateSolidColorBrush(
+                &color_a(if is_best { GOLD_BRIGHT } else { TEXT }, alpha),
+                None,
+            )?;
+            target.DrawText(
+                &hero_w,
+                &self.formats.hero_name,
+                &rect_f(rx, y0 + 10.0, rw - 48.0, 15.0),
+                &hero_b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            let (verdict_txt, verdict_col, show_verdict_gem) = if is_best {
+                ("本组优选", GOLD_BRIGHT, true)
+            } else if is_close {
+                ("胜率接近", CYAN, true)
+            } else if is_weak {
+                ("优先选别张", CORAL, false)
+            } else {
+                ("", MUTED, false)
+            };
+            if !verdict_txt.is_empty() {
+                let vw: Vec<u16> = verdict_txt.encode_utf16().collect();
+                let vb = target.CreateSolidColorBrush(&color_a(verdict_col, alpha), None)?;
+                let v_layout =
+                    self.dw
+                        .CreateTextLayout(&vw, &self.formats.verdict_zh, 66.0, 15.0)?;
+                let mut vm = DWRITE_TEXT_METRICS::default();
+                let _ = v_layout.GetMetrics(&mut vm);
+                target.DrawText(
+                    &vw,
+                    &self.formats.verdict_zh,
+                    &rect_f(right_edge - 66.0, y0 + 10.0, 66.0, 15.0),
+                    &vb,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
                 );
+                if show_verdict_gem {
+                    let gem_x = right_edge - vm.widthIncludingTrailingWhitespace - 5.5;
+                    let gem = diamond_path(&self.factory, gem_x, y0 + 17.5, 2.2)?;
+                    target.FillGeometry(&gem, &vb, None);
+                }
             }
 
-            // Left oversized Tier Diamond Crest (heavy letter actively breaking out of diamond!)
-            let (dfg, dbg, dbtop, dbbot) = tier_palette(choice.tier);
-            let dcx = x0 + 28.0;
-            let dcy = y0 + card_h * 0.5;
-            let dr = 17.5;
-            let dia = diamond_path(&self.factory, dcx, dcy, dr)?;
-            let dbg_b = target.CreateSolidColorBrush(&color_a(dbg, 0.96 * alpha), None)?;
-            let db_top = target.CreateSolidColorBrush(&color_a(dbtop, 0.95 * alpha), None)?;
-            let db_bot = target.CreateSolidColorBrush(&color_a(dbbot, 0.90 * alpha), None)?;
-            target.FillGeometry(&dia, &dbg_b, None);
-            target.DrawGeometry(&dia, &db_bot, 1.3, None);
-            // Bright upper bevel edges
-            target.DrawLine(
-                windows_numerics::Vector2 {
-                    X: dcx - dr,
-                    Y: dcy,
-                },
-                windows_numerics::Vector2 {
-                    X: dcx,
-                    Y: dcy - dr,
-                },
-                &db_top,
-                1.6,
-                None,
-            );
-            target.DrawLine(
-                windows_numerics::Vector2 {
-                    X: dcx,
-                    Y: dcy - dr,
-                },
-                windows_numerics::Vector2 {
-                    X: dcx + dr,
-                    Y: dcy,
-                },
-                &db_top,
-                1.6,
-                None,
-            );
-            // Shadow + heavy oversized letter
-            let letter_w: Vec<u16> = choice.tier.encode_utf16().collect();
-            let sh_b = target.CreateSolidColorBrush(&color_a(0x040a0e, 0.82 * alpha), None)?;
-            let fg_b = target.CreateSolidColorBrush(&color_a(dfg, alpha), None)?;
-            target.DrawText(
-                &letter_w,
-                &self.formats.tier_letter,
-                &rect_f(dcx - 24.0, dcy - 22.0 + 1.5, 48.0, 44.0),
-                &sh_b,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            target.DrawText(
-                &letter_w,
-                &self.formats.tier_letter,
-                &rect_f(dcx - 24.0, dcy - 22.0, 48.0, 44.0),
-                &fg_b,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-
-            // Right side metrics
-            let rx = x0 + 54.0;
-            let rw = (x0 + card_w - 10.0) - rx;
+            // Row 2 (y0 + 27.0, h = 21.0): Winrate + Delta (left) & Pick rate (right)
             let win_str = choice
                 .win
                 .map(|w| format!("{:.1}%", w * 100.0))
                 .unwrap_or_else(|| "—".into());
             let win_col = if is_best {
                 GOLD_BRIGHT
-            } else if choice.win.is_some_and(|w| w < 0.485) {
-                0xeaa199
+            } else if is_weak {
+                0xf09288
             } else {
                 TEXT
             };
-            let win_b = target.CreateSolidColorBrush(&color_a(win_col, alpha), None)?;
             let win_w: Vec<u16> = win_str.encode_utf16().collect();
-            target.DrawText(
-                &win_w,
-                &self.formats.win_rate,
-                &rect_f(rx, y0 + 10.0, rw, 28.0),
+            let win_layout = self
+                .dw
+                .CreateTextLayout(&win_w, &self.formats.win_rate, rw, 22.0)?;
+            let mut win_m = DWRITE_TEXT_METRICS::default();
+            let _ = win_layout.GetMetrics(&mut win_m);
+            let win_b = target.CreateSolidColorBrush(&color_a(win_col, alpha), None)?;
+            target.DrawTextLayout(
+                windows_numerics::Vector2 {
+                    X: rx,
+                    Y: y0 + 26.5,
+                },
+                &win_layout,
                 &win_b,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            // Winner / Close verdict pill
-            if is_best || is_close {
-                let (label, pbg, pfg, pbd) = if is_best {
-                    ("本组推荐", 0x2c2310, GOLD_BRIGHT, GOLD)
-                } else {
-                    ("胜率接近", 0x0a2528, CYAN, CYAN)
-                };
-                let pw = 50.0;
-                let ph = 16.0;
-                let px = x0 + card_w - 10.0 - pw;
-                let py = y0 + 14.0;
-                let pr = D2D1_ROUNDED_RECT {
-                    rect: rect_f(px, py, pw, ph),
-                    radiusX: 3.0,
-                    radiusY: 3.0,
-                };
-                let pbg_b = target.CreateSolidColorBrush(&color_a(pbg, 0.94 * alpha), None)?;
-                let pbd_b = target.CreateSolidColorBrush(&color_a(pbd, 0.90 * alpha), None)?;
-                let pfg_b = target.CreateSolidColorBrush(&color_a(pfg, alpha), None)?;
-                target.FillRoundedRectangle(&pr, &pbg_b);
-                target.DrawRoundedRectangle(&pr, &pbd_b, 0.9, None);
-                let lw: Vec<u16> = label.encode_utf16().collect();
+            if let Some(w) = choice.win {
+                let delta_pts = (w - 0.50) * 100.0;
+                let delta_s = format!("{:+.1}%", delta_pts);
+                let delta_col = if delta_pts >= 0.0 { CYAN } else { CORAL };
+                let dw_u16: Vec<u16> = delta_s.encode_utf16().collect();
+                let db = target.CreateSolidColorBrush(&color_a(delta_col, alpha), None)?;
+                let dx = rx + win_m.widthIncludingTrailingWhitespace + 4.5;
                 target.DrawText(
-                    &lw,
-                    &self.formats.badge_zh,
-                    &rect_f(px, py, pw, ph),
-                    &pfg_b,
+                    &dw_u16,
+                    &self.formats.delta_num,
+                    &rect_f(dx, y0 + 31.0, (right_edge - dx - 34.0).max(20.0), 14.0),
+                    &db,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
 
-            // Compressed winrate progress bar
-            let bar_y = y0 + 44.0;
-            let bar_h = 4.5;
+            if let Some(pk) = choice.pick {
+                let pk_s = format!("选 {:.1}%", pk * 100.0);
+                let pk_w: Vec<u16> = pk_s.encode_utf16().collect();
+                let pk_b = target.CreateSolidColorBrush(&color_a(MUTED, 0.92 * alpha), None)?;
+                target.DrawText(
+                    &pk_w,
+                    &self.formats.pick_zh,
+                    &rect_f(right_edge - 48.0, y0 + 31.5, 48.0, 14.0),
+                    &pk_b,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            // Row 3 (y0 + 52.5, h = 4.0): Winrate bar with 50% baseline diamond tick
+            let bar_y = y0 + 52.5;
+            let bar_h = 4.0;
             let track = D2D1_ROUNDED_RECT {
                 rect: rect_f(rx, bar_y, rw, bar_h),
                 radiusX: 2.0,
@@ -977,38 +1206,54 @@ impl NativeState {
                 let fill_bar_b = target.CreateSolidColorBrush(&color_a(bar_col, alpha), None)?;
                 target.FillRoundedRectangle(&fill, &fill_bar_b);
             }
+            // Crisp 50% baseline diamond marker centered on track
+            let mid_x = rx + rw * win_bar_ratio(0.50);
+            let tick = diamond_path(&self.factory, mid_x, bar_y + bar_h * 0.5, 2.5)?;
+            let tick_b = target.CreateSolidColorBrush(&color_a(GOLD_BRIGHT, 0.90 * alpha), None)?;
+            target.FillGeometry(&tick, &tick_b, None);
 
-            // Sub caption (delta lead or pick rate)
-            let sub = if is_best {
-                match (lead_delta, choice.pick) {
-                    (Some(d), Some(pk)) => format!("领先 +{:.1}% · 选 {:.1}%", d * 100., pk * 100.),
-                    (Some(d), None) => format!("领先 +{:.1}%", d * 100.),
-                    _ => String::new(),
-                }
-            } else if let Some(pk) = choice.pick {
-                if choice.win.is_some_and(|w| w < 0.485) {
-                    format!("偏弱势 · 选 {:.1}%", pk * 100.)
-                } else {
-                    format!("选取率 {:.1}%", pk * 100.)
-                }
-            } else {
-                String::new()
+            // Row 4: Recessed dark bottom insight tray (y0 + 64.5..86.5 => 11.5px bottom margin matching 10px top)
+            let tray_x = x0 + 10.0;
+            let tray_y = y0 + 64.5;
+            let tray_w = card_w - 20.0;
+            let tray_h = 22.0;
+            let tray = D2D1_ROUNDED_RECT {
+                rect: rect_f(tray_x, tray_y, tray_w, tray_h),
+                radiusX: 3.0,
+                radiusY: 3.0,
             };
-            if !sub.is_empty() {
-                let sub_b = target.CreateSolidColorBrush(
-                    &color_a(if is_best { CYAN } else { MUTED }, alpha),
-                    None,
-                )?;
-                let sw: Vec<u16> = sub.encode_utf16().collect();
-                target.DrawText(
-                    &sw,
-                    &self.formats.sub_zh,
-                    &rect_f(rx, y0 + 54.0, rw, 18.0),
-                    &sub_b,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+            let tray_bg = target.CreateSolidColorBrush(&color_a(0x050e13, 0.92 * alpha), None)?;
+            let tray_bd = target.CreateSolidColorBrush(
+                &color_a(if is_best { 0x3b3520 } else { 0x1b3039 }, 0.90 * alpha),
+                None,
+            )?;
+            target.FillRoundedRectangle(&tray, &tray_bg);
+            target.DrawRoundedRectangle(&tray, &tray_bd, 0.85, None);
+
+            let (insight_txt, insight_col) = if is_best {
+                match lead_delta {
+                    Some(d) => (format!("胜率领先 +{:.1}% · 推荐锁定", d * 100.0), CYAN),
+                    None => ("本组胜率最高 · 推荐锁定".into(), CYAN),
+                }
+            } else if is_close {
+                ("势均力敌 · 按阵容选".into(), CYAN)
+            } else if is_weak {
+                ("偏弱势 · 慎选".into(), CORAL)
+            } else {
+                ("表现平稳 · 可按手感选".into(), MUTED)
+            };
+            let gem = diamond_path(&self.factory, tray_x + 9.0, tray_y + tray_h * 0.5, 2.3)?;
+            let ins_b = target.CreateSolidColorBrush(&color_a(insight_col, alpha), None)?;
+            target.FillGeometry(&gem, &ins_b, None);
+            let iw: Vec<u16> = insight_txt.encode_utf16().collect();
+            target.DrawText(
+                &iw,
+                &self.formats.insight_zh,
+                &rect_f(tray_x + 16.0, tray_y, tray_w - 22.0, tray_h),
+                &ins_b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
         Ok(())
     }
@@ -1053,10 +1298,37 @@ impl NativeState {
             rect_f(1.0, 1.0, EAR_W_LOG - 2.0, EAR_H_LOG - 2.0),
             6.0,
         )?;
-        let bg = target.CreateSolidColorBrush(&color_a(0x09171d, 0.93), None)?;
-        let bd = target.CreateSolidColorBrush(&color_a(GOLD, 0.85), None)?;
-        target.FillGeometry(&path, &bg, None);
-        target.DrawGeometry(&path, &bd, 1.3, None);
+        if let Ok(bg_grad) = linear_gradient_v(
+            &target,
+            1.0,
+            EAR_H_LOG - 1.0,
+            &[
+                (0.0, 0x142830, 0.95),
+                (0.55, 0x09171d, 0.95),
+                (1.0, 0x050d11, 0.96),
+            ],
+        ) {
+            target.FillGeometry(&path, &bg_grad, None);
+        } else {
+            let bg = target.CreateSolidColorBrush(&color_a(0x09171d, 0.95), None)?;
+            target.FillGeometry(&path, &bg, None);
+        }
+        if let Ok(bd_grad) = linear_gradient_v(
+            &target,
+            1.0,
+            EAR_H_LOG - 1.0,
+            &[
+                (0.0, GOLD_BRIGHT, 0.92),
+                (0.5, GOLD, 0.88),
+                (1.0, GOLD_DEEP, 0.86),
+            ],
+        ) {
+            target.DrawGeometry(&path, &bd_grad, 1.35, None);
+        }
+        // Top diamond jewel accent (symmetric vertical rhythm: 14px top, 14px bottom)
+        let top_gem = diamond_path(&self.factory, EAR_W_LOG * 0.5, 16.0, 2.5)?;
+        let gold_b = target.CreateSolidColorBrush(&color_a(GOLD_BRIGHT, 0.95), None)?;
+        target.FillGeometry(&top_gem, &gold_b, None);
         let rail_x = if self.ear_side == DockSide::Left {
             EAR_W_LOG - 2.0
         } else {
@@ -1079,7 +1351,7 @@ impl NativeState {
             target.DrawText(
                 &w,
                 &self.formats.ear_zh,
-                &rect_f(0.0, 20.0 + idx as f32 * 18.0, EAR_W_LOG, 18.0),
+                &rect_f(0.0, 30.0 + idx as f32 * 18.0, EAR_W_LOG, 18.0),
                 &title_b,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
@@ -1095,7 +1367,7 @@ impl NativeState {
         target.DrawText(
             &aw,
             &self.formats.ear_arrow,
-            &rect_f(0.0, 68.0, EAR_W_LOG, 24.0),
+            &rect_f(0.0, 74.0, EAR_W_LOG, 22.0),
             &arrow_b,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
@@ -1224,15 +1496,7 @@ unsafe fn sync_windows_ptr(ptr: *mut NativeState) {
 
     if show_ear {
         if rect_changed || side_changed || !IsWindowVisible(ear_hwnd).as_bool() {
-            let _ = SetWindowPos(
-                ear_hwnd,
-                Some(HWND_TOPMOST),
-                ex,
-                ey,
-                ew,
-                eh,
-                SWP_NOACTIVATE,
-            );
+            let _ = SetWindowPos(ear_hwnd, Some(HWND_TOPMOST), ex, ey, ew, eh, SWP_NOACTIVATE);
             let present = {
                 let s = &mut *ptr;
                 if s.draw_ear(ew as u32, eh as u32).is_ok() {
@@ -1398,7 +1662,11 @@ impl ChampCrownOverlay {
             });
             let ptr: *mut NativeState = &mut *state;
             let canvas_hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST,
                 w!("FuzeChampCrownCanvas"),
                 w!("符择 · 选人皇冠"),
                 WS_POPUP,
@@ -1467,6 +1735,11 @@ impl ChampCrownOverlay {
                     c.iter()
                         .map(|h| ChoiceItem {
                             id: h.id,
+                            name: if h.title.is_empty() {
+                                h.name.clone()
+                            } else {
+                                h.title.clone()
+                            },
                             tier: hero_tier_letter(h.tier, h.win),
                             win: h.win,
                             pick: h.pick,
@@ -1503,7 +1776,9 @@ impl ChampCrownOverlay {
         self.state.active = true;
         unsafe {
             let ptr = self.state.as_mut() as *mut NativeState;
-            if choices_changed && !self.state.snapshot.choices.is_empty() && client_animations_enabled()
+            if choices_changed
+                && !self.state.snapshot.choices.is_empty()
+                && client_animations_enabled()
             {
                 self.state.anim_started = Some(Instant::now());
                 let _ = SetTimer(Some(self.state.canvas_hwnd), ANIM_TIMER, 16, None);
@@ -1605,7 +1880,10 @@ mod tests {
                     y + h
                 );
                 if slot > 0 {
-                    assert!(x > prev_right, "adjacent bench pills touched at slot {slot}");
+                    assert!(
+                        x > prev_right,
+                        "adjacent bench pills touched at slot {slot}"
+                    );
                 }
                 prev_right = x + w;
             }
@@ -1622,5 +1900,85 @@ mod tests {
         assert_eq!(hero_tier_letter(None, Some(0.52)), "A");
         assert_eq!(hero_tier_letter(None, Some(0.49)), "B");
         assert_eq!(hero_tier_letter(None, Some(0.46)), "C");
+    }
+
+    #[test]
+    fn direct2d_overlay_renders_clean_non_overlapping_crowns_and_bench_pills() {
+        let _com = Com::new().unwrap();
+        unsafe {
+            let mut state = NativeState::new(Arc::new(AtomicBool::new(false))).unwrap();
+            state.snapshot = CrownSnapshot {
+                choices: vec![
+                    ChoiceItem {
+                        id: 245,
+                        name: "时间刺客".into(),
+                        tier: "A",
+                        win: Some(0.537),
+                        pick: Some(0.084),
+                    },
+                    ChoiceItem {
+                        id: 33,
+                        name: "披甲龙龟".into(),
+                        tier: "C",
+                        win: Some(0.462),
+                        pick: Some(0.031),
+                    },
+                ],
+                bench_slots: vec![
+                    BenchItem {
+                        id: 58,
+                        tier: "B",
+                        win: Some(0.491),
+                        upgrade: false,
+                    },
+                    BenchItem {
+                        id: 240,
+                        tier: "A",
+                        win: Some(0.531),
+                        upgrade: false,
+                    },
+                    BenchItem {
+                        id: 266,
+                        tier: "S",
+                        win: Some(0.564),
+                        upgrade: true,
+                    },
+                ],
+                show_ear_tab: true,
+            };
+            state.draw_canvas(1280, 720).unwrap();
+            let buf = state.canvas_buf.as_ref().unwrap();
+            let px = std::slice::from_raw_parts(buf.dib.bits, 1280 * 720 * 4);
+            let alpha_at = |x: usize, y: usize| px[(y * 1280 + x) * 4 + 3];
+            // Left and right Choice Crowns both painted
+            assert!(alpha_at(530, 520) > 200);
+            assert!(alpha_at(748, 520) > 200);
+            // Clean transparent gap between left and right Choice Crowns (x = 639)
+            assert_eq!(alpha_at(639, 520), 0);
+            // Bench pills painted at slots 0..2 with clean 0-alpha gaps between them
+            assert!(alpha_at(378, 51) > 200);
+            assert_eq!(alpha_at(407, 51), 0);
+            assert!(alpha_at(437, 51) > 200);
+            assert_eq!(alpha_at(466, 51), 0);
+            assert!(alpha_at(495, 51) > 200);
+            // Zero overlap with bench_strip `[抢]` buttons at y = 61..83
+            assert_eq!(alpha_at(378, 65), 0);
+            if let Some(path) = std::env::var_os("FUZE_CHAMP_CROWN_PNG") {
+                // Un-premultiply BGRA onto dark obsidian backdrop for crystal-clear visual audit
+                let mut rgba = vec![0u8; 1280 * 720 * 4];
+                for (src, dst) in px.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+                    let a = src[3] as f32 / 255.0;
+                    let inv = 1.0 - a;
+                    dst[0] = (src[2] as f32 + 10.0 * inv).min(255.0) as u8;
+                    dst[1] = (src[1] as f32 + 20.0 * inv).min(255.0) as u8;
+                    dst[2] = (src[0] as f32 + 26.0 * inv).min(255.0) as u8;
+                    dst[3] = 255;
+                }
+                image::RgbaImage::from_raw(1280, 720, rgba)
+                    .unwrap()
+                    .save(path)
+                    .unwrap();
+            }
+        }
     }
 }

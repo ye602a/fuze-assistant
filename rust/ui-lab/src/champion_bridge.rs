@@ -339,6 +339,7 @@ impl Binding {
                             id: h.id as i32,
                             name: h.name.clone().into(),
                             title: h.title.clone().into(),
+                            tier: crate::champ_crown::hero_tier_letter(h.tier, h.win).into(),
                             win: rate(h.win),
                             pick: rate(h.pick),
                             games: h.games.map(|n| n.to_string()).unwrap_or_default().into(),
@@ -803,14 +804,19 @@ pub fn attach_shared(
                 ui.set_expanded_augment(-1);
                 ui.set_inspected_name(hero.name);
                 ui.set_inspected_title(hero.title);
-                let parsed_win = hero
-                    .win
-                    .as_str()
-                    .trim()
-                    .strip_suffix('%')
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .map(|p| p / 100.0);
-                ui.set_inspected_tier(crate::champ_crown::hero_tier_letter(None, parsed_win).into());
+                let tier = if !hero.tier.is_empty() {
+                    hero.tier
+                } else {
+                    let parsed_win = hero
+                        .win
+                        .as_str()
+                        .trim()
+                        .strip_suffix('%')
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|p| p / 100.0);
+                    crate::champ_crown::hero_tier_letter(None, parsed_win).into()
+                };
+                ui.set_inspected_tier(tier);
                 ui.set_inspected_win(hero.win);
                 ui.set_inspected_pick(hero.pick);
                 ui.set_inspected_games(hero.games);
