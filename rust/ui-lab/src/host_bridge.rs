@@ -514,6 +514,8 @@ pub fn attach_recovered(
     });
     let mut previous = None::<Status>;
     let mut bench = None;
+    let mut auto_tucked = false;
+    let mut last_phase = None::<fuze_runtime::session::Phase>;
     let reconcile = Rc::new(RefCell::new({
         let service = session.clone();
         move |ui: &Workbench| {
@@ -555,6 +557,51 @@ pub fn attach_recovered(
             // Also reconcile preference changes and freshness expiry when LCU is silent.
             if !offline {
                 notice(ui, crate::bench_strip::sync(&mut bench, &service));
+                let cur_phase = match next.connection {
+                    Some(fuze_lcu::reconnect::State::Connected(p)) => Some(p),
+                    _ => None,
+                };
+                if cur_phase != last_phase {
+                    use fuze_runtime::session::Phase;
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+                    };
+                    if let Some(h) = crate::lifecycle::hwnd(ui.window()) {
+                        if cur_phase == Some(Phase::ChampSelect)
+                            && next.mode == 1
+                            && next.preferences.champ_select
+                        {
+                            // Auto-tuck the main workbench behind the League Client so only the
+                            // native-feeling Champ Crown & Docked Wing appear during Champ Select.
+                            unsafe {
+                                if IsWindowVisible(h) != 0 {
+                                    ShowWindow(h, SW_HIDE);
+                                    auto_tucked = true;
+                                }
+                            }
+                        } else if auto_tucked
+                            && matches!(cur_phase, Some(Phase::ClientReady | Phase::PostGame))
+                        {
+                            unsafe {
+                                if IsWindowVisible(h) == 0 {
+                                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                                }
+                            }
+                            auto_tucked = false;
+                        }
+                    }
+                    last_phase = cur_phase;
+                } else if auto_tucked {
+                    // Respect manual tray reopen without fighting the user.
+                    if let Some(h) = crate::lifecycle::hwnd(ui.window()) {
+                        unsafe {
+                            if windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(h) != 0
+                            {
+                                auto_tucked = false;
+                            }
+                        }
+                    }
+                }
             }
             if previous.as_ref() == Some(&next) && !completed && !history_completed {
                 return;

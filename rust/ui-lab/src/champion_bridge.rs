@@ -295,6 +295,7 @@ impl Binding {
             ui.set_enemy_summary("".into());
             ui.set_inspected_icon(Default::default());
             ui.set_inspected_win("—".into());
+            ui.set_inspected_tier("".into());
             ui.set_inspected_pick("—".into());
             ui.set_detail_status("选人阶段已结束或连接暂不可用".into());
             return;
@@ -419,6 +420,7 @@ impl Binding {
             ui.set_inspected_name(hero.name.clone().into());
             ui.set_inspected_title(hero.title.clone().into());
             ui.set_inspected_win(rate(hero.win));
+            ui.set_inspected_tier(crate::champ_crown::hero_tier_letter(hero.tier, hero.win).into());
             ui.set_inspected_pick(rate(hero.pick));
             ui.set_inspected_games(hero.games.map(|n| n.to_string()).unwrap_or_default().into());
         }
@@ -449,6 +451,7 @@ impl Binding {
                 ui.set_inspected_title("".into());
                 ui.set_inspected_icon(Default::default());
                 ui.set_inspected_win("—".into());
+                ui.set_inspected_tier("".into());
                 ui.set_inspected_pick("—".into());
                 ui.set_augments(Default::default());
                 ui.set_build_lines(Default::default());
@@ -800,6 +803,14 @@ pub fn attach_shared(
                 ui.set_expanded_augment(-1);
                 ui.set_inspected_name(hero.name);
                 ui.set_inspected_title(hero.title);
+                let parsed_win = hero
+                    .win
+                    .as_str()
+                    .trim()
+                    .strip_suffix('%')
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .map(|p| p / 100.0);
+                ui.set_inspected_tier(crate::champ_crown::hero_tier_letter(None, parsed_win).into());
                 ui.set_inspected_win(hero.win);
                 ui.set_inspected_pick(hero.pick);
                 ui.set_inspected_games(hero.games);

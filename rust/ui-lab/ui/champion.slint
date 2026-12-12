@@ -22,6 +22,7 @@ export component ChampionWindow inherits Window {
     changed detail-tab => { root.expanded-augment = -1; root.scroll-y = -min(root.detail-offset, root.scroll-limit); }
     in-out property <bool> side-mode: false;
     in-out property <bool> loading-mode: false;
+    in-out property <bool> docked-wing: false;
     in-out property <bool> offline: true;
     in-out property <string> team-summary: "";
     in-out property <string> comp-advice: "";
@@ -69,6 +70,7 @@ export component ChampionWindow inherits Window {
     in-out property <string> inspected-name: "崔斯特";
     in-out property <string> inspected-title: "卡牌大师";
     in-out property <string> inspected-win: "56.0%";
+    in-out property <string> inspected-tier: "";
     in-out property <string> inspected-pick: "11.6%";
     in-out property <string> inspected-games;
     in-out property <image> inspected-icon: @image-url("assets/champion-4.png");
@@ -127,7 +129,7 @@ export component ChampionWindow inherits Window {
                 }
                 Label { text: "符择"; color: Theme.gold-bright; font-size: 12.5px; font-weight: 700; letter-spacing: 0.8px; }
                 Label {
-                    text: root.side-mode ? "局内符文" : root.loading-mode ? "加载速查" : root.offline ? "选人预览" : "选人参考";
+                    text: root.side-mode ? "局内符文" : root.loading-mode ? "加载速查" : root.docked-wing ? "磁吸伴生侧翼" : root.offline ? "选人预览" : "选人参考";
                     color: Theme.muted; font-size: 11px; letter-spacing: 0.6px;
                 }
             }
@@ -149,8 +151,8 @@ export component ChampionWindow inherits Window {
             body := VerticalLayout {
                 x: 12px; y: 12px; width: scroll.width - 30px; height: self.preferred-height; spacing: 11px;
 
-                // ----- A. TEAM & BENCH SELECTION PANEL -----
-                if !root.side-mode && !root.loading-mode: Panel {
+                // ----- A. TEAM & BENCH SELECTION PANEL (hidden in docked-wing mode where client shows them natively) -----
+                if !root.side-mode && !root.loading-mode && !root.docked-wing: Panel {
                     height: (root.bench.length > 0 ? 182px : 158px) + root.comp-height + root.subset-height + ceil(root.bench.length / 3) * 60px;
 
                     // Header row: 我方阵容 + right-aligned team avg win pill
@@ -306,11 +308,15 @@ export component ChampionWindow inherits Window {
                 hero-summary := Panel {
                     height: 84px;
                     Rectangle { x: 0px; y: 12px; width: 3px; height: parent.height - 24px; background: root.loading-mode ? Theme.green : root.inspected-id == root.local-id ? Theme.gold : Theme.blue; }
-                    // Double-gold framed portrait
-                    Rectangle {
+                    // Double-gold framed portrait or oversized Hextech Tier Diamond Crest in docked-wing mode
+                    if !root.docked-wing || root.inspected-tier == "": Rectangle {
                         x: 14px; y: 13px; width: 56px; height: 56px; border-radius: 3px;
                         background: #0a1019; border-width: 1.5px; border-color: Theme.gold; clip: true;
                         Image { x: 2px; y: 2px; width: 52px; height: 52px; source: root.inspected-icon; image-fit: cover; }
+                    }
+                    if root.docked-wing && root.inspected-tier != "": TierDiamondCrest {
+                        x: 14px; y: 14px; size: 56px;
+                        tier: root.inspected-tier;
                     }
                     // Name + #Title (compact 1-line identity)
                     HorizontalLayout {
@@ -357,6 +363,66 @@ export component ChampionWindow inherits Window {
                     }
                 }
 
+                // ----- B2. COMPACT DOCKED-WING BENCH RADAR & COMP NOTICE -----
+                if root.docked-wing && root.comp-advice != "": Rectangle {
+                    height: 26px; border-radius: 3px;
+                    background: root.comp-warning ? #1f1514 : #0b1e21;
+                    border-width: 1px;
+                    border-color: root.comp-warning ? #7c4738 : #1d4e4f;
+                    Rectangle { x: 8px; y: 10px; width: 6px; height: 6px; border-radius: 3px; background: root.comp-warning ? Theme.red : Theme.blue; }
+                    Label {
+                        x: 20px; y: 0px; width: parent.width - 28px; height: parent.height;
+                        text: "阵容诊断 · " + root.comp-advice;
+                        color: root.comp-warning ? #f5cba7 : #7cebe0; font-size: 11px; font-weight: 600;
+                    }
+                }
+                if root.docked-wing && root.bench.length > 0: Rectangle {
+                    height: 54px; border-radius: 3px;
+                    background: #131b1c; border-width: 1px; border-color: Theme.gold-deep;
+                    Label {
+                        x: 10px; y: 4px; width: parent.width - 20px; height: 15px;
+                        text: "✦ 备选池高胜率速览 · 点击查看详情";
+                        color: Theme.gold-bright; font-size: 10px; font-weight: 600;
+                    }
+                    HorizontalLayout {
+                        x: 8px; y: 22px; width: parent.width - 16px; height: 26px; spacing: 6px;
+                        for hero[index] in root.bench: Rectangle {
+                            visible: index < 3;
+                            max-width: index < 3 ? 200px : 0px;
+                            private property <bool> selected: hero.id == root.inspected-id;
+                            background: selected ? #103238 : wing-bench-touch.has-hover ? #132830 : #08151b;
+                            border-width: 1px;
+                            border-color: selected ? Theme.blue : index == 0 ? Theme.gold-dim : #1f353f;
+                            border-radius: 3px;
+                            HorizontalLayout {
+                                padding-left: 6px; padding-right: 6px; spacing: 4px; alignment: space-between;
+                                Label {
+                                    text: hero.title != "" ? hero.title : hero.name;
+                                    font-size: 10.5px; color: selected ? Theme.gold-bright : Theme.ivory;
+                                }
+                                NumLabel {
+                                    text: hero.win; font-size: 11px; font-weight: 700;
+                                    color: index == 0 ? Theme.gold-bright : hero.win-tone > 0 ? Theme.green : Theme.muted;
+                                }
+                            }
+                            wing-bench-touch := TouchArea { clicked => { root.inspect(hero.id); } }
+                        }
+                    }
+                }
+
+                // Clean minimal waiting card in docked-wing mode before hero is locked
+                if root.docked-wing && root.inspected-id == 0: Panel {
+                    height: 76px;
+                    Label {
+                        x: 14px; y: 16px; width: parent.width - 28px; height: 20px;
+                        text: "请在客户端选择英雄"; color: Theme.gold-bright; font-size: 13px; font-weight: 700;
+                    }
+                    Label {
+                        x: 14px; y: 40px; width: parent.width - 28px; height: 20px;
+                        text: "锁定后自动呈现核心爽局海克斯与一键出装方案"; color: Theme.muted; font-size: 11px;
+                    }
+                }
+
                 // ----- C. DETAIL TABS + ENEMY MATCHUP + SYNERGY NOTICE -----
                 if root.side-mode && root.enemy-summary != "": Rectangle {
                     height: 26px; border-radius: 3px;
@@ -368,7 +434,7 @@ export component ChampionWindow inherits Window {
                         color: #7cebe0; font-size: 11px; font-weight: 600;
                     }
                 }
-                Tabs { labels: ["海克斯", "出装", "资料"]; current <=> root.detail-tab; }
+                if !root.docked-wing || root.inspected-id > 0: Tabs { labels: ["海克斯", "出装", "资料"]; current <=> root.detail-tab; }
 
                 if root.build-synergy-hint != "" && root.detail-tab != 2: Rectangle {
                     height: max(38px, synergy-label.preferred-height + 14px);
@@ -397,7 +463,7 @@ export component ChampionWindow inherits Window {
                 if root.detail-failed: Action { label: "重新加载"; clicked => { root.inspect(root.inspected-id); } }
 
                 // ----- TAB 0: AUGMENTS -----
-                if root.detail-tab == 0: VerticalLayout {
+                if root.detail-tab == 0 && (!root.docked-wing || root.inspected-id > 0): VerticalLayout {
                     spacing: 9px;
                     LineEdit {
                         accessible-label: "搜索强化符文"; text <=> root.augment-query;
@@ -485,7 +551,7 @@ export component ChampionWindow inherits Window {
                 }
 
                 // ----- TAB 1: BUILDS & COLOR-CODED SKILL ORDER -----
-                if root.detail-tab == 1: VerticalLayout {
+                if root.detail-tab == 1 && (!root.docked-wing || root.inspected-id > 0): VerticalLayout {
                     spacing: 9px;
                     if root.build-lines.length > 0: SectionTitle { font-size: 13px; text: "出装与加点"; }
                     if root.build-lines.length == 0 && root.detail-ready && !root.detail-failed: Label { height: 36px; text: "暂无出装方案"; color: Theme.muted; }
@@ -533,7 +599,7 @@ export component ChampionWindow inherits Window {
                 }
 
                 // ----- TAB 2: GUIDES & STAGE REFERENCE -----
-                if root.detail-tab == 2 && root.guides.length > 0: VerticalLayout {
+                if root.detail-tab == 2 && (!root.docked-wing || root.inspected-id > 0) && root.guides.length > 0: VerticalLayout {
                     spacing: 6px;
                     SectionTitle { font-size: 13px; text: "外部攻略"; }
                     for title[index] in root.guides: Action {
@@ -543,11 +609,11 @@ export component ChampionWindow inherits Window {
                         clicked => { root.player-action("guide", index); }
                     }
                 }
-                if root.detail-tab == 2: Action {
+                if root.detail-tab == 2 && (!root.docked-wing || root.inspected-id > 0): Action {
                     height: 32px; label: root.stage-open ? "收起分阶段胜率" : "分阶段胜率参考";
                     clicked => { if root.stage-open { root.stage-reset(); } else { root.stage-open = true; root.stage-request(false); } }
                 }
-                if root.detail-tab == 2 && root.stage-open: VerticalLayout {
+                if root.detail-tab == 2 && (!root.docked-wing || root.inspected-id > 0) && root.stage-open: VerticalLayout {
                     spacing: 8px;
                     SegmentBar {
                         labels: ["整体", "第 1 次", "第 2 次", "第 3 次", "第 4 次"];

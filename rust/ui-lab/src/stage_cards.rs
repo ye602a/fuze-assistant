@@ -1441,6 +1441,7 @@ mod tests {
             }],
             local_slot: Some(0),
             bench: vec![],
+            bench_slots: vec![],
             choices: None,
             version: "16.22".into(),
         });
@@ -1525,6 +1526,7 @@ mod tests {
             }],
             local_slot: Some(0),
             bench: Vec::new(),
+            bench_slots: Vec::new(),
             choices: None,
             version: "zh-CN@16.20.1".into(),
         };
