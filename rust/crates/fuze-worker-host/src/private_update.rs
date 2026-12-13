@@ -313,7 +313,91 @@ pub enum Target<'a> {
     Api(&'a str),
     Cdn { host: &'a str, path: &'a str },
 }
+pub const BUILTIN_PUBLIC_MIRRORS: &[(&str, &str)] = &[
+    ("加速镜像 #1", "https://ghfast.top/"),
+    ("加速镜像 #2", "https://gh-proxy.com/"),
+    ("加速镜像 #3", "https://ghproxy.net/"),
+];
+
+pub(crate) fn is_allowed_public_asset_path(path: &str) -> bool {
+    let Some(asset) = path.strip_prefix("/ye602a/fuze-assistant/releases/download/rust-preview/")
+    else {
+        return false;
+    };
+    asset == "rust-update.json"
+        || asset == "rust-update-v2.json"
+        || asset.strip_prefix("Fuze-Rust-").is_some_and(|name| {
+            let revision = name
+                .strip_suffix(".fuz.blockmap")
+                .or_else(|| name.strip_suffix(".files.json"))
+                .or_else(|| name.strip_suffix(".fuz"));
+            revision.is_some_and(crate::update_channel::revision)
+        })
+}
+
+fn custom_mirror_prefix() -> Option<String> {
+    let raw = std::env::var("FUZE_UPDATE_MIRROR").ok()?;
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed.strip_prefix("https://")?;
+    if rest.is_empty()
+        || rest.len() > 256
+        || rest.chars().any(|c| c.is_control() || "\\#?@".contains(c))
+    {
+        return None;
+    }
+    let host = rest.split('/').next()?;
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.starts_with("127.")
+        || host.contains(':')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    {
+        return None;
+    }
+    Some(format!("{trimmed}/"))
+}
+
+pub(crate) fn custom_mirror_origin() -> Option<(String, String)> {
+    let prefix = custom_mirror_prefix()?;
+    let rest = prefix.strip_prefix("https://")?.trim_end_matches('/');
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{}", p.trim_matches('/'))),
+        None => (rest, String::new()),
+    };
+    Some((host.to_ascii_lowercase(), path))
+}
+
+pub(crate) fn custom_mirror_host() -> Option<String> {
+    custom_mirror_origin().map(|(h, _)| h)
+}
+
+/// Ordered candidate URLs for public release downloads: official GitHub first, then optional
+/// user-configured mirror, then built-in public release mirrors. Every byte fetched from any
+/// route is still strictly verified against manifest SHA-512 / per-file SHA-256.
+pub fn public_route_urls(official_url: &str) -> Vec<(String, String)> {
+    let mut routes = vec![("GitHub 官方直连".to_owned(), official_url.to_owned())];
+    if !official_url.starts_with("https://github.com/ye602a/fuze-assistant/releases/download/") {
+        return routes;
+    }
+    if let Some(prefix) = custom_mirror_prefix() {
+        routes.push((
+            "自定义加速镜像".to_owned(),
+            format!("{prefix}{official_url}"),
+        ));
+    }
+    for (label, prefix) in BUILTIN_PUBLIC_MIRRORS {
+        routes.push(((*label).to_owned(), format!("{prefix}{official_url}")));
+    }
+    routes
+}
+
 pub fn target(url: &str) -> Result<Target<'_>> {
+    target_with_policy(url, true)
+}
+
+pub fn target_with_policy(url: &str, allow_mirrors: bool) -> Result<Target<'_>> {
     if url.len() > 8192 || url.chars().any(|c| c.is_control() || "\\#".contains(c)) {
         return Err("private-url");
     }
@@ -331,19 +415,7 @@ pub fn target(url: &str) -> Result<Target<'_>> {
             return Ok(Target::Api(path));
         }
     } else if host == "github.com" {
-        let asset = path
-            .strip_prefix("/ye602a/fuze-assistant/releases/download/rust-preview/")
-            .ok_or("private-url")?;
-        if asset == "rust-update.json"
-            || asset == "rust-update-v2.json"
-            || asset.strip_prefix("Fuze-Rust-").is_some_and(|name| {
-                let revision = name
-                    .strip_suffix(".fuz.blockmap")
-                    .or_else(|| name.strip_suffix(".files.json"))
-                    .or_else(|| name.strip_suffix(".fuz"));
-                revision.is_some_and(crate::update_channel::revision)
-            })
-        {
+        if is_allowed_public_asset_path(path) {
             return Ok(Target::Cdn { host, path });
         }
     } else if [
@@ -353,6 +425,26 @@ pub fn target(url: &str) -> Result<Target<'_>> {
     .contains(&host)
     {
         return Ok(Target::Cdn { host, path });
+    } else if allow_mirrors {
+        // Strictly match exact built-in mirror root or exact configured custom mirror prefix
+        // (never arbitrary intermediate path segments) before validating the GitHub asset path.
+        let wrapped = if ["ghfast.top", "gh-proxy.com", "ghproxy.net"].contains(&host) {
+            path.strip_prefix("/https://github.com")
+        } else if let Some((custom_host, custom_prefix)) = custom_mirror_origin() {
+            if host.eq_ignore_ascii_case(&custom_host) {
+                let expected_prefix = format!("{custom_prefix}/https://github.com");
+                path.strip_prefix(&expected_prefix)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(wrapped) = wrapped {
+            if is_allowed_public_asset_path(wrapped) {
+                return Ok(Target::Cdn { host, path });
+            }
+        }
     }
     Err("private-url")
 }
@@ -513,9 +605,16 @@ mod tests {
             "https://api.github.com.evil/releases/latest",
             "https://token@api.github.com/repos/ye602a/fuze-assistant/releases/latest",
             "https://api.github.com/repos/other/repo/releases/latest",
+            "https://ghfast.top/evil/Fuze-Rust-0123456789ab.fuz",
+            "https://ghfast.top/https://github.com/other/repo/releases/download/rust-preview/Fuze-Rust-0123456789ab.fuz",
         ] {
-            assert!(target(bad).is_err());
+            assert!(target(bad).is_err(), "{bad}");
         }
+        let valid_mirror = "https://ghfast.top/https://github.com/ye602a/fuze-assistant/releases/download/rust-preview/Fuze-Rust-0123456789ab.fuz";
+        assert!(target_with_policy(valid_mirror, true).is_ok());
+        assert!(target_with_policy(valid_mirror, false).is_err());
+        let extra_prefix_mirror = "https://ghfast.top/arbitrary/prefix/https://github.com/ye602a/fuze-assistant/releases/download/rust-preview/Fuze-Rust-0123456789ab.fuz";
+        assert!(target_with_policy(extra_prefix_mirror, true).is_err());
         let p = plan(&map(&[4, 4], &["a", "b"]), 8, &map(&[4, 4], &["b", "c"]), 8).unwrap();
         assert_eq!(
             p,

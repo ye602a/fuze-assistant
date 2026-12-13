@@ -181,11 +181,26 @@ pub(crate) fn allowed(path: &str) -> bool {
         || path.starts_with("resources/client-data/") && path.ends_with(".json")
 }
 pub fn unpack(archive: &Path, destination: &Path, revision: &str) -> Result<()> {
+    let mut input = File::open(archive).map_err(|_| "install-archive")?;
+    unpack_from_file(&mut input, destination, revision).map(|_| ())
+}
+
+/// Unpack from an already-open (and caller-locked, SHA-512-verified) archive handle, returning the
+/// trusted per-file `(size, sha256)` inventory computed directly from the inflated bytes as they
+/// leave the verified archive handle.
+pub fn unpack_from_file(
+    input: &mut File,
+    destination: &Path,
+    revision: &str,
+) -> Result<std::collections::BTreeMap<String, (u64, Vec<u8>)>> {
+    use std::io::{Seek, SeekFrom};
     if destination.exists() {
         return Err("install-stage-exists");
     }
     safe_dir(destination)?;
-    let mut input = File::open(archive).map_err(|_| "install-archive")?;
+    input
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| "install-archive")?;
     let mut header = [0u8; 12];
     input
         .read_exact(&mut header)
@@ -213,28 +228,45 @@ pub fn unpack(archive: &Path, destination: &Path, revision: &str) -> Result<()> 
             .iter()
             .map(|e| (e.path.as_str(), e.size, e.compressed)),
     )?;
+    let mut inventory = std::collections::BTreeMap::new();
+    let mut buf = vec![0u8; 262_144];
     for e in index.files {
-        let path = destination.join(e.path);
+        let path = destination.join(&e.path);
         safe_dir(path.parent().ok_or("install-path")?)?;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
             .map_err(|_| "install-write")?;
-        let mut compressed = (&mut input).take(e.compressed);
+        let mut compressed = (&mut *input).take(e.compressed);
         let mut decoder = flate2::read::DeflateDecoder::new(&mut compressed).take(e.size + 1);
-        if std::io::copy(&mut decoder, &mut output).map_err(|_| "install-deflate")? != e.size {
+        let mut hasher = crate::update_io::StreamingHasher::new(false)?;
+        let mut written = 0u64;
+        loop {
+            let n = decoder.read(&mut buf).map_err(|_| "install-deflate")?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n])?;
+            output.write_all(&buf[..n]).map_err(|_| "install-write")?;
+            written += n as u64;
+        }
+        if written != e.size {
             return Err("install-file-size");
         }
         drop(decoder);
         if compressed.limit() != 0 {
             return Err("install-compressed-size");
         }
+        output.sync_all().map_err(|_| "install-write")?;
+        let sha256 = hasher.finish()?;
+        inventory.insert(e.path, (e.size, sha256));
     }
     if input.read(&mut [0]).map_err(|_| "install-archive")? != 0 {
         return Err("install-trailing-data");
     }
-    validate_unpacked_policy(destination, revision)
+    validate_unpacked_policy(destination, revision)?;
+    Ok(inventory)
 }
 
 pub(crate) fn validate_entries<'a>(
@@ -303,9 +335,78 @@ pub(crate) fn validate_unpacked_policy(destination: &Path, revision: &str) -> Re
     Ok(())
 }
 fn supply_runtime(directory: &Path) -> Result<()> {
+    supply_runtime_tracked(directory).map(|_| ())
+}
+fn supply_runtime_tracked(
+    directory: &Path,
+) -> Result<std::collections::BTreeMap<String, (u64, Vec<u8>)>> {
     let helper = std::env::current_exe().map_err(|_| "update-location")?;
     let source = helper.parent().ok_or("update-location")?;
-    crate::runtime_prerequisites::supply_app_local(directory, source)
+    crate::runtime_prerequisites::supply_app_local_tracked(directory, source)
+}
+/// Fast in-process bundle verification for already hash-verified staged updates: avoids spawning
+/// a heavy `fuze-rust-host.exe --check-bundle` child process while enforcing VC++ runtime checks,
+/// native binary hashes, expected release revision/sequence, layout policy, core executables,
+/// OCR model/dictionary presence, and bundled client-data JSON availability.
+/// Returns the `(size, sha256)` map of any VC++ DLLs freshly supplied from the trusted helper dir.
+pub fn check_bundle_fast(
+    directory: &Path,
+    expected_revision: Option<&str>,
+    expected_sequence: Option<u64>,
+) -> Result<std::collections::BTreeMap<String, (u64, Vec<u8>)>> {
+    let supplied = supply_runtime_tracked(directory)?;
+    crate::runtime_prerequisites::check(directory)?;
+    let version = bundled_version(directory)?;
+    if let Some(rev) = expected_revision {
+        if version.revision != rev {
+            return Err("install-build");
+        }
+    }
+    if let Some(seq) = expected_sequence {
+        if version.sequence != seq {
+            return Err("install-build");
+        }
+    }
+    validate_unpacked_policy(directory, &version.revision)?;
+    desktop_program(directory)?;
+    for required in [
+        "fuze-rust-host.exe",
+        "fuze-ocr-worker.exe",
+        "fuze-update.exe",
+        "onnxruntime.dll",
+        "preview.json",
+        "build.json",
+        "resources/inference.onnx",
+        "resources/dictionary.json",
+    ] {
+        let path = directory.join(required);
+        let meta = fs::symlink_metadata(&path).map_err(|_| "install-missing-file")?;
+        if !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > 128 * 1024 * 1024
+            || meta.file_attributes() & 0x400 != 0
+        {
+            return Err("install-missing-file");
+        }
+    }
+    // Validate OCR dictionary strictly matches `fuze-ocr`'s `Vec<String>` + length bounds (2..=20000),
+    // and validate bundled client-data loads & encodes cleanly through `fuze_data::prepare` + `encode_catalog`.
+    let dict_bytes = update_channel::bounded(
+        &directory.join("resources/dictionary.json"),
+        16 * 1024 * 1024,
+    )?;
+    let dict: Vec<String> = serde_json::from_slice(&dict_bytes).map_err(|_| "install-config")?;
+    if !(2..=20_000).contains(&dict.len()) {
+        return Err("install-config");
+    }
+    let roots = [fuze_data::Root {
+        path: directory.join("resources/client-data"),
+        source: fuze_data::Source::Bundled,
+    }];
+    let data = fuze_data::prepare(&roots, fuze_data::Locale::ZhCn, fuze_data::Scope::Full)
+        .map_err(|_| "install-config")?;
+    fuze_contract::wire::encode_catalog(data.catalog()).map_err(|_| "install-config")?;
+    Ok(supplied)
 }
 pub fn check_bundle(directory: &Path) -> Result<()> {
     supply_runtime(directory)?;
