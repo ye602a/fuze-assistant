@@ -88,6 +88,7 @@ mod tests {
             local_slot: Some(0),
             bench: [0; 20],
             count: 0,
+            bench_slots: [0; 10],
             choices: None,
         };
         let mut state = Session::new();

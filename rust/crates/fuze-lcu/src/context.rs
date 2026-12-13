@@ -100,6 +100,8 @@ pub struct Selection {
     pub local_slot: Option<usize>,
     pub bench: [u32; 20],
     pub count: usize,
+    /// Client-order 10-slot top bench preserving empty (`0`) slots 1:1 with `bench::Lobby::parse`.
+    pub bench_slots: [u32; 10],
     /// None: ordinary selection; Some(empty): subset requested but unavailable.
     pub choices: Option<[u32; 3]>,
 }
@@ -136,6 +138,7 @@ fn selection(v: &Value) -> Result<Selection> {
         local_slot: None,
         bench: [0; 20],
         count: 0,
+        bench_slots: [0; 10],
         choices: (v["allowSubsetChampionPicks"] == true).then_some([0; 3]),
     };
     let mut cells = std::collections::HashSet::new();
@@ -161,11 +164,16 @@ fn selection(v: &Value) -> Result<Selection> {
         if bench.len() > 20 {
             return Err(Error::ResponseLimit);
         }
-        for row in bench {
+        for (slot, row) in bench.iter().enumerate() {
             if let Some(id) = champion(&row["championId"]) {
-                if !result.team.contains(&id) && !result.bench[..result.count].contains(&id) {
-                    result.bench[result.count] = id;
-                    result.count += 1;
+                if !result.team.contains(&id) {
+                    if slot < result.bench_slots.len() {
+                        result.bench_slots[slot] = id;
+                    }
+                    if !result.bench[..result.count].contains(&id) {
+                        result.bench[result.count] = id;
+                        result.count += 1;
+                    }
                 }
             }
         }
@@ -291,6 +299,22 @@ mod tests {
         assert_eq!(selection(&session).unwrap().choices, Some([0; 3]));
         session["allowSubsetChampionPicks"] = false.into();
         assert_eq!(selection(&session).unwrap().choices, None);
+    }
+
+    #[test]
+    fn bench_slots_preserve_empty_positions_matching_grab_lobby() {
+        use super::*;
+        let session = serde_json::json!({
+            "localPlayerCellId": 1,
+            "myTeam": [{"cellId": 1, "championId": 2}, {"cellId": 2, "championId": 3}],
+            "benchEnabled": true,
+            "benchChampions": [{"championId": 0}, {"championId": 22}, {"championId": 3}, {"championId": 11}]
+        });
+        let sel = selection(&session).unwrap();
+        let lobby = crate::bench::Lobby::parse(&session, 81).unwrap();
+        assert_eq!(sel.bench_slots, lobby.slots);
+        assert_eq!(sel.bench_slots[0..4], [0, 22, 0, 11]);
+        assert_eq!(&sel.bench[..sel.count], &[22, 11]);
     }
 
     use super::*;
