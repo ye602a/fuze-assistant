@@ -153,33 +153,65 @@ impl Panel {
             }
         }
     }
-    fn sync_dock(&mut self, topmost: bool, visible: bool) {
-        if !visible || self.dismissed.get() || self.user_dragged.get() {
-            return;
+    /// Returns `true` if the wing is currently visible (or allowed to stay visible), `false` if
+    /// auto-collapsed due to insufficient side space on constrained/high-DPI monitors.
+    fn sync_dock(&mut self, topmost: bool, visible: bool, allow_overlap: bool) -> bool {
+        if !visible || self.dismissed.get() {
+            return false;
         }
         unsafe {
+            // Always verify League Client foreground status first (even when manually dragged!)
+            // so Alt+Tab never leaves a topmost wing floating over other applications.
             let Some(vp) = crate::champ_crown::active_client_viewport() else {
                 self.hide_now();
-                return;
+                return false;
             };
             if !vp.foreground_ok {
                 self.hide_now();
-                return;
+                return false;
+            }
+            let work = crate::champ_crown::monitor_work_area_for(vp.rect);
+            let scale = self.ui.window().scale_factor().max(1.);
+            let (want_w, min_w) = crate::champ_crown::unified_dock_widths(scale);
+            let dock = crate::champ_crown::dock_rect_for_client(vp.rect, work, want_w, min_w);
+            if !dock.fits_outside && !allow_overlap && !self.user_dragged.get() {
+                // Constrained/high-DPI display: keep wing collapsed into slim ear tab rather than
+                // covering in-place ally badges or `[抢]` buttons; user can click ear tab anytime.
+                self.hide_now();
+                return false;
             }
             if self.initial {
                 self.ui.set_scroll_y(0.);
                 if self.ui.show().is_err() {
-                    return;
+                    return false;
                 }
                 self.initial = false;
             }
             let Some(h) = hwnd(self.ui.window()) else {
-                return;
+                return false;
             };
-            let work = crate::champ_crown::monitor_work_area_for(vp.rect);
-            let scale = self.ui.window().scale_factor().max(1.);
-            let desired_w = (400. * scale).round() as i32;
-            let dock = crate::champ_crown::dock_rect_for_client(vp.rect, work, desired_w);
+            if self.user_dragged.get() {
+                if self.topmost != Some(topmost) {
+                    SetWindowPos(
+                        h,
+                        if topmost {
+                            HWND_TOPMOST
+                        } else {
+                            HWND_NOTOPMOST
+                        },
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    self.topmost = Some(topmost);
+                }
+                if IsWindowVisible(h) == 0 {
+                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                }
+                return true;
+            }
             if self.last_dock != Some(dock)
                 || self.topmost != Some(topmost)
                 || IsWindowVisible(h) == 0
@@ -203,6 +235,7 @@ impl Panel {
                     ShowWindow(h, SW_SHOWNOACTIVATE);
                 }
             }
+            true
         }
     }
     fn update(
@@ -425,6 +458,7 @@ pub struct Manager {
     wing_visible: bool,
     wing_manual_open: Option<bool>,
     lock_gate: LockGate,
+    last_pushed_comp: Option<(String, bool)>,
     last_champ_view: Option<View>,
     last_locked: Option<View>,
     champ_crown: Option<crate::champ_crown::ChampCrownOverlay>,
@@ -435,6 +469,12 @@ pub struct Manager {
     pub cards: Option<HostOverlay>,
 }
 impl Manager {
+    fn current_comp_advice(&self) -> Option<(String, bool)> {
+        let panel = self.champion.as_ref()?;
+        let text = panel.ui.get_comp_advice().to_string();
+        (!text.trim().is_empty()).then(|| (text, panel.ui.get_comp_warning()))
+    }
+
     pub fn placement(&mut self) -> Result<(), &'static str> {
         if self.cards.as_mut().is_some_and(|cards| !cards.placement()) {
             return Err("overlay-position-memory");
@@ -443,16 +483,34 @@ impl Manager {
         if self.docked_active && self.lock_gate.tick(now) && self.wing_manual_open.is_none() {
             self.wing_visible = true;
             if let Some(view) = self.last_champ_view.clone() {
+                if let Some(hero) = view
+                    .local_slot
+                    .and_then(|slot| view.team.get(slot))
+                    .filter(|h| h.id > 0)
+                {
+                    self.last_locked = Some(View {
+                        team: vec![hero.clone()],
+                        local_slot: Some(0),
+                        bench: Vec::new(),
+                        bench_slots: Vec::new(),
+                        choices: None,
+                        version: view.version.clone(),
+                    });
+                }
                 let visible = self.visible;
                 let topmost = self.docked_topmost;
-                if let Ok(panel) = self.panel(false) {
+                let shown = if let Ok(panel) = self.panel(false) {
                     panel.ui.set_docked_wing(true);
                     panel.ui.set_loading_mode(false);
                     let _ = panel.update(Some(&view), topmost, visible);
-                    panel.sync_dock(topmost, visible);
-                }
+                    panel.sync_dock(topmost, visible, false)
+                } else {
+                    false
+                };
+                let comp = self.current_comp_advice();
+                self.last_pushed_comp = comp.clone();
                 if let Some(crown) = self.champ_crown.as_mut() {
-                    crown.update(Some(&view), false, None);
+                    crown.update(Some(&view), !shown, None, comp);
                 }
             }
         }
@@ -470,31 +528,54 @@ impl Manager {
                         panel.ui.set_docked_wing(true);
                         panel.ui.set_loading_mode(false);
                         let _ = panel.update(Some(&view), topmost, visible);
-                        panel.sync_dock(topmost, visible);
+                        panel.sync_dock(topmost, visible, true);
                     }
+                    let comp = self.current_comp_advice();
+                    self.last_pushed_comp = comp.clone();
                     let pinned = self.lock_gate.pinned_choices();
                     if let Some(c) = self.champ_crown.as_mut() {
-                        c.update(Some(&view), false, pinned);
+                        c.update(Some(&view), false, pinned, comp);
                     }
                 }
             }
         }
         if self.docked_active {
             let dismissed = self.champion.as_ref().is_some_and(|p| p.dismissed.get());
+            let comp = self.current_comp_advice();
+            let comp_changed = comp != self.last_pushed_comp;
             if dismissed && self.wing_manual_open != Some(false) {
                 self.wing_manual_open = Some(false);
                 self.wing_visible = false;
+                self.last_pushed_comp = comp.clone();
                 let pinned = self.lock_gate.pinned_choices();
                 if let Some(crown) = self.champ_crown.as_mut() {
-                    crown.update(self.last_champ_view.as_ref(), true, pinned);
+                    crown.update(self.last_champ_view.as_ref(), true, pinned, comp);
                 }
             } else if !dismissed && self.wing_visible {
                 let topmost = self.docked_topmost;
                 let visible = self.visible;
-                if let Some(panel) = self.champion.as_mut() {
+                let allow_overlap = self.wing_manual_open == Some(true);
+                let shown = if let Some(panel) = self.champion.as_mut() {
                     if panel.ui.get_docked_wing() {
-                        panel.sync_dock(topmost, visible);
+                        panel.sync_dock(topmost, visible, allow_overlap)
+                    } else {
+                        true
                     }
+                } else {
+                    false
+                };
+                if comp_changed || !shown {
+                    self.last_pushed_comp = comp.clone();
+                    let pinned = self.lock_gate.pinned_choices();
+                    if let Some(crown) = self.champ_crown.as_mut() {
+                        crown.update(self.last_champ_view.as_ref(), !shown, pinned, comp);
+                    }
+                }
+            } else if comp_changed {
+                self.last_pushed_comp = comp.clone();
+                let pinned = self.lock_gate.pinned_choices();
+                if let Some(crown) = self.champ_crown.as_mut() {
+                    crown.update(self.last_champ_view.as_ref(), true, pinned, comp);
                 }
             }
         }
@@ -517,6 +598,7 @@ impl Manager {
             wing_visible: false,
             wing_manual_open: None,
             lock_gate: LockGate::default(),
+            last_pushed_comp: None,
             last_champ_view: None,
             last_locked: None,
             champ_crown: None,
@@ -656,19 +738,21 @@ impl Manager {
             .then_some(status.selection.as_ref())
             .flatten();
         if let Some(view) = choose {
-            if let Some(hero) = view
-                .local_slot
-                .and_then(|slot| view.team.get(slot))
-                .filter(|h| h.id > 0)
-            {
-                self.last_locked = Some(View {
-                    team: vec![hero.clone()],
-                    local_slot: Some(0),
-                    bench: Vec::new(),
-                    bench_slots: Vec::new(),
-                    choices: None,
-                    version: view.version.clone(),
-                });
+            if self.offline {
+                if let Some(hero) = view
+                    .local_slot
+                    .and_then(|slot| view.team.get(slot))
+                    .filter(|h| h.id > 0)
+                {
+                    self.last_locked = Some(View {
+                        team: vec![hero.clone()],
+                        local_slot: Some(0),
+                        bench: Vec::new(),
+                        bench_slots: Vec::new(),
+                        choices: None,
+                        version: view.version.clone(),
+                    });
+                }
             }
         } else if !active || !matches!(phase, Phase::ChampSelect | Phase::Loading) {
             self.last_locked = None;
@@ -710,6 +794,25 @@ impl Manager {
             let view = choose.unwrap();
             self.last_champ_view = Some(view.clone());
             self.lock_gate.observe(view, Instant::now());
+            // Only cache a confirmed locked champion as Loading fallback (never an unconfirmed hover).
+            if self.lock_gate.should_auto_show_wing() {
+                if let Some(hero) = view
+                    .local_slot
+                    .and_then(|slot| view.team.get(slot))
+                    .filter(|h| h.id > 0)
+                {
+                    self.last_locked = Some(View {
+                        team: vec![hero.clone()],
+                        local_slot: Some(0),
+                        bench: Vec::new(),
+                        bench_slots: Vec::new(),
+                        choices: None,
+                        version: view.version.clone(),
+                    });
+                }
+            } else {
+                self.last_locked = None;
+            }
             if self.champ_crown.is_none() {
                 self.champ_crown = crate::champ_crown::ChampCrownOverlay::new().ok();
             }
@@ -726,10 +829,7 @@ impl Manager {
                 None => self.lock_gate.should_auto_show_wing(),
             };
             self.wing_visible = wing_should_show;
-            let pinned_choices = self.lock_gate.pinned_choices();
-            if let Some(crown) = self.champ_crown.as_mut() {
-                crown.update(Some(view), !wing_should_show, pinned_choices);
-            }
+            let allow_overlap = self.wing_manual_open == Some(true);
             let visible = self.visible;
             let panel = self.panel(false)?;
             panel.ui.set_loading_mode(false);
@@ -737,9 +837,9 @@ impl Manager {
             panel
                 .details
                 .options(&panel.ui, status.preferences.icon_downloads);
-            if wing_should_show {
+            let shown = if wing_should_show {
                 panel.update(Some(view), status.preferences.champ_topmost, visible)?;
-                panel.sync_dock(status.preferences.champ_topmost, visible);
+                panel.sync_dock(status.preferences.champ_topmost, visible, allow_overlap)
             } else {
                 // Keep details preloaded in background while hiding the wing during 2/3-pick.
                 if panel.previous.as_ref() != Some(view) {
@@ -747,14 +847,23 @@ impl Manager {
                     panel.previous = Some(view.clone());
                 }
                 panel.hide_now();
-            }
+                false
+            };
             panel
                 .details
                 .automatic(&panel.ui, active && status.preferences.auto_item_sets);
+            // Update client-anchored overlay AFTER panel.details.selection so comp diagnosis is fresh.
+            let comp = self.current_comp_advice();
+            self.last_pushed_comp = comp.clone();
+            let pinned_choices = self.lock_gate.pinned_choices();
+            if let Some(crown) = self.champ_crown.as_mut() {
+                crown.update(Some(view), !shown, pinned_choices, comp);
+            }
         } else {
             self.wing_visible = false;
             self.wing_manual_open = None;
             self.lock_gate.reset();
+            self.last_pushed_comp = None;
             self.last_champ_view = None;
             if let Some(crown) = self.champ_crown.as_mut() {
                 crown.hide();

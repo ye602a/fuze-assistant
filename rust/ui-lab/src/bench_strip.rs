@@ -80,15 +80,20 @@ fn wide(s: &str) -> Vec<u16> {
 fn scaled(n: i32, width: i32) -> i32 {
     (n * width + 640) / 1280
 }
-// 1280x720 client CSS: ten 50px portraits spaced across a 578px bench (top 10px).
-// 42px wide chamfered Hextech buttons leave 16.7px clear gap between slots and align under 48px winrate pills.
+// 1280x720 client CSS: ten 50px portraits sit at y = 10..60 across a 578px bench.
+// Winrate micro-badges sit cleanly below the portraits at y = 62..79, and 40px wide chamfered
+// Hextech `[抢]` buttons sit below them at y = 81..101 (18.7px clear gap between slots).
+const BUTTON_TOP: i32 = 81;
+const BUTTON_HEIGHT: i32 = 20;
+const STRIP_HEIGHT: i32 = BUTTON_TOP + BUTTON_HEIGHT + 1;
+
 fn button(slot: usize, width: i32) -> RECT {
     let center = 378 + (slot as i32 * 528 + 4) / 9;
     RECT {
-        left: scaled(center - 21, width),
-        right: scaled(center + 21, width),
+        left: scaled(center - 20, width),
+        right: scaled(center + 20, width),
         top: 0,
-        bottom: scaled(22, width),
+        bottom: scaled(BUTTON_HEIGHT, width),
     }
 }
 
@@ -135,17 +140,30 @@ fn hint_rect(width: i32) -> RECT {
         left: scaled(936, width),
         right: scaled(1264, width),
         top: 0,
-        bottom: scaled(22, width),
+        bottom: scaled(BUTTON_HEIGHT, width),
     }
 }
+fn point_in_chamfered(x: i32, y: i32, r: RECT, chamfer: i32) -> bool {
+    if x < r.left || x >= r.right || y < r.top || y >= r.bottom {
+        return false;
+    }
+    let ri = (r.right - 1).max(r.left);
+    let b = (r.bottom - 1).max(r.top);
+    let c = chamfer.min((ri - r.left) / 3).min((b - r.top) / 3).max(1);
+    let dx = (x - r.left).min(ri - x);
+    let dy = (y - r.top).min(b - y);
+    dx + dy >= c
+}
+
 fn hit(slots: [u32; 10], width: i32, x: i32, y: i32) -> Option<u32> {
+    let chamfer = scaled(3, width).max(2);
     slots.into_iter().enumerate().find_map(|(i, id)| {
         let r = button(i, width);
-        (id != 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(id)
+        (id != 0 && point_in_chamfered(x, y, r, chamfer)).then_some(id)
     })
 }
 fn window_hit(slots: [u32; 10], width: i32, x: i32, y: i32) -> Option<u32> {
-    hit(slots, width, x, y - scaled(61, width))
+    hit(slots, width, x, y - scaled(BUTTON_TOP, width))
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Pointer {
@@ -435,7 +453,7 @@ impl State {
                 pos.0,
                 pos.1,
                 pos.2,
-                scaled(83, pos.2),
+                scaled(STRIP_HEIGHT, pos.2),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             InvalidateRect(hwnd, null(), 0);
@@ -558,7 +576,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 {
                     draw_arrow(dc, paint, bounds, s.arrow_offset.get());
                 }
-                let top = scaled(61, width);
+                let top = scaled(BUTTON_TOP, width);
                 if ps.rcPaint.bottom > top {
                     SetViewportOrgEx(dc, 0, top, null_mut());
                     draw(
@@ -772,7 +790,11 @@ mod tests {
                 None
             );
             assert_eq!(
-                window_hit(slots, width, (a.left + a.right) / 2, scaled(65, width)),
+                window_hit(slots, width, (a.left + a.right) / 2, scaled(68, width)),
+                None
+            );
+            assert_eq!(
+                window_hit(slots, width, (a.left + a.right) / 2, scaled(85, width)),
                 Some(11)
             );
         }
@@ -784,20 +806,20 @@ mod tests {
             let mut info: BITMAPINFO = zeroed();
             info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             info.bmiHeader.biWidth = 1280;
-            info.bmiHeader.biHeight = -270;
+            info.bmiHeader.biHeight = -330;
             info.bmiHeader.biPlanes = 1;
             info.bmiHeader.biBitCount = 32;
             let mut bits = null_mut();
             let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             assert!(!bitmap.is_null());
             let old = SelectObject(dc, bitmap);
-            PatBlt(dc, 0, 0, 1280, 270, BLACKNESS);
+            PatBlt(dc, 0, 0, 1280, 330, BLACKNESS);
             let paint = PaintResources::new(1280);
             let slots = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
             for (row, (hero, offset)) in [(3, 0), (3, 6), (6, 0)].into_iter().enumerate() {
-                SetViewportOrgEx(dc, 0, row as i32 * 90, null_mut());
+                SetViewportOrgEx(dc, 0, row as i32 * 110, null_mut());
                 draw_arrow(dc, &paint, arrow_bounds(slots, hero, 1280).unwrap(), offset);
-                SetViewportOrgEx(dc, 0, row as i32 * 90 + 61, null_mut());
+                SetViewportOrgEx(dc, 0, row as i32 * 110 + BUTTON_TOP, null_mut());
                 draw(
                     dc,
                     &paint,
@@ -811,19 +833,19 @@ mod tests {
             let a = arrow_bounds(slots, 3, 1280).unwrap();
             let x = (a.left + a.right) / 2;
             assert_ne!(GetPixel(dc, x, 13), 0);
-            assert_eq!(GetPixel(dc, x, 103), 0);
-            assert_ne!(GetPixel(dc, x, 119), 0);
-            assert_eq!(GetPixel(dc, x, 193), 0);
+            assert_eq!(GetPixel(dc, x, 123), 0);
+            assert_ne!(GetPixel(dc, x, 139), 0);
+            assert_eq!(GetPixel(dc, x, 233), 0);
             let b = arrow_bounds(slots, 6, 1280).unwrap();
-            assert_ne!(GetPixel(dc, (b.left + b.right) / 2, 193), 0);
+            assert_ne!(GetPixel(dc, (b.left + b.right) / 2, 233), 0);
             if let Some(path) = std::env::var_os("FUZE_BENCH_ARROW_PNG") {
                 let mut rgba =
-                    std::slice::from_raw_parts(bits as *const u8, 1280 * 270 * 4).to_vec();
+                    std::slice::from_raw_parts(bits as *const u8, 1280 * 330 * 4).to_vec();
                 for p in rgba.chunks_exact_mut(4) {
                     p.swap(0, 2);
                     p[3] = 255;
                 }
-                image::RgbaImage::from_raw(1280, 270, rgba)
+                image::RgbaImage::from_raw(1280, 330, rgba)
                     .unwrap()
                     .save(path)
                     .unwrap();
@@ -840,20 +862,46 @@ mod tests {
             slots[0] = 11;
             slots[9] = 99;
             let r = button(0, width);
+            let cx = (r.left + r.right) / 2;
+            let cy = (r.top + r.bottom) / 2;
             let mut pointer = Pointer {
                 hover: Some(11),
-                pressed: hit(slots, width, r.left + 2, 2),
+                pressed: hit(slots, width, cx, cy),
             };
             assert_eq!(pointer.release(Some(11)), Some(11));
             pointer.pressed = Some(11);
+            // Pressing inside and dragging to a transparent chamfered corner must not fire.
+            assert_eq!(pointer.release(hit(slots, width, r.left, r.top)), None);
+            pointer.pressed = Some(11);
             slots[0] = 22;
-            assert_eq!(pointer.release(hit(slots, width, r.left + 2, 2)), None);
+            assert_eq!(pointer.release(hit(slots, width, cx, cy)), None);
             pointer.pressed = Some(11);
             assert_eq!(pointer.release(None), None);
-            assert_eq!(hit(slots, width, r.left + 2, -1), None);
-            assert_eq!(hit(slots, width, r.left + 2, r.bottom), None);
-            assert_eq!(hit(slots, width, button(1, width).left + 2, 2), None);
-            assert_eq!(hit(slots, width, hint_rect(width).left + 2, 2), None);
+            assert_eq!(hit(slots, width, cx, -1), None);
+            assert_eq!(hit(slots, width, cx, r.bottom), None);
+            // Transparent chamfered corners must not register clicks or release captures.
+            assert_eq!(hit(slots, width, r.left, r.top), None);
+            assert_eq!(hit(slots, width, r.right - 1, r.top), None);
+            assert_eq!(hit(slots, width, r.left, r.bottom - 1), None);
+            assert_eq!(hit(slots, width, r.right - 1, r.bottom - 1), None);
+            assert_eq!(
+                hit(
+                    slots,
+                    width,
+                    (button(1, width).left + button(1, width).right) / 2,
+                    cy
+                ),
+                None
+            );
+            assert_eq!(
+                hit(
+                    slots,
+                    width,
+                    (hint_rect(width).left + hint_rect(width).right) / 2,
+                    cy
+                ),
+                None
+            );
             assert!(button(9, width).right < hint_rect(width).left);
             assert!(hint_rect(width).right <= width);
         }
@@ -924,7 +972,7 @@ mod tests {
                     let painted = (0..10).any(|i| {
                         let r = button(i, 1280);
                         x >= r.left as usize && x < r.right as usize && y % 40 < r.bottom as usize
-                    }) || x >= 936 && x < 1264 && y % 40 < 22;
+                    }) || x >= 936 && x < 1264 && y % 40 < BUTTON_HEIGHT as usize;
                     if !painted {
                         assert_eq!(
                             &bytes[(y * 1280 + x) * 4..(y * 1280 + x) * 4 + 3],

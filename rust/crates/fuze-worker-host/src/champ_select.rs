@@ -60,6 +60,7 @@ impl Catalog {
             local_slot: Some(0),
             bench: [0; 20],
             count: 0,
+            bench_slots: [0; 10],
             choices: None,
         })
     }
@@ -154,12 +155,12 @@ impl Catalog {
                 tier: None,
             })
         };
-        let bench_slots: Vec<_> = selection.bench[..selection.count]
+        let bench_slots: Vec<_> = selection.bench_slots.into_iter().map(hero).collect();
+        let mut bench: Vec<_> = selection.bench[..selection.count]
             .iter()
             .copied()
             .map(hero)
             .collect();
-        let mut bench = bench_slots.clone();
         bench.sort_by(|a, b| {
             b.win
                 .partial_cmp(&a.win)
@@ -1076,6 +1077,7 @@ mod tests {
             local_slot: Some(0),
             bench: [0; 20],
             count: 3,
+            bench_slots: [0, 2, 3, 0, 0, 0, 0, 0, 0, 0],
             choices: None,
         };
         s.bench[..3].copy_from_slice(&[1, 3, 2]);
@@ -1126,6 +1128,7 @@ mod tests {
                 local_slot: Some(0),
                 bench: [0; 20],
                 count: 0,
+                bench_slots: [0; 10],
                 choices: input,
             });
             assert_eq!(view.choices.is_some(), input.is_some());

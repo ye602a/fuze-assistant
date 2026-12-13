@@ -133,6 +133,11 @@ export component ChampionWindow inherits Window {
                     color: Theme.muted; font-size: 11px; letter-spacing: 0.6px;
                 }
             }
+            if root.docked-wing && root.team-summary != "": Rectangle {
+                x: parent.width - 166px; y: 7px; width: 118px; height: 21px; border-radius: 2px;
+                background: #0d1d24; border-width: 1px; border-color: #21574c;
+                Label { width: parent.width; height: parent.height; text: root.team-summary; horizontal-alignment: center; color: Theme.green; font-size: 10.5px; font-weight: 600; }
+            }
             Action {
                 x: parent.width - 40px; y: 0px; width: 40px; min-width: 0px; height: 35px;
                 icon-only: true; danger: true; quiet: true; icon: @image-url("assets/x.svg");
