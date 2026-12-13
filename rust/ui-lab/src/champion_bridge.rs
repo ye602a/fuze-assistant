@@ -19,6 +19,7 @@ struct Work {
     invalidate: bool,
     reload: bool,
     roles: Arc<HashMap<u32, Vec<String>>>,
+    roles_version: String,
     enemy_index: Arc<fuze_data::enemy_comp::ChampionIndex>,
     reply: Option<(u64, Result<Arc<Loaded>, &'static str>, bool)>,
 }
@@ -103,18 +104,29 @@ impl Worker {
                             cache = None;
                         }
                         drop(s);
-                        if !cache
+                        if let Some(existing) = cache
                             .as_ref()
-                            .is_some_and(|c| expected.is_empty() || c.identity() == expected)
+                            .filter(|c| expected.is_empty() || c.identity() == expected)
                         {
+                            let roles = existing.roles();
+                            let roles_version = existing.identity().to_owned();
+                            let enemy_index = existing.enemy_index();
+                            if let Ok(mut guard) = task.0.lock() {
+                                guard.roles = roles;
+                                guard.roles_version = roles_version;
+                                guard.enemy_index = enemy_index;
+                            }
+                        } else {
                             cache = None;
                             match Cache::prepare(&roots, &expected) {
                                 Ok(next) => {
                                     let roles = next.roles();
+                                    let roles_version = next.identity().to_owned();
                                     let enemy_index = next.enemy_index();
                                     cache = Some(next);
                                     if let Ok(mut guard) = task.0.lock() {
                                         guard.roles = roles;
+                                        guard.roles_version = roles_version;
                                         guard.enemy_index = enemy_index;
                                     }
                                 }
@@ -141,10 +153,12 @@ impl Worker {
                         match Cache::prepare(&roots, &expected) {
                             Ok(next) => {
                                 let roles = next.roles();
+                                let roles_version = next.identity().to_owned();
                                 let enemy_index = next.enemy_index();
                                 cache = Some(next);
                                 if let Ok(mut guard) = task.0.lock() {
                                     guard.roles = roles;
+                                    guard.roles_version = roles_version;
                                     guard.enemy_index = enemy_index;
                                 }
                             }
@@ -306,6 +320,7 @@ impl Binding {
             .0
             .lock()
             .ok()
+            .filter(|s| view.version.is_empty() || s.roles_version == view.version)
             .map(|s| s.roles.clone())
             .unwrap_or_default();
         let team_roles: Vec<Vec<String>> = view
@@ -381,8 +396,15 @@ impl Binding {
         if version_changed {
             *self.version.borrow_mut() = view.version.clone();
             if let Ok(mut s) = self._worker.shared.0.lock() {
+                let stale_roles = !view.version.is_empty() && s.roles_version != view.version;
                 s.invalidate = true;
                 s.expected = view.version.clone();
+                if stale_roles {
+                    s.roles = Arc::new(HashMap::new());
+                    s.roles_version.clear();
+                    ui.set_comp_advice("".into());
+                    ui.set_comp_warning(false);
+                }
                 self._worker.shared.1.notify_one();
             }
         }
@@ -948,7 +970,7 @@ pub fn attach_shared(
                         let roles = guard.roles.clone();
                         let enemy_index = guard.enemy_index.clone();
                         drop(guard);
-                        if !roles.is_empty() && ui.get_comp_advice().is_empty() {
+                        if !roles.is_empty() {
                             let team_roles: Vec<Vec<String>> = ui
                                 .get_team()
                                 .iter()
@@ -972,6 +994,9 @@ pub fn attach_shared(
                                 };
                                 ui.set_bench(mark(ui.get_bench()));
                                 ui.set_choices(mark(ui.get_choices()));
+                            } else {
+                                ui.set_comp_advice("".into());
+                                ui.set_comp_warning(false);
                             }
                         }
                         if !p.enemies.is_empty() && ui.get_enemy_summary().is_empty() {

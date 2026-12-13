@@ -62,6 +62,8 @@ pub struct DockPlacement {
     pub width: i32,
     pub height: i32,
     pub side: DockSide,
+    /// True when the chosen outer side fits the wing cleanly without overlapping the client.
+    pub fits_outside: bool,
 }
 
 /// Classify a champion's ARAM tier letter (`S`/`A`/`B`/`C`) consistently across
@@ -130,36 +132,85 @@ pub fn choice_card_centers(count: usize) -> &'static [f32] {
     }
 }
 
-/// Exact 1280x720 CSS bench slot center matching `bench_strip.rs`, tucked into the bottom
-/// lip of each 50x50 portrait (`y = 42.5..59.5`) so it NEVER overlaps `[抢]` buttons (`y = 61..83`).
+/// Exact 1280x720 CSS bench slot center matching `bench_strip.rs`, placed cleanly BELOW
+/// the 50x50 portraits (`y = 10..60`) at `y = 62..79` with zero portrait overlap and a
+/// crisp 2px seam above `[抢]` buttons (`y = 81..101`).
 pub fn bench_pill_bounds(slot: usize, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     let center_1280 = 378.0 + (slot as f32 * 528.0) / 9.0;
     let cx = center_1280 / 1280.0 * cw;
-    let w = (48.0 / 1280.0 * cw).max(40.0);
-    let y = 42.5 / 720.0 * ch;
+    let w = (46.0 / 1280.0 * cw).max(38.0);
+    let y = 62.0 / 720.0 * ch;
     let h = (17.0 / 720.0 * ch).max(15.0);
     (cx - w * 0.5, y, w, h)
 }
 
+/// Exact 1280x720 CSS bounds for the Left 5-Ally portrait bottom-rim winrate micro-badge.
+/// Straddles the very bottom rim of each circular portrait (`cx = 85`, `y_bot = 166 + slot * 78.75`)
+/// so it never covers hero faces, summoner spells, names, `< 8` countdown, or post-lock `⇄` swap icons.
+pub fn ally_badge_bounds(slot: usize, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let cx = 85.0 / 1280.0 * cw;
+    let w = (46.0 / 1280.0 * cw).max(38.0);
+    let y = (155.0 + slot as f32 * 78.75) / 720.0 * ch;
+    let h = (16.5 / 720.0 * ch).max(14.5);
+    (cx - w * 0.5, y, w, h)
+}
+
+/// Exact 1280x720 CSS bounds for the Top-Left Team Overview Header (`我方均胜率` + optional comp tag)
+/// tucked into the empty dark header band above Ally Slot 0 and left of `可用` (`x < 285`).
+pub fn team_header_bounds(has_comp: bool, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let x = 18.0 / 1280.0 * cw;
+    let y = 42.0 / 720.0 * ch;
+    let w = (if has_comp { 256.0 } else { 138.0 }) / 1280.0 * cw;
+    let h = 32.0 / 720.0 * ch;
+    (x, y, w, h)
+}
+
+/// Shared physical (desired, minimum) docked-wing widths for a given DPI scale factor,
+/// used identically by both `ChampCrownOverlay` (ear tab) and `game_windows::Panel` (wing).
+pub fn unified_dock_widths(scale: f32) -> (i32, i32) {
+    let s = scale.clamp(1.0, 2.5);
+    ((380.0 * s).round() as i32, (340.0 * s).round() as i32)
+}
+
 /// Compute the magnetic docked wing placement flush against whichever outer side of the
-/// League Client has more room on its monitor work area.
-pub fn dock_rect_for_client(client: RECT, work: RECT, desired_width: i32) -> DockPlacement {
+/// League Client has enough clean space on its monitor work area without overlapping the client.
+pub fn dock_rect_for_client(
+    client: RECT,
+    work: RECT,
+    desired_width: i32,
+    min_width: i32,
+) -> DockPlacement {
     let gap = (((client.right - client.left) as f32 * 0.008).round() as i32).clamp(6, 12);
     let work_w = (work.right - work.left).max(320);
     let work_h = (work.bottom - work.top).max(420);
-    let w = desired_width.clamp(340, (work_w - 24).max(340));
+    let min_w = min_width.clamp(300, (work_w - 24).max(300));
+    let want_w = desired_width.clamp(min_w, (work_w - 24).max(min_w));
     let h = (client.bottom - client.top).clamp(420, work_h);
     let y = client.top.clamp(work.top, (work.bottom - h).max(work.top));
     let space_right = work.right - (client.right + gap);
     let space_left = (client.left - gap) - work.left;
-    let (x, side) = if space_right >= w {
-        (client.right + gap, DockSide::Right)
-    } else if space_left >= w {
-        (client.left - gap - w, DockSide::Left)
+    let (x, w, side, fits_outside) = if space_right >= want_w {
+        (client.right + gap, want_w, DockSide::Right, true)
+    } else if space_left >= want_w {
+        (client.left - gap - want_w, want_w, DockSide::Left, true)
+    } else if space_right >= min_w && space_right >= space_left {
+        (client.right + gap, space_right, DockSide::Right, true)
+    } else if space_left >= min_w {
+        (
+            client.left - gap - space_left,
+            space_left,
+            DockSide::Left,
+            true,
+        )
     } else if space_right >= space_left {
-        ((work.right - w).max(work.left), DockSide::Right)
+        (
+            (work.right - want_w).max(work.left),
+            want_w,
+            DockSide::Right,
+            false,
+        )
     } else {
-        (work.left, DockSide::Left)
+        (work.left, want_w, DockSide::Left, false)
     };
     DockPlacement {
         x,
@@ -167,6 +218,7 @@ pub fn dock_rect_for_client(client: RECT, work: RECT, desired_width: i32) -> Doc
         width: w,
         height: h,
         side,
+        fits_outside,
     }
 }
 
@@ -320,8 +372,20 @@ impl LayeredDib {
             ..Default::default()
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let bitmap = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = DeleteDC(mem_dc);
+                return Err(e);
+            }
+        };
         let old_obj = SelectObject(mem_dc, bitmap.into());
+        if old_obj.is_invalid() {
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(mem_dc);
+            return Err(E_FAIL.into());
+        }
         Ok(Self {
             mem_dc,
             bitmap,
@@ -503,10 +567,21 @@ struct BenchItem {
     upgrade: bool,
 }
 
+#[derive(Clone, PartialEq)]
+struct AllyBadge {
+    id: u32,
+    tier: &'static str,
+    win: f64,
+    is_local: bool,
+}
+
 #[derive(Clone, PartialEq, Default)]
 struct CrownSnapshot {
     choices: Vec<ChoiceItem>,
     bench_slots: Vec<BenchItem>,
+    allies: Vec<Option<AllyBadge>>,
+    team_avg_win: Option<f64>,
+    comp_advice: Option<(String, bool)>,
     show_ear_tab: bool,
 }
 
@@ -520,6 +595,9 @@ struct Formats {
     insight_zh: IDWriteTextFormat,
     bench_tier: IDWriteTextFormat,
     bench_win: IDWriteTextFormat,
+    header_zh: IDWriteTextFormat,
+    header_num: IDWriteTextFormat,
+    header_comp: IDWriteTextFormat,
     ear_zh: IDWriteTextFormat,
     ear_arrow: IDWriteTextFormat,
 }
@@ -627,6 +705,20 @@ impl NativeState {
         bench_win.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
         bench_win.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
 
+        let header_zh = make_zh(
+            10.5,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
+        let header_num = make_latin(13.0, DWRITE_FONT_WEIGHT_BOLD)?;
+        header_num.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        header_num.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        let header_comp = make_zh(
+            10.0,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+
         let ear_zh = make_zh(11.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?;
         let ear_arrow = make_latin(16.0, DWRITE_FONT_WEIGHT_BOLD)?;
         ear_arrow.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -646,6 +738,9 @@ impl NativeState {
                 insight_zh,
                 bench_tier,
                 bench_win,
+                header_zh,
+                header_num,
+                header_comp,
                 ear_zh,
                 ear_arrow,
             },
@@ -813,89 +908,244 @@ impl NativeState {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_micro_badge(
+        &self,
+        target: &ID2D1RenderTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tier: &str,
+        win: f64,
+        gold_highlight: bool,
+    ) -> Result<()> {
+        let (fg, bg, btop, bbot) = tier_palette(tier);
+        let is_gold = tier == "S" || gold_highlight;
+        let pill = chamfered_path(&self.factory, rect_f(x, y, w, h), 3.0)?;
+        let bg_brush = target.CreateSolidColorBrush(
+            &color_a(if tier == "S" { 0x16140c } else { bg }, 0.94),
+            None,
+        )?;
+        target.FillGeometry(&pill, &bg_brush, None);
+        let border_stops = if is_gold {
+            [(0.0, GOLD_BRIGHT, 0.96), (1.0, GOLD, 0.90)]
+        } else {
+            [(0.0, btop, 0.88), (1.0, bbot, 0.78)]
+        };
+        if let Ok(border_grad) = linear_gradient_v(target, y, y + h, &border_stops) {
+            target.DrawGeometry(&pill, &border_grad, if is_gold { 1.15 } else { 0.85 }, None);
+        } else {
+            let border_b = target.CreateSolidColorBrush(
+                &color_a(if is_gold { GOLD_BRIGHT } else { btop }, 0.90),
+                None,
+            )?;
+            target.DrawGeometry(&pill, &border_b, if is_gold { 1.15 } else { 0.85 }, None);
+        }
+
+        // Measure exact glyph widths via DirectWrite TextLayout so [S] + [gap] + [56%]
+        // sits optically centered inside the pill with symmetric left/right & top/bottom margins
+        let tier_w: Vec<u16> = tier.encode_utf16().collect();
+        let win_s = format!("{:.0}%", win * 100.0);
+        let win_w: Vec<u16> = win_s.encode_utf16().collect();
+        let tier_layout = self
+            .dw
+            .CreateTextLayout(&tier_w, &self.formats.bench_tier, w, h)?;
+        let win_layout = self
+            .dw
+            .CreateTextLayout(&win_w, &self.formats.bench_win, w, h)?;
+        let mut tier_m = DWRITE_TEXT_METRICS::default();
+        let mut win_m = DWRITE_TEXT_METRICS::default();
+        tier_layout.GetMetrics(&mut tier_m)?;
+        win_layout.GetMetrics(&mut win_m)?;
+        let inner_gap = 3.5f32;
+        let group_w = tier_m.widthIncludingTrailingWhitespace
+            + inner_gap
+            + win_m.widthIncludingTrailingWhitespace;
+        let start_x = x + ((w - group_w) * 0.5).max(3.0);
+        let tier_y = y + (h - tier_m.height) * 0.5;
+        let win_y = y + (h - win_m.height) * 0.5;
+
+        let tier_b = target.CreateSolidColorBrush(&color_a(fg, 1.0), None)?;
+        let text_b = target.CreateSolidColorBrush(
+            &color_a(if tier == "S" { GOLD_BRIGHT } else { TEXT }, 0.98),
+            None,
+        )?;
+        target.DrawTextLayout(
+            windows_numerics::Vector2 {
+                X: start_x,
+                Y: tier_y,
+            },
+            &tier_layout,
+            &tier_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+        );
+        target.DrawTextLayout(
+            windows_numerics::Vector2 {
+                X: start_x + tier_m.widthIncludingTrailingWhitespace + inner_gap,
+                Y: win_y,
+            },
+            &win_layout,
+            &text_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+        );
+        Ok(())
+    }
+
+    unsafe fn draw_team_header(
+        &self,
+        target: &ID2D1RenderTarget,
+        cw: f32,
+        ch: f32,
+        avg_win: Option<f64>,
+    ) -> Result<()> {
+        let comp = self
+            .snapshot
+            .comp_advice
+            .as_ref()
+            .filter(|(txt, _)| !txt.is_empty());
+        let (x, y, w, h) = team_header_bounds(comp.is_some(), cw, ch);
+        let bar = chamfered_path(&self.factory, rect_f(x, y, w, h), 5.0)?;
+        let fill_stops = [
+            (0.0, 0x13262c, 0.94),
+            (0.55, 0x09181e, 0.95),
+            (1.0, 0x050e13, 0.96),
+        ];
+        if let Ok(bg_grad) = linear_gradient_v(target, y, y + h, &fill_stops) {
+            target.FillGeometry(&bar, &bg_grad, None);
+        } else {
+            let bg = target.CreateSolidColorBrush(&color_a(0x09181e, 0.95), None)?;
+            target.FillGeometry(&bar, &bg, None);
+        }
+        let bd_stops = [
+            (0.0, GOLD_BRIGHT, 0.86),
+            (0.5, GOLD, 0.84),
+            (1.0, GOLD_DEEP, 0.82),
+        ];
+        if let Ok(bd_grad) = linear_gradient_v(target, y, y + h, &bd_stops) {
+            target.DrawGeometry(&bar, &bd_grad, 1.1, None);
+        }
+        let cy = y + h * 0.5;
+        let gem = diamond_path(&self.factory, x + 13.0, cy, 2.8)?;
+        let gold_b = target.CreateSolidColorBrush(&color_a(GOLD_BRIGHT, 0.96), None)?;
+        target.FillGeometry(&gem, &gold_b, None);
+
+        let lbl_w: Vec<u16> = "我方均胜率".encode_utf16().collect();
+        let lbl_b = target.CreateSolidColorBrush(&color_a(0xb0c2ca, 0.96), None)?;
+        target.DrawText(
+            &lbl_w,
+            &self.formats.header_zh,
+            &rect_f(x + 22.0, y, 58.0, h),
+            &lbl_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+
+        let (val_s, val_col) = match avg_win {
+            Some(rate) => (
+                format!("{:.1}%", rate * 100.0),
+                if rate >= 0.52 {
+                    0x2ec79a
+                } else if rate < 0.485 {
+                    CORAL
+                } else {
+                    GOLD_BRIGHT
+                },
+            ),
+            None => ("—".into(), MUTED),
+        };
+        let val_w: Vec<u16> = val_s.encode_utf16().collect();
+        let val_b = target.CreateSolidColorBrush(&color_a(val_col, 1.0), None)?;
+        target.DrawText(
+            &val_w,
+            &self.formats.header_num,
+            &rect_f(x + 80.0, y - 0.5, 52.0, h),
+            &val_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+
+        if let Some((comp_text, warning)) = comp {
+            let sep_x = x + 130.0;
+            let sep_b = target.CreateSolidColorBrush(&color_a(0x2b4956, 0.90), None)?;
+            target.DrawLine(
+                windows_numerics::Vector2 {
+                    X: sep_x,
+                    Y: y + 7.0,
+                },
+                windows_numerics::Vector2 {
+                    X: sep_x,
+                    Y: y + h - 7.0,
+                },
+                &sep_b,
+                1.0,
+                None,
+            );
+            let pill_x = sep_x + 7.0;
+            let pill_w = (x + w - 7.0 - pill_x).max(40.0);
+            let pill_y = y + 6.0;
+            let pill_h = h - 12.0;
+            let pr = D2D1_ROUNDED_RECT {
+                rect: rect_f(pill_x, pill_y, pill_w, pill_h),
+                radiusX: 3.0,
+                radiusY: 3.0,
+            };
+            let (pbg, pbd, pfg) = if *warning {
+                (0x261614, 0x945244, 0xf5cba7)
+            } else {
+                (0x0b2023, 0x226869, 0x7cebe0)
+            };
+            let pbg_b = target.CreateSolidColorBrush(&color_a(pbg, 0.94), None)?;
+            let pbd_b = target.CreateSolidColorBrush(&color_a(pbd, 0.88), None)?;
+            let pfg_b = target.CreateSolidColorBrush(&color_a(pfg, 1.0), None)?;
+            target.FillRoundedRectangle(&pr, &pbg_b);
+            target.DrawRoundedRectangle(&pr, &pbd_b, 0.9, None);
+            let cw_u16: Vec<u16> = comp_text.encode_utf16().collect();
+            target.DrawText(
+                &cw_u16,
+                &self.formats.header_comp,
+                &rect_f(pill_x + 3.0, pill_y, pill_w - 6.0, pill_h),
+                &pfg_b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+
     unsafe fn paint_client_overlay(
         &self,
         target: &ID2D1RenderTarget,
         cw: f32,
         ch: f32,
     ) -> Result<()> {
-        // 1. Top Bench Micro-Badges (chamfered Hextech units, 48px wide -> 10.7px clear gap,
-        //    DirectWrite-measured symmetric left/right & exact optical top/bottom padding)
+        // 0. Top-Left Team Overview Header (`我方均胜率` + optional comp diagnosis; renders if either exists)
+        if self.snapshot.team_avg_win.is_some()
+            || self
+                .snapshot
+                .comp_advice
+                .as_ref()
+                .is_some_and(|(s, _)| !s.is_empty())
+        {
+            self.draw_team_header(target, cw, ch, self.snapshot.team_avg_win)?;
+        }
+
+        // 1. Left 5-Ally Portrait Bottom-Rim Micro-Badges (including local player)
+        for (slot, ally) in self.snapshot.allies.iter().take(5).enumerate() {
+            let Some(ally) = ally else { continue };
+            let (x, y, w, h) = ally_badge_bounds(slot, cw, ch);
+            self.draw_micro_badge(target, x, y, w, h, ally.tier, ally.win, ally.is_local)?;
+        }
+
+        // 2. Top Bench Micro-Badges (cleanly below 50x50 portraits at y=62..79, zero overlap
+        //    with portraits at y=10..60 or `[抢]` buttons at y=81..101)
         for (slot, item) in self.snapshot.bench_slots.iter().take(10).enumerate() {
             let Some(win) = item.win else { continue };
             let (x, y, w, h) = bench_pill_bounds(slot, cw, ch);
-            let (fg, bg, btop, bbot) = tier_palette(item.tier);
-            let is_gold = item.tier == "S" || item.upgrade;
-            let pill = chamfered_path(&self.factory, rect_f(x, y, w, h), 3.0)?;
-            let bg_brush = target
-                .CreateSolidColorBrush(&color_a(if is_gold { 0x16140c } else { bg }, 0.93), None)?;
-            target.FillGeometry(&pill, &bg_brush, None);
-            let border_stops = if is_gold {
-                [(0.0, GOLD_BRIGHT, 0.96), (1.0, GOLD, 0.90)]
-            } else {
-                [(0.0, btop, 0.88), (1.0, bbot, 0.78)]
-            };
-            if let Ok(border_grad) = linear_gradient_v(target, y, y + h, &border_stops) {
-                target.DrawGeometry(&pill, &border_grad, if is_gold { 1.15 } else { 0.85 }, None);
-            } else {
-                let border_b = target.CreateSolidColorBrush(
-                    &color_a(if is_gold { GOLD_BRIGHT } else { btop }, 0.90),
-                    None,
-                )?;
-                target.DrawGeometry(&pill, &border_b, if is_gold { 1.15 } else { 0.85 }, None);
-            }
-
-            // Measure exact glyph widths via DirectWrite TextLayout so [S] + [gap] + [56%]
-            // sits optically centered inside the pill with symmetric left/right & top/bottom margins
-            let tier_w: Vec<u16> = item.tier.encode_utf16().collect();
-            let win_s = format!("{:.0}%", win * 100.0);
-            let win_w: Vec<u16> = win_s.encode_utf16().collect();
-            let tier_layout = self
-                .dw
-                .CreateTextLayout(&tier_w, &self.formats.bench_tier, w, h)?;
-            let win_layout = self
-                .dw
-                .CreateTextLayout(&win_w, &self.formats.bench_win, w, h)?;
-            let mut tier_m = DWRITE_TEXT_METRICS::default();
-            let mut win_m = DWRITE_TEXT_METRICS::default();
-            tier_layout.GetMetrics(&mut tier_m)?;
-            win_layout.GetMetrics(&mut win_m)?;
-            let inner_gap = 4.0f32;
-            let group_w = tier_m.widthIncludingTrailingWhitespace
-                + inner_gap
-                + win_m.widthIncludingTrailingWhitespace;
-            let start_x = x + ((w - group_w) * 0.5).max(3.5);
-            // Both layouts share 9.5px Google Sans Flex em-box; centering on metrics.height
-            // aligns cap-height optically inside the 17px chamfered pill.
-            let tier_y = y + (h - tier_m.height) * 0.5;
-            let win_y = y + (h - win_m.height) * 0.5;
-
-            let tier_b = target.CreateSolidColorBrush(&color_a(fg, 1.0), None)?;
-            let text_b = target.CreateSolidColorBrush(
-                &color_a(if is_gold { GOLD_BRIGHT } else { TEXT }, 0.98),
-                None,
-            )?;
-            target.DrawTextLayout(
-                windows_numerics::Vector2 {
-                    X: start_x,
-                    Y: tier_y,
-                },
-                &tier_layout,
-                &tier_b,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
-            target.DrawTextLayout(
-                windows_numerics::Vector2 {
-                    X: start_x + tier_m.widthIncludingTrailingWhitespace + inner_gap,
-                    Y: win_y,
-                },
-                &win_layout,
-                &text_b,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
+            self.draw_micro_badge(target, x, y, w, h, item.tier, win, item.upgrade)?;
         }
 
-        // 2. Center Two-Pick / Three-Pick Choice Crowns (1:1 v0.9.3 Riot Hextech craft)
+        // 3. Center Two-Pick / Three-Pick Choice Crowns (1:1 v0.9.3 Riot Hextech craft)
         let centers = choice_card_centers(self.snapshot.choices.len());
         if centers.is_empty() {
             return Ok(());
@@ -923,7 +1173,8 @@ impl NativeState {
             cw * (186.0 / 1280.0)
         };
         let card_h = ch * (98.0 / 720.0);
-        let base_top_y = ch * (478.0 / 720.0);
+        // True 16:9 2-pick hero card bottom is y = 474; 480 lets the 5.5px pointer kiss y = 474.5
+        let base_top_y = ch * (480.0 / 720.0);
 
         for (i, choice) in self.snapshot.choices.iter().enumerate() {
             let Some(&cx_norm) = centers.get(i) else {
@@ -1259,48 +1510,14 @@ impl NativeState {
         Ok(())
     }
 
-    unsafe fn draw_ear(&mut self, width: u32, height: u32) -> Result<()> {
-        let recreate = self
-            .ear_buf
-            .as_ref()
-            .is_none_or(|b| b.dib.width != width || b.dib.height != height);
-        if recreate {
-            self.ear_buf = Some(LayeredBuffer::new(&self.factory, width, height)?);
-        }
-        let buf = self.ear_buf.as_mut().unwrap();
-        let sub = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        buf.dc_target.BindDC(buf.dib.mem_dc, &sub)?;
-        let target: ID2D1RenderTarget = buf.dc_target.cast()?;
-        target.BeginDraw();
-        target.SetTransform(&windows_numerics::Matrix3x2::identity());
-        target.Clear(Some(&D2D1_COLOR_F {
-            r: 0.,
-            g: 0.,
-            b: 0.,
-            a: 0.,
-        }));
-        let sx = width as f32 / EAR_W_LOG;
-        let sy = height as f32 / EAR_H_LOG;
-        target.SetTransform(&windows_numerics::Matrix3x2 {
-            M11: sx,
-            M12: 0.,
-            M21: 0.,
-            M22: sy,
-            M31: 0.,
-            M32: 0.,
-        });
+    unsafe fn paint_ear(&self, target: &ID2D1RenderTarget) -> Result<()> {
         let path = chamfered_path(
             &self.factory,
             rect_f(1.0, 1.0, EAR_W_LOG - 2.0, EAR_H_LOG - 2.0),
             6.0,
         )?;
         if let Ok(bg_grad) = linear_gradient_v(
-            &target,
+            target,
             1.0,
             EAR_H_LOG - 1.0,
             &[
@@ -1315,7 +1532,7 @@ impl NativeState {
             target.FillGeometry(&path, &bg, None);
         }
         if let Ok(bd_grad) = linear_gradient_v(
-            &target,
+            target,
             1.0,
             EAR_H_LOG - 1.0,
             &[
@@ -1326,7 +1543,6 @@ impl NativeState {
         ) {
             target.DrawGeometry(&path, &bd_grad, 1.35, None);
         }
-        // Top diamond jewel accent (symmetric vertical rhythm: 14px top, 14px bottom)
         let top_gem = diamond_path(&self.factory, EAR_W_LOG * 0.5, 16.0, 2.5)?;
         let gold_b = target.CreateSolidColorBrush(&color_a(GOLD_BRIGHT, 0.95), None)?;
         target.FillGeometry(&top_gem, &gold_b, None);
@@ -1373,7 +1589,56 @@ impl NativeState {
             D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
         );
-        let _ = target.EndDraw(None, None);
+        Ok(())
+    }
+
+    unsafe fn draw_ear(&mut self, width: u32, height: u32) -> Result<()> {
+        let recreate = self
+            .ear_buf
+            .as_ref()
+            .is_none_or(|b| b.dib.width != width || b.dib.height != height);
+        if recreate {
+            self.ear_buf = Some(LayeredBuffer::new(&self.factory, width, height)?);
+        }
+        let buf = self.ear_buf.as_mut().unwrap();
+        let sub = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        buf.dc_target.BindDC(buf.dib.mem_dc, &sub)?;
+        let target: ID2D1RenderTarget = buf.dc_target.cast()?;
+        target.BeginDraw();
+        target.SetTransform(&windows_numerics::Matrix3x2::identity());
+        target.Clear(Some(&D2D1_COLOR_F {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 0.,
+        }));
+        let sx = width as f32 / EAR_W_LOG;
+        let sy = height as f32 / EAR_H_LOG;
+        target.SetTransform(&windows_numerics::Matrix3x2 {
+            M11: sx,
+            M12: 0.,
+            M21: 0.,
+            M22: sy,
+            M31: 0.,
+            M32: 0.,
+        });
+        let draw_res = self.paint_ear(&target);
+        let end_res = target.EndDraw(None, None);
+        if draw_res.is_err() || end_res.is_err() {
+            if end_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.code() == D2DERR_RECREATE_TARGET)
+            {
+                self.ear_buf = None;
+            }
+            return draw_res.and(end_res);
+        }
         Ok(())
     }
 }
@@ -1408,7 +1673,14 @@ unsafe fn sync_windows_ptr(ptr: *mut NativeState) {
         let s = &*ptr;
         (
             s.active,
-            !s.snapshot.choices.is_empty() || !s.snapshot.bench_slots.is_empty(),
+            !s.snapshot.choices.is_empty()
+                || s.snapshot
+                    .bench_slots
+                    .iter()
+                    .any(|b| b.id > 0 && b.win.is_some())
+                || s.snapshot.team_avg_win.is_some()
+                || s.snapshot.comp_advice.is_some()
+                || s.snapshot.allies.iter().any(Option::is_some),
             s.snapshot.show_ear_tab,
             s.canvas_hwnd,
             s.ear_hwnd,
@@ -1444,7 +1716,9 @@ unsafe fn sync_windows_ptr(ptr: *mut NativeState) {
     let cw = (vp.rect.right - vp.rect.left).max(1);
     let ch = (vp.rect.bottom - vp.rect.top).max(1);
     let work = monitor_work_area_for(vp.rect);
-    let dock = dock_rect_for_client(vp.rect, work, ((cw as f32 * 0.25).round() as i32).max(380));
+    let dpi_scale = (GetDpiForWindow(canvas_hwnd) as f32 / 96.0).clamp(1.0, 2.5);
+    let (want_w, min_w) = unified_dock_widths(dpi_scale);
+    let dock = dock_rect_for_client(vp.rect, work, want_w, min_w);
     let scale = (cw as f32 / 1280.0).clamp(0.8, 2.0);
     let ew = (EAR_W_LOG * scale).round().max(24.0) as i32;
     let eh = (EAR_H_LOG * scale).round().max(84.0) as i32;
@@ -1481,14 +1755,15 @@ unsafe fn sync_windows_ptr(ptr: *mut NativeState) {
                         .as_ref()
                         .map(|b| (b.dib.mem_dc, b.dib.width as i32, b.dib.height as i32))
                 } else {
+                    s.last_client = None;
                     None
                 }
             };
             if let Some((dc, w, h)) = present {
                 present_hwnd(canvas_hwnd, dc, w, h);
-            }
-            if !IsWindowVisible(canvas_hwnd).as_bool() {
-                let _ = ShowWindow(canvas_hwnd, SW_SHOWNOACTIVATE);
+                if !IsWindowVisible(canvas_hwnd).as_bool() {
+                    let _ = ShowWindow(canvas_hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
     } else if IsWindowVisible(canvas_hwnd).as_bool() {
@@ -1505,14 +1780,15 @@ unsafe fn sync_windows_ptr(ptr: *mut NativeState) {
                         .as_ref()
                         .map(|b| (b.dib.mem_dc, b.dib.width as i32, b.dib.height as i32))
                 } else {
+                    s.last_client = None;
                     None
                 }
             };
             if let Some((dc, w, h)) = present {
                 present_hwnd(ear_hwnd, dc, w, h);
-            }
-            if !IsWindowVisible(ear_hwnd).as_bool() {
-                let _ = ShowWindow(ear_hwnd, SW_SHOWNOACTIVATE);
+                if !IsWindowVisible(ear_hwnd).as_bool() {
+                    let _ = ShowWindow(ear_hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
     } else if IsWindowVisible(ear_hwnd).as_bool() {
@@ -1617,24 +1893,38 @@ impl Drop for ThreadDpi {
     }
 }
 
-struct Com;
+struct Com(bool);
 impl Com {
     fn new() -> Result<Self> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            if hr.is_ok() {
+                Ok(Self(true))
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self(false))
+            } else {
                 hr.ok()?;
+                Ok(Self(false))
             }
         }
-        Ok(Self)
+    }
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
     }
 }
 
 pub struct ChampCrownOverlay {
-    _com: Com,
-    _dpi: ThreadDpi,
+    // Field drop order is declaration order: drop Direct2D/DirectWrite state & HWNDs BEFORE COM.
     state: Box<NativeState>,
     expand_requested: Arc<AtomicBool>,
+    _dpi: ThreadDpi,
+    _com: Com,
 }
 
 impl ChampCrownOverlay {
@@ -1706,10 +1996,10 @@ impl ChampCrownOverlay {
             state.ear_hwnd = ear_hwnd;
             let _ = SetTimer(Some(canvas_hwnd), TRACK_TIMER, 80, None);
             Ok(Self {
-                _com: com,
-                _dpi: dpi,
                 state,
                 expand_requested,
+                _dpi: dpi,
+                _com: com,
             })
         }
     }
@@ -1723,6 +2013,7 @@ impl ChampCrownOverlay {
         view: Option<&View>,
         wing_collapsed: bool,
         choices_override: Option<&[Hero]>,
+        comp_advice: Option<(String, bool)>,
     ) {
         let Some(view) = view else {
             self.hide();
@@ -1762,20 +2053,58 @@ impl ChampCrownOverlay {
             .bench_slots
             .iter()
             .take(10)
-            .map(|h| BenchItem {
-                id: h.id,
-                tier: hero_tier_letter(h.tier, h.win),
-                win: h.win,
-                upgrade: match (h.win, local_win) {
-                    (Some(bw), Some(lw)) => bw >= lw + 0.02,
-                    (Some(bw), None) => bw >= 0.54,
-                    _ => false,
-                },
+            .map(|h| {
+                if h.id == 0 {
+                    BenchItem {
+                        id: 0,
+                        tier: "B",
+                        win: None,
+                        upgrade: false,
+                    }
+                } else {
+                    BenchItem {
+                        id: h.id,
+                        tier: hero_tier_letter(h.tier, h.win),
+                        win: h.win,
+                        upgrade: match (h.win, local_win) {
+                            (Some(bw), Some(lw)) => bw >= lw + 0.02,
+                            (Some(bw), None) => bw >= 0.54,
+                            _ => false,
+                        },
+                    }
+                }
             })
             .collect();
+        let allies: Vec<Option<AllyBadge>> = view
+            .team
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(slot, h)| {
+                (h.id > 0).then_some(())?;
+                let win = h.win?;
+                Some(AllyBadge {
+                    id: h.id,
+                    tier: hero_tier_letter(h.tier, Some(win)),
+                    win,
+                    is_local: view.local_slot == Some(slot),
+                })
+            })
+            .collect();
+        let team_wins: Vec<f64> = view
+            .team
+            .iter()
+            .filter(|h| h.id > 0)
+            .filter_map(|h| h.win)
+            .collect();
+        let team_avg_win =
+            (!team_wins.is_empty()).then(|| team_wins.iter().sum::<f64>() / team_wins.len() as f64);
         let next = CrownSnapshot {
             choices,
             bench_slots,
+            allies,
+            team_avg_win,
+            comp_advice: comp_advice.filter(|(s, _)| !s.trim().is_empty()),
             show_ear_tab: wing_collapsed,
         };
         let choices_changed = next.choices != self.state.snapshot.choices;
@@ -1856,8 +2185,10 @@ mod tests {
             right: 2470,
             bottom: 1177,
         };
-        let left_dock = dock_rect_for_client(right_client, work_2k, 400);
+        let (want_w, min_w) = unified_dock_widths(1.0);
+        let left_dock = dock_rect_for_client(right_client, work_2k, want_w, min_w);
         assert_eq!(left_dock.side, DockSide::Left);
+        assert!(left_dock.fits_outside);
         assert_eq!(left_dock.y, right_client.top);
         assert_eq!(left_dock.height, right_client.bottom - right_client.top);
         assert!(left_dock.x + left_dock.width < right_client.left);
@@ -1869,19 +2200,62 @@ mod tests {
             right: 1680,
             bottom: 1000,
         };
-        let right_dock = dock_rect_for_client(left_client, work_2k, 400);
+        let right_dock = dock_rect_for_client(left_client, work_2k, want_w, min_w);
         assert_eq!(right_dock.side, DockSide::Right);
+        assert!(right_dock.fits_outside);
         assert!(right_dock.x > left_client.right);
         assert_eq!(right_dock.height, 900);
+
+        // Constrained 1920px monitor at 150% DPI with centered 1600px client: neither side fits
+        // min_w = 510px without overlapping client => fits_outside must be false so wing stays collapsed!
+        let work_1080 = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let tight_client = RECT {
+            left: 160,
+            top: 70,
+            right: 1760,
+            bottom: 970,
+        };
+        let (want_150, min_150) = unified_dock_widths(1.5);
+        let tight_dock = dock_rect_for_client(tight_client, work_1080, want_150, min_150);
+        assert!(!tight_dock.fits_outside);
+
+        // 1920px monitor at 125% DPI with left-aligned 1280px client: right side has 640px >= want_125
+        let (want_125, min_125) = unified_dock_widths(1.25);
+        let left_1280 = RECT {
+            left: 20,
+            top: 100,
+            right: 1300,
+            bottom: 820,
+        };
+        let dock_125 = dock_rect_for_client(left_1280, work_1080, want_125, min_125);
+        assert!(dock_125.fits_outside);
+        assert_eq!(dock_125.side, DockSide::Right);
+        assert!(dock_125.x > left_1280.right);
     }
 
     #[test]
     fn bench_pills_align_without_overlapping_bench_grab_buttons() {
-        for (cw, ch) in [(1280.0, 720.0), (1600.0, 900.0), (1920.0, 1080.0)] {
-            let grab_top = 61.0 / 720.0 * ch;
+        for (cw, ch) in [
+            (1024.0, 576.0),
+            (1280.0, 720.0),
+            (1600.0, 900.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+        ] {
+            let portrait_bottom = 60.0 / 720.0 * ch;
+            let grab_top = 81.0 / 720.0 * ch;
             let mut prev_right = 0.0f32;
             for slot in 0..10 {
                 let (x, y, w, h) = bench_pill_bounds(slot, cw, ch);
+                assert!(
+                    y >= portrait_bottom,
+                    "slot {slot} covered top bench portrait at {cw}x{ch}: {y} < {portrait_bottom}"
+                );
                 assert!(
                     y + h <= grab_top + 0.5,
                     "slot {slot} overlapped grab strip at {cw}x{ch}: {} > {grab_top}",
@@ -1894,6 +2268,17 @@ mod tests {
                     );
                 }
                 prev_right = x + w;
+            }
+            // Left 5-ally badges never touch each other or overlap the top-left team header
+            let (_, hy, _, hh) = team_header_bounds(true, cw, ch);
+            let mut prev_ally_bottom = hy + hh;
+            for slot in 0..5 {
+                let (_, ay, _, ah) = ally_badge_bounds(slot, cw, ch);
+                assert!(
+                    ay > prev_ally_bottom,
+                    "ally slot {slot} overlapped prior element"
+                );
+                prev_ally_bottom = ay + ah;
             }
         }
     }
@@ -1952,25 +2337,92 @@ mod tests {
                         upgrade: true,
                     },
                 ],
+                allies: vec![
+                    Some(AllyBadge {
+                        id: 17,
+                        tier: "S",
+                        win: 0.536,
+                        is_local: false,
+                    }),
+                    None,
+                    Some(AllyBadge {
+                        id: 245,
+                        tier: "A",
+                        win: 0.537,
+                        is_local: true,
+                    }),
+                    Some(AllyBadge {
+                        id: 202,
+                        tier: "A",
+                        win: 0.528,
+                        is_local: false,
+                    }),
+                    None,
+                ],
+                team_avg_win: Some(0.534),
+                comp_advice: Some(("缺前排 · 偏物理".into(), true)),
                 show_ear_tab: true,
             };
             state.draw_canvas(1280, 720).unwrap();
             let buf = state.canvas_buf.as_ref().unwrap();
             let px = std::slice::from_raw_parts(buf.dib.bits, 1280 * 720 * 4);
             let alpha_at = |x: usize, y: usize| px[(y * 1280 + x) * 4 + 3];
+            // Top-left team average + comp header painted cleanly
+            assert!(alpha_at(100, 58) > 200);
+            // Left ally badges painted on slots 0, 2, 3 and absent on empty slot 1
+            assert!(alpha_at(85, 163) > 200);
+            assert_eq!(alpha_at(85, 242), 0);
+            assert!(alpha_at(85, 321) > 200);
+            assert!(alpha_at(85, 400) > 200);
             // Left and right Choice Crowns both painted
             assert!(alpha_at(530, 520) > 200);
             assert!(alpha_at(748, 520) > 200);
             // Clean transparent gap between left and right Choice Crowns (x = 639)
             assert_eq!(alpha_at(639, 520), 0);
-            // Bench pills painted at slots 0..2 with clean 0-alpha gaps between them
-            assert!(alpha_at(378, 51) > 200);
-            assert_eq!(alpha_at(407, 51), 0);
-            assert!(alpha_at(437, 51) > 200);
-            assert_eq!(alpha_at(466, 51), 0);
-            assert!(alpha_at(495, 51) > 200);
-            // Zero overlap with bench_strip `[抢]` buttons at y = 61..83
-            assert_eq!(alpha_at(378, 65), 0);
+            // Bench pills painted cleanly below portraits (y = 62..79) with 0-alpha gaps
+            assert_eq!(alpha_at(378, 50), 0);
+            assert!(alpha_at(378, 70) > 200);
+            assert_eq!(alpha_at(407, 70), 0);
+            assert!(alpha_at(437, 70) > 200);
+            assert_eq!(alpha_at(466, 70), 0);
+            assert!(alpha_at(495, 70) > 200);
+            // Zero overlap with bench_strip `[抢]` buttons at y = 81..101
+            assert_eq!(alpha_at(378, 86), 0);
+
+            // Empty slot 0 (`[0, 22, 11]`) must leave slot 0 transparent and paint slots 1 & 2,
+            // and comp-only header without `team_avg_win` must still render cleanly.
+            state.snapshot.team_avg_win = None;
+            state.snapshot.bench_slots = vec![
+                BenchItem {
+                    id: 0,
+                    tier: "B",
+                    win: None,
+                    upgrade: false,
+                },
+                BenchItem {
+                    id: 22,
+                    tier: "A",
+                    win: Some(0.531),
+                    upgrade: false,
+                },
+                BenchItem {
+                    id: 11,
+                    tier: "S",
+                    win: Some(0.564),
+                    upgrade: true,
+                },
+            ];
+            state.draw_canvas(1280, 720).unwrap();
+            let px2 = std::slice::from_raw_parts(
+                state.canvas_buf.as_ref().unwrap().dib.bits,
+                1280 * 720 * 4,
+            );
+            let alpha2 = |x: usize, y: usize| px2[(y * 1280 + x) * 4 + 3];
+            assert!(alpha2(100, 58) > 200); // comp-only header still painted!
+            assert_eq!(alpha2(378, 70), 0); // slot 0 empty => transparent!
+            assert!(alpha2(437, 70) > 200); // slot 1 (hero 22) painted!
+            assert!(alpha2(495, 70) > 200); // slot 2 (hero 11) painted!
+
             if let Some(path) = std::env::var_os("FUZE_CHAMP_CROWN_PNG") {
                 // Un-premultiply BGRA onto dark obsidian backdrop for crystal-clear visual audit
                 let mut rgba = vec![0u8; 1280 * 720 * 4];
