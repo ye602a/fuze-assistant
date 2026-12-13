@@ -283,8 +283,17 @@ fn message(error: &str) -> &'static str {
         "update-unauthorized" | "update-forbidden" => "更新服务器拒绝访问，请稍后重试。",
         "update-not-found" => "更新文件暂时不可用，请稍后重试。",
         "update-proxy-auth" => "网络代理要求身份验证，请检查代理设置。",
-        "update-rate-limited" => "检查更新暂时受限，请稍后重试。",
+        "update-rate-limited" | "update-server-busy" => {
+            "更新服务器暂时繁忙，请稍后重试（将自动切换加速线路）。"
+        }
         "update-http-status" => "更新服务器响应异常，请稍后重试。",
+        "update-window-not-ready" => {
+            "更新窗口未能就绪，当前版本保持运行；已下载文件已保留，请重试。"
+        }
+        "update-parent-timeout" => "等待主程序退出超时，已下载文件已保留，请关闭 FUZE 后重试。",
+        "install-launch" | "install-launch-readiness" | "install-launch-cancelled" => {
+            "新版启动自检未通过，已恢复上一版；已下载文件保留在本地。"
+        }
         "update-release-assets"
         | "update-release-channel"
         | "update-manifest-policy"
@@ -329,12 +338,18 @@ fn format_live_progress(
         ),
         2 => {
             let pct = (live.permille as f32 / 10.0).clamp(0.0, 100.0);
+            let route_tag = live
+                .route
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" · {r}"))
+                .unwrap_or_default();
             let detail = if live.size > 0 {
                 let speed = mib(live.speed_bps);
                 let need = live.size.saturating_sub(live.reuse);
                 if live.reuse > 0 {
                     format!(
-                        "{mode_label} · {:.1} MB/s · 已复用 {:.1} MiB · 已下载 {:.1} / {:.1} MiB",
+                        "{mode_label}{route_tag} · {:.1} MB/s · 已复用 {:.1} MiB · 已下载 {:.1} / {:.1} MiB",
                         speed,
                         mib(live.reuse),
                         mib(live.received),
@@ -342,14 +357,14 @@ fn format_live_progress(
                     )
                 } else {
                     format!(
-                        "{mode_label} · {:.1} MB/s · 已下载 {:.1} / {:.1} MiB",
+                        "{mode_label}{route_tag} · {:.1} MB/s · 已下载 {:.1} / {:.1} MiB",
                         speed,
                         mib(live.received),
                         mib(live.size)
                     )
                 }
             } else {
-                format!("{mode_label} · 正在建立高速连接…")
+                format!("{mode_label}{route_tag} · 正在建立高速连接…")
             };
             (
                 format!("正在后台下载更新 · {pct:.1}%"),
@@ -564,6 +579,13 @@ pub fn attach(
                         if let Some(live) =
                             fuze_worker_host::update_progress::process_live_progress(child.id())
                         {
+                            if live.stage == 3 {
+                                unsafe {
+                                    windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                                        child.id(),
+                                    );
+                                }
+                            }
                             if let Some(err) = &live.error {
                                 *last_update_error.borrow_mut() = Some(err.clone());
                             }

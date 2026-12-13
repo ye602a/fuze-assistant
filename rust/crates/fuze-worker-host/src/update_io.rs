@@ -54,12 +54,20 @@ fn access_type(host: &str) -> u32 {
         | "github.com"
         | "release-assets.githubusercontent.com"
         | "objects.githubusercontent.com"
+        | "ghfast.top"
+        | "gh-proxy.com"
+        | "ghproxy.net"
         | "data.aramkit.cn"
         | "arammayhem.com"
         | "ddragon.leagueoflegends.com"
         | "raw.communitydragon.org"
         | "game.gtimg.cn"
         | "mlol.qt.qq.com" => WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        _ if crate::private_update::custom_mirror_host().as_deref()
+            == Some(&host.to_ascii_lowercase()) =>
+        {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        }
         _ => WINHTTP_ACCESS_TYPE_NO_PROXY,
     }
 }
@@ -72,7 +80,7 @@ fn open_session(access: u32) -> Result<Handle> {
             null(),
             0,
         ))?;
-        if WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 20000) == 0 {
+        if WinHttpSetTimeouts(session.0, 5000, 5000, 10000, 15000) == 0 {
             return Err("update-network");
         }
         // Raise per-host connection ceiling so concurrent chunk/data workers never queue behind
@@ -137,10 +145,13 @@ fn pooled_connection(host: &str) -> Result<Arc<Handle>> {
     }
     Ok(created)
 }
-fn is_transient(error: &str) -> bool {
+pub(crate) fn is_transient(error: &str) -> bool {
     matches!(
         error,
-        "update-network" | "update-cancelled-or-timeout" | "update-rate-limited"
+        "update-network"
+            | "update-cancelled-or-timeout"
+            | "update-rate-limited"
+            | "update-server-busy"
     )
 }
 /// Bounded cancellable retry with short backoff for transient transport faults only.
@@ -202,6 +213,7 @@ fn status_error(code: u32, quota_exhausted: bool) -> Option<&'static str> {
         404 => Some("update-not-found"),
         407 => Some("update-proxy-auth"),
         429 => Some("update-rate-limited"),
+        500 | 502 | 503 | 504 => Some("update-server-busy"),
         _ => None,
     }
 }
@@ -239,6 +251,76 @@ pub fn digest(bytes: &[u8], sha512: bool) -> Result<Vec<u8>> {
         Err("update-hash")
     } else {
         Ok(result)
+    }
+}
+/// Streaming BCrypt SHA-256 / SHA-512 hasher for single-pass inflate + verify without re-reading disk.
+pub struct StreamingHasher {
+    handle: BCRYPT_HASH_HANDLE,
+    sha512: bool,
+}
+impl StreamingHasher {
+    pub fn new(sha512: bool) -> Result<Self> {
+        let mut raw = null_mut();
+        let status = unsafe {
+            BCryptCreateHash(
+                if sha512 {
+                    BCRYPT_SHA512_ALG_HANDLE
+                } else {
+                    BCRYPT_SHA256_ALG_HANDLE
+                },
+                &mut raw,
+                null_mut(),
+                0,
+                null(),
+                0,
+                0,
+            )
+        };
+        if status < 0 || raw.is_null() {
+            return Err("update-hash");
+        }
+        Ok(Self {
+            handle: raw,
+            sha512,
+        })
+    }
+    pub fn update(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let chunk = (bytes.len() - offset).min(u32::MAX as usize);
+            let status = unsafe {
+                BCryptHashData(
+                    self.handle,
+                    bytes[offset..offset + chunk].as_ptr(),
+                    chunk as u32,
+                    0,
+                )
+            };
+            if status < 0 {
+                return Err("update-hash");
+            }
+            offset += chunk;
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; if self.sha512 { 64 } else { 32 }];
+        let status =
+            unsafe { BCryptFinishHash(self.handle, out.as_mut_ptr(), out.len() as u32, 0) };
+        if status < 0 {
+            return Err("update-hash");
+        }
+        Ok(out)
+    }
+}
+impl Drop for StreamingHasher {
+    fn drop(&mut self) {
+        unsafe {
+            BCryptDestroyHash(self.handle);
+        }
     }
 }
 pub fn hex(bytes: &[u8]) -> String {
@@ -517,7 +599,7 @@ fn read_body(
     accepted: &mut dyn FnMut(usize),
 ) -> Result<()> {
     let mut bytes = 0usize;
-    let mut buffer = [0u8; 65536];
+    let mut buffer = vec![0u8; 262_144];
     loop {
         check()?;
         // At the limit, one extra byte distinguishes EOF from an oversized response.

@@ -40,7 +40,10 @@ pub struct Parent {
     process: Signal,
     ready: Signal,
     supervisor: Option<Signal>,
+    signaled: bool,
 }
+// Win32 HANDLEs inside Signal are process-wide kernel object handles, safe to move across threads.
+unsafe impl Send for Parent {}
 impl Parent {
     pub fn from_environment(directory: &std::path::Path) -> Result<Option<Self>> {
         let Ok(name) = std::env::var("FUZE_UPDATE_READY") else {
@@ -72,20 +75,30 @@ impl Parent {
             process,
             ready,
             supervisor,
+            signaled: false,
         }))
     }
-    pub fn release(self) -> Result<()> {
+    pub fn release(mut self) -> Result<()> {
+        self.release_resumable()
+    }
+    /// Signal the parent FUZE process (once) and wait for both parent and supervisor to exit.
+    /// If waiting times out, the verified process handles remain alive inside `self` so a
+    /// subsequent retry can re-verify exit without re-opening the closed named handoff event.
+    pub fn release_resumable(&mut self) -> Result<()> {
         // After this point cancellation must not race with desktop shutdown.
         crate::update_progress::STAGE.store(5, std::sync::atomic::Ordering::Release);
         if crate::update_progress::cancelled() {
             return Err("update-cancelled");
         }
-        if unsafe { SetEvent(self.ready.0) } == 0 {
-            return Err("update-signal");
+        if !self.signaled {
+            if unsafe { SetEvent(self.ready.0) } == 0 {
+                return Err("update-signal");
+            }
+            self.signaled = true;
         }
         wait_for_exit(&self.process, 15000)?;
-        if let Some(supervisor) = self.supervisor {
-            wait_for_exit(&supervisor, 15000)?;
+        if let Some(supervisor) = &self.supervisor {
+            wait_for_exit(supervisor, 15000)?;
         }
         Ok(())
     }
@@ -191,6 +204,7 @@ mod tests {
             process: handle(renderer.id()),
             supervisor: Some(handle(supervisor.id())),
             ready,
+            signaled: false,
         };
         assert!(!parent.ready.ready());
         let finish = std::thread::spawn(move || {

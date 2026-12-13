@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -290,13 +290,40 @@ pub fn recover_on_startup(directory: &Path) -> Result<()> {
 /// Swap and launch while the caller owns the installation lock. Keep the download stage
 /// until the transaction resolves so retries can distinguish cleanup from rollback.
 pub fn apply(directory: &Path, payload: &Path, stage: &Path) -> Result<()> {
+    apply_inner(directory, payload, stage, None)
+}
+
+/// TOCTOU-free verified swap: every file copied to `.fuze-new` (and every unchanged file skipped)
+/// is hashed on the fly and checked against the trusted `expected` SHA-256 inventory BEFORE any
+/// live file is replaced.
+pub fn apply_verified(
+    directory: &Path,
+    payload: &Path,
+    stage: &Path,
+    expected: &std::collections::BTreeMap<String, (u64, Vec<u8>)>,
+) -> Result<()> {
+    apply_inner(directory, payload, stage, Some(expected))
+}
+
+fn apply_inner(
+    directory: &Path,
+    payload: &Path,
+    stage: &Path,
+    expected: Option<&std::collections::BTreeMap<String, (u64, Vec<u8>)>>,
+) -> Result<()> {
     let stage_name = stage
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| self::stage_name(name))
         .filter(|_| stage.parent() == Some(directory) && payload == stage.join("version"))
         .ok_or("update-recovery-stage")?;
-    let journal = replace_with(directory, payload, Some(stage_name), durable_rename)?;
+    let journal = replace_with_verified(
+        directory,
+        payload,
+        Some(stage_name),
+        expected,
+        durable_rename_locked,
+    )?;
     confirm_launch(
         directory,
         journal,
@@ -309,7 +336,7 @@ pub fn apply(directory: &Path, payload: &Path, stage: &Path) -> Result<()> {
 }
 
 pub(crate) fn apply_smoke(directory: &Path, payload: &Path) -> Result<()> {
-    let journal = replace_with(directory, payload, None, durable_rename)?;
+    let journal = replace_with(directory, payload, None, durable_rename_locked)?;
     confirm_launch(
         directory,
         journal,
@@ -340,7 +367,107 @@ fn confirm_launch(
     resolve(directory, &journal)
 }
 
+const STAGE_OWNER_MARKER: &str = ".fuze-stage-owner";
+
+pub fn is_stage_dir_name(name: &str) -> bool {
+    stage_name(name)
+}
+
+/// Strictly verify that `path` is an updater-owned `staged-<rev>` directory (non-reparse dir
+/// containing a non-reparse `.fuze-stage-owner` JSON file with matching owner, schema, and revision).
+pub fn is_owned_stage_dir(path: &Path, name: &str, expected_revision: Option<&str>) -> bool {
+    let Some(dir_rev) = name.strip_prefix("staged-") else {
+        return false;
+    };
+    if !crate::update_channel::revision(dir_rev) {
+        return false;
+    }
+    if expected_revision.is_some_and(|exp| exp != dir_rev) {
+        return false;
+    }
+    use std::os::windows::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+        return false;
+    }
+    let marker = path.join(STAGE_OWNER_MARKER);
+    let Ok(m_meta) = fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if !m_meta.is_file() || m_meta.file_attributes() & 0x400 != 0 || m_meta.len() > 4096 {
+        return false;
+    }
+    fs::read(&marker)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| {
+            v["owner"] == "fuze-updater" && v["schema"] == 1 && v["revision"] == dir_rev
+        })
+}
+
+/// Create a fresh updater-owned `staged-<rev>` directory atomically via a unique temp directory
+/// (so a crash or write failure can never leave an unmarked `staged-<rev>` behind), or reuse an
+/// existing directory ONLY if its `.fuze-stage-owner` marker verifies exact ownership.
+/// Refuses to claim or touch any pre-existing unowned directory with the same name.
+pub fn prepare_owned_stage_dir(root: &Path, revision: &str) -> Result<PathBuf> {
+    if !crate::update_channel::revision(revision) {
+        return Err("update-stage");
+    }
+    install::safe_dir(root)?;
+    let name = format!("staged-{revision}");
+    let stage = root.join(&name);
+    if exists(&stage).map_err(|_| "update-stage")? {
+        if !is_owned_stage_dir(&stage, &name, Some(revision)) {
+            return Err("update-stage-exists");
+        }
+        return Ok(stage);
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = root.join(format!("pending-{}-{stamp}", std::process::id()));
+    fs::create_dir(&temp).map_err(|_| "update-stage")?;
+    let init = (|| -> io::Result<()> {
+        let marker = serde_json::json!({
+            "owner": "fuze-updater",
+            "schema": 1,
+            "revision": revision,
+        });
+        let bytes = serde_json::to_vec(&marker).map_err(io::Error::other)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp.join(STAGE_OWNER_MARKER))?;
+        f.write_all(&bytes)?;
+        f.sync_all()
+    })();
+    if init.is_err() {
+        let _ = fs::remove_dir_all(&temp);
+        return Err("update-stage");
+    }
+    // `fs::rename` on directories never overwrites an existing target directory on Windows.
+    match fs::rename(&temp, &stage) {
+        Ok(()) => Ok(stage),
+        Err(_) => {
+            let _ = fs::remove_dir_all(&temp);
+            if is_owned_stage_dir(&stage, &name, Some(revision)) {
+                Ok(stage)
+            } else if exists(&stage).unwrap_or(false) {
+                Err("update-stage-exists")
+            } else {
+                Err("update-stage")
+            }
+        }
+    }
+}
+
 fn stage_name(name: &str) -> bool {
+    if let Some(revision) = name.strip_prefix("staged-") {
+        return crate::update_channel::revision(revision);
+    }
     name.strip_prefix("pending-")
         .and_then(|suffix| suffix.split_once('-'))
         .is_some_and(|(pid, stamp)| {
@@ -391,6 +518,54 @@ fn durable_rename(from: &Path, to: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Atomically rename an already-open write/delete-locked file handle (`FILE_SHARE_READ` + `DELETE`)
+/// onto `to` via `SetFileInformationByHandle(FileRenameInfo)`, eliminating any TOCTOU window
+/// between verification and replacement.
+pub fn rename_open_file(file: &fs::File, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
+    };
+    let abs = if to.is_absolute() {
+        to.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(to)
+    };
+    let utf16: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let name_bytes = utf16
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::other("rename-path-too-long"))?;
+    let header_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = header_offset + (utf16.len() + 1) * 2;
+    let mut storage = vec![0u64; total_bytes.div_ceil(8)];
+    unsafe {
+        let info = storage.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        (*info).Anonymous = FILE_RENAME_INFO_0 { ReplaceIfExists: 1 };
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = name_bytes;
+        let dst = (storage.as_mut_ptr() as *mut u8).add(header_offset) as *mut u16;
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+        if SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileRenameInfo,
+            storage.as_ptr().cast(),
+            total_bytes as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn durable_rename_locked(file: Option<&fs::File>, from: &Path, to: &Path) -> io::Result<()> {
+    match file {
+        Some(locked) => rename_open_file(locked, to),
+        None => durable_rename(from, to),
+    }
 }
 
 fn save_journal(directory: &Path, journal: &Journal) -> Result<()> {
@@ -485,8 +660,33 @@ fn resolve(directory: &Path, journal: &Journal) -> Result<()> {
                             remove_file(&cache)?;
                         }
                     }
+                } else if journal.committed
+                    && journal
+                        .files
+                        .iter()
+                        .any(|entry| entry.target == "package.fuz")
+                    && !journal
+                        .files
+                        .iter()
+                        .any(|entry| entry.target == "package.blockmap")
+                {
+                    // New archive committed without a verified matching blockmap: remove any stale
+                    // old blockmap so future delta updates never pair mismatched archive+map.
+                    let stale_map = directory.join("package.blockmap");
+                    if exists(&stale_map)? {
+                        crate::local_setup::regular(&stale_map).map_err(io::Error::other)?;
+                        remove_file(&stale_map)?;
+                    }
                 }
-                fs::remove_dir_all(&path)?;
+                // Preserve persistent `staged-<rev>` directories on rollback so the user can retry
+                // installing without re-downloading; on commit, verify ownership marker before deleting.
+                if stage.starts_with("staged-") {
+                    if journal.committed && is_owned_stage_dir(&path, stage, None) {
+                        fs::remove_dir_all(&path)?;
+                    }
+                } else {
+                    fs::remove_dir_all(&path)?;
+                }
             }
             Ok(())
         })();
@@ -496,18 +696,92 @@ fn resolve(directory: &Path, journal: &Journal) -> Result<()> {
         .map_err(|e| recovery_failure(code, format!("{JOURNAL}: {e}")))
 }
 
-fn stage_copy(from: &Path, to: &Path) -> io::Result<()> {
+/// Copy `from` into a newly created `to` opened with `FILE_SHARE_READ` + `DELETE` access (denying
+/// external writers and deleters), hashing every written byte when `expected` is provided, and
+/// returning the STILL-OPEN locked `File` handle so callers can atomically rename via handle.
+fn stage_copy_verified(
+    from: &Path,
+    to: &Path,
+    expected: Option<&(u64, Vec<u8>)>,
+) -> io::Result<fs::File> {
+    use std::io::Read;
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE},
+        Storage::FileSystem::{DELETE, FILE_SHARE_READ},
+    };
     let mut source = fs::File::open(from)?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(to)?;
-    io::copy(&mut source, &mut file)?;
-    file.sync_all()
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .create_new(true)
+        .open(to)?;
+    let mut writer = io::BufWriter::with_capacity(262_144, &mut file);
+    if let Some((expected_size, expected_sha256)) = expected {
+        let mut hasher =
+            crate::update_io::StreamingHasher::new(false).map_err(|e| io::Error::other(e))?;
+        let mut buf = vec![0u8; 262_144];
+        let mut total = 0u64;
+        loop {
+            let n = source.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]).map_err(|e| io::Error::other(e))?;
+            writer.write_all(&buf[..n])?;
+            total += n as u64;
+        }
+        writer.flush()?;
+        drop(writer);
+        file.sync_all()?;
+        let digest = hasher.finish().map_err(|e| io::Error::other(e))?;
+        if total != *expected_size || digest != *expected_sha256 {
+            drop(file);
+            let _ = remove_file(to);
+            return Err(io::Error::other("update-file-hash"));
+        }
+        return Ok(file);
+    }
+    io::copy(&mut source, &mut writer)?;
+    writer.flush()?;
+    drop(writer);
+    file.sync_all()?;
+    Ok(file)
+}
+
+fn verify_file_matches(path: &Path, expected: &(u64, Vec<u8>)) -> Result<bool> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|_| "update-compare-file")?;
+    let mut hasher = crate::update_io::StreamingHasher::new(false)?;
+    let mut buf = vec![0u8; 262_144];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|_| "update-compare-file")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok(total == expected.0 && hasher.finish()? == expected.1)
 }
 
 fn replace_with(
     directory: &Path,
     payload: &Path,
     stage: Option<&str>,
-    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+    rename: impl Fn(Option<&fs::File>, &Path, &Path) -> io::Result<()>,
+) -> Result<Journal> {
+    replace_with_verified(directory, payload, stage, None, rename)
+}
+
+fn replace_with_verified(
+    directory: &Path,
+    payload: &Path,
+    stage: Option<&str>,
+    expected: Option<&std::collections::BTreeMap<String, (u64, Vec<u8>)>>,
+    rename: impl Fn(Option<&fs::File>, &Path, &Path) -> io::Result<()>,
 ) -> Result<Journal> {
     if recovery_pending(directory) {
         return Err("update-recovery-required");
@@ -526,6 +800,17 @@ fn replace_with(
     let mut files = Vec::new();
     collect(payload, payload, &mut files)?;
     files.sort_by_key(|p| p == Path::new("build.json"));
+    if let Some(inv) = expected {
+        if files.len() != inv.len() {
+            return Err("update-file-hash");
+        }
+        for relative in &files {
+            let logical = relative.to_string_lossy().replace('\\', "/");
+            if !inv.contains_key(&logical) {
+                return Err("install-entry");
+            }
+        }
+    }
 
     let mut journal = Journal {
         committed: false,
@@ -555,7 +840,16 @@ fn replace_with(
             return Err("install-entry");
         }
         let target = directory.join(name);
-        if !same_contents(&payload.join(&relative), &target)? {
+        let unchanged = same_contents(&payload.join(&relative), &target)?;
+        if unchanged {
+            // Even when skipping replacement of an unchanged file, verify the target matches the
+            // trusted inventory so a tampered payload+target pair cannot bypass verification.
+            if let Some(exp) = expected.and_then(|inv| inv.get(&logical)) {
+                if !verify_file_matches(&target, exp)? {
+                    return Err("update-file-hash");
+                }
+            }
+        } else {
             crate::update_progress::file_started(&relative);
             let had_target = preflight_target(&target)?;
             journal.files.push(Replacement {
@@ -569,6 +863,8 @@ fn replace_with(
 
     save_journal(directory, &journal)?;
     crate::update_progress::begin_files(changed.len());
+    let mut hash_failed = false;
+    let mut staged_handles: Vec<fs::File> = Vec::with_capacity(changed.len());
     let swap_result = (|| -> io::Result<()> {
         for (entry, relative) in journal
             .files
@@ -578,33 +874,58 @@ fn replace_with(
         {
             crate::update_progress::file_started(relative);
             let target = directory.join(&entry.target);
-            stage_copy(&payload.join(relative), &with_suffix(&target, ".fuze-new"))?;
+            let logical = relative.to_string_lossy().replace('\\', "/");
+            let exp = expected.and_then(|inv| inv.get(&logical));
+            match stage_copy_verified(
+                &payload.join(relative),
+                &with_suffix(&target, ".fuze-new"),
+                exp,
+            ) {
+                Ok(locked) => staged_handles.push(locked),
+                Err(err) => {
+                    if err.to_string() == "update-file-hash" {
+                        hash_failed = true;
+                    }
+                    return Err(err);
+                }
+            }
             if let Some(backup) = &entry.backup {
                 let temp = with_suffix(&target, ".fuze-bak.tmp");
-                stage_copy(&target, &temp)?;
-                durable_rename(&temp, &directory.join(backup))?;
+                let backup_file = stage_copy_verified(&target, &temp, None)?;
+                rename_open_file(&backup_file, &directory.join(backup))?;
             }
         }
         for entry in journal.files.iter().filter(|entry| !entry.staged) {
             let backup = entry.backup.as_ref().unwrap();
-            rename(&directory.join(&entry.target), &directory.join(backup))?;
+            rename(
+                None,
+                &directory.join(&entry.target),
+                &directory.join(backup),
+            )?;
         }
-        for (entry, relative) in journal
+        for ((entry, relative), locked) in journal
             .files
             .iter()
             .filter(|entry| entry.staged)
             .zip(&changed)
+            .zip(&staged_handles)
         {
             crate::update_progress::file_started(relative);
             let target = directory.join(&entry.target);
-            rename(&with_suffix(&target, ".fuze-new"), &target)?;
+            rename(Some(locked), &with_suffix(&target, ".fuze-new"), &target)?;
             crate::update_progress::file_finished(relative);
         }
         Ok(())
     })();
+    // Release locked `.fuze-new` handles before any rollback cleanup removes them.
+    drop(staged_handles);
     if swap_result.is_err() {
         resolve(directory, &journal)?;
-        return Err("update-replace-file");
+        return Err(if hash_failed {
+            "update-file-hash"
+        } else {
+            "update-replace-file"
+        });
     }
     Ok(journal)
 }
@@ -625,11 +946,17 @@ fn preflight_target(target: &Path) -> Result<bool> {
     let present = exists(target).map_err(|_| "update-replace-file")?;
     if present {
         crate::local_setup::regular(target)?;
-        OpenOptions::new()
-            .write(true)
-            .share_mode(0)
-            .open(target)
-            .map_err(|_| "update-file-in-use")?;
+        // Retry briefly so an exiting FUZE process or Windows Defender scan can release its handle.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            match OpenOptions::new().write(true).share_mode(0).open(target) {
+                Ok(_) => break,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                Err(_) => return Err("update-file-in-use"),
+            }
+        }
     }
     Ok(present)
 }
@@ -650,8 +977,8 @@ fn same_contents(source: &Path, target: &Path) -> Result<bool> {
     if old.metadata().map_err(|_| "update-compare-file")?.len() != size {
         return Ok(false);
     }
-    let mut left = [0u8; 65536];
-    let mut right = [0u8; 65536];
+    let mut left = vec![0u8; 262_144];
+    let mut right = vec![0u8; 262_144];
     let mut remaining = size;
     while remaining > 0 {
         let n = remaining.min(left.len() as u64) as usize;
@@ -693,7 +1020,7 @@ fn collect(root: &Path, directory: &Path, files: &mut Vec<std::path::PathBuf>) -
 mod tests {
     use super::*;
     fn replace(directory: &Path, payload: &Path) -> Result<()> {
-        replace_with(directory, payload, None, durable_rename)
+        replace_with(directory, payload, None, durable_rename_locked)
             .and_then(|journal| confirm_launch(directory, journal, || Ok(()), false))
     }
 
@@ -716,7 +1043,8 @@ mod tests {
         }
         for commit in [false, true] {
             bundle(&payload, "222222222222", 2);
-            let journal = replace_with(&root, &payload, Some(stage), durable_rename).unwrap();
+            let journal =
+                replace_with(&root, &payload, Some(stage), durable_rename_locked).unwrap();
             for name in caches {
                 assert_eq!(fs::read(root.join(name)).unwrap(), b"old");
             }
@@ -737,7 +1065,8 @@ mod tests {
         for name in caches {
             fs::write(payload.join(name), b"new").unwrap();
         }
-        let mut journal = replace_with(&root, &payload, Some(stage), durable_rename).unwrap();
+        let mut journal =
+            replace_with(&root, &payload, Some(stage), durable_rename_locked).unwrap();
         journal.committed = true;
         save_journal(&root, &journal).unwrap();
         fs::remove_file(payload.join("package.fuz")).unwrap();
@@ -909,7 +1238,7 @@ mod tests {
             br#"{"revision":"222222222222","sequence":2,"channel":"rust-development-preview","uiFrontend":"slint","desktopExecutable":"FUZE.exe"}"#,
         ).unwrap();
 
-        let result = replace_with(&current, &payload, None, |from, to| {
+        let result = replace_with(&current, &payload, None, |file, from, to| {
             if from.ends_with("build.json.fuze-new") {
                 assert_eq!(
                     fs::read(current.join("fuze-update.exe")).unwrap(),
@@ -920,7 +1249,7 @@ mod tests {
                 assert_eq!(fs::read(to).unwrap(), prior_build);
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }
-            fs::rename(from, to)
+            durable_rename_locked(file, from, to)
         });
 
         assert_eq!(result.map(|_| ()), Err("update-replace-file"));
@@ -945,8 +1274,9 @@ mod tests {
         let existing_stage = current.join("build.json.fuze-new");
         fs::write(&existing_stage, b"existing file").unwrap();
 
-        let unexpected_swap =
-            |_: &Path, _: &Path| -> std::io::Result<()> { panic!("swap after failed staging") };
+        let unexpected_swap = |_: Option<&fs::File>, _: &Path, _: &Path| -> std::io::Result<()> {
+            panic!("swap after failed staging")
+        };
         assert_eq!(
             replace_with(&current, &payload, None, unexpected_swap).map(|_| ()),
             Err("update-replace-file")
@@ -976,8 +1306,13 @@ mod tests {
         )
         .unwrap();
 
-        let journal =
-            replace_with(&current, &payload, Some("pending-123-456"), durable_rename).unwrap();
+        let journal = replace_with(
+            &current,
+            &payload,
+            Some("pending-123-456"),
+            durable_rename_locked,
+        )
+        .unwrap();
         let result = confirm_launch(
             &current,
             journal,
@@ -1026,7 +1361,7 @@ mod tests {
         bundle(&current, "111111111111", 1);
         bundle(&payload, "222222222222", 2);
         // Simulate process exit after the swap, before committing the health result.
-        replace_with(&current, &payload, None, durable_rename).unwrap();
+        replace_with(&current, &payload, None, durable_rename_locked).unwrap();
         let held = OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -1065,7 +1400,7 @@ mod tests {
         let payload = root.join("payload");
         bundle(&current, "111111111111", 1);
         bundle(&payload, "222222222222", 2);
-        let mut journal = replace_with(&current, &payload, None, durable_rename).unwrap();
+        let mut journal = replace_with(&current, &payload, None, durable_rename_locked).unwrap();
         journal.committed = true;
         save_journal(&current, &journal).unwrap();
         fs::remove_file(current.join("build.json.fuze-bak")).unwrap();
@@ -1127,5 +1462,107 @@ mod tests {
         assert!(cleanup_after_update(&path, u32::MAX).is_err());
         assert!(path.join("keep").exists());
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn owned_stage_refuses_preexisting_user_dir_and_verified_swap_blocks_toctou_tamper() {
+        let _state = crate::update_progress::TEST_STATE.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("fuze-stage-toctou-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let current = root.join("current");
+        bundle(&current, "111111111111", 1);
+
+        // 1. Pre-existing unowned directory with matching `staged-<rev>` name MUST NOT be claimed or modified.
+        let unowned = current.join("staged-222222222222");
+        fs::create_dir(&unowned).unwrap();
+        fs::write(unowned.join("sentinel.txt"), b"user data").unwrap();
+        assert_eq!(
+            prepare_owned_stage_dir(&current, "222222222222"),
+            Err("update-stage-exists")
+        );
+        assert!(!is_owned_stage_dir(
+            &unowned,
+            "staged-222222222222",
+            Some("222222222222")
+        ));
+        assert_eq!(
+            fs::read(unowned.join("sentinel.txt")).unwrap(),
+            b"user data"
+        );
+        fs::remove_dir_all(&unowned).unwrap();
+
+        // 2. Freshly prepared stage gets ownership marker and can be safely reused for the same revision.
+        let stage = prepare_owned_stage_dir(&current, "222222222222").unwrap();
+        assert!(is_owned_stage_dir(
+            &stage,
+            "staged-222222222222",
+            Some("222222222222")
+        ));
+        assert!(!is_owned_stage_dir(
+            &stage,
+            "staged-222222222222",
+            Some("333333333333")
+        ));
+        assert_eq!(
+            prepare_owned_stage_dir(&current, "222222222222").unwrap(),
+            stage
+        );
+
+        // 3. TOCTOU tamper between verification and replace_with_verified aborts BEFORE touching live files.
+        let payload = stage.join("version");
+        bundle(&payload, "222222222222", 2);
+        let mut expected = std::collections::BTreeMap::new();
+        for name in ["build.json", "fuze-ui-lab.exe", "fuze-update.exe"] {
+            let bytes = fs::read(payload.join(name)).unwrap();
+            let sha = crate::update_io::digest(&bytes, false).unwrap();
+            expected.insert(name.to_owned(), (bytes.len() as u64, sha));
+        }
+        // Tamper one staged binary after building the trusted inventory.
+        fs::write(payload.join("fuze-ui-lab.exe"), b"TAMPERED2222").unwrap();
+        assert_eq!(
+            replace_with_verified(
+                &current,
+                &payload,
+                Some("staged-222222222222"),
+                Some(&expected),
+                durable_rename_locked
+            )
+            .map(|_| ()),
+            Err("update-file-hash")
+        );
+        // Live installation remains 100% untouched at 111111111111.
+        assert_eq!(
+            fs::read(current.join("fuze-ui-lab.exe")).unwrap(),
+            b"111111111111"
+        );
+        assert_no_swap_files(&current);
+
+        // 4. Restore valid staged binary and verify post-copy TOCTOU lock: while `.fuze-new`
+        //    awaits handle-based atomic rename, external writes AND deletes MUST be denied.
+        fs::write(payload.join("fuze-ui-lab.exe"), b"222222222222").unwrap();
+        let checked_post_copy_lock = std::cell::Cell::new(false);
+        let journal = replace_with_verified(
+            &current,
+            &payload,
+            Some("staged-222222222222"),
+            Some(&expected),
+            |file, from, to| {
+                if from.ends_with("fuze-ui-lab.exe.fuze-new") {
+                    assert!(OpenOptions::new().write(true).open(from).is_err());
+                    assert!(fs::remove_file(from).is_err());
+                    checked_post_copy_lock.set(true);
+                }
+                durable_rename_locked(file, from, to)
+            },
+        )
+        .unwrap();
+        assert!(checked_post_copy_lock.get());
+        confirm_launch(&current, journal, || Ok(()), false).unwrap();
+        assert_eq!(
+            fs::read(current.join("fuze-ui-lab.exe")).unwrap(),
+            b"222222222222"
+        );
+        assert_no_swap_files(&current);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

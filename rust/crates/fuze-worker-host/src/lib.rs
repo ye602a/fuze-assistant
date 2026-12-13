@@ -137,6 +137,8 @@ pub mod update_progress;
 #[cfg(windows)]
 pub mod update_resume;
 #[cfg(windows)]
+mod update_ui;
+#[cfg(windows)]
 pub mod update_validation;
 #[cfg(windows)]
 pub mod window_memory;
