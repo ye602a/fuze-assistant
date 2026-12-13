@@ -383,11 +383,23 @@ pub fn required_minimum(directory: &Path) -> Option<String> {
 /// Older update/rollback bundles omitted the CRT. Carry our private runtime with them.
 /// Never replace a DLL shipped by the target bundle or change the system runtime.
 pub fn supply_app_local(directory: &Path, source: &Path) -> Result<()> {
+    supply_app_local_tracked(directory, source).map(|_| ())
+}
+
+/// Same as `supply_app_local`, returning the `(size, sha256)` hashes of ONLY the VC++ runtime DLLs
+/// freshly copied from `source` during this call (computed directly from the trusted source bytes).
+pub fn supply_app_local_tracked(
+    directory: &Path,
+    source: &Path,
+) -> Result<std::collections::BTreeMap<String, (u64, Vec<u8>)>> {
+    use std::io::{Read, Write};
     let minimum = if directory.join("build.json").exists() {
         read_contract(directory)?.map(|c| c.minimum)
     } else {
         None
     };
+    let mut supplied = std::collections::BTreeMap::new();
+    let mut buf = vec![0u8; 262_144];
     for name in DLLS {
         let from = source.join(name);
         let to = directory.join(name);
@@ -397,10 +409,29 @@ pub fn supply_app_local(directory: &Path, source: &Path) -> Result<()> {
                 // Leave the DLL absent so the bundle can use a qualifying system copy.
                 continue;
             }
-            fs::copy(from, to).map_err(|_| "runtime-copy-failed")?;
+            let mut src = fs::File::open(&from).map_err(|_| "runtime-copy-failed")?;
+            let mut dst = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&to)
+                .map_err(|_| "runtime-copy-failed")?;
+            let mut hasher = crate::update_io::StreamingHasher::new(false)?;
+            let mut total = 0u64;
+            loop {
+                let n = src.read(&mut buf).map_err(|_| "runtime-copy-failed")?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n])?;
+                dst.write_all(&buf[..n])
+                    .map_err(|_| "runtime-copy-failed")?;
+                total += n as u64;
+            }
+            dst.sync_all().map_err(|_| "runtime-copy-failed")?;
+            supplied.insert((*name).to_owned(), (total, hasher.finish()?));
         }
     }
-    Ok(())
+    Ok(supplied)
 }
 
 /// Describe a preflight error using the bundle's current files and recorded baseline.

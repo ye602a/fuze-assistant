@@ -208,9 +208,127 @@ fn run() -> Result<(), &'static str> {
     if !update_worker {
         return Err("update-arguments");
     }
-    let parent = fuze_worker_host::update_handoff::Parent::from_environment(&root)?;
+    #[derive(Clone)]
+    struct VerifiedStage {
+        revision: String,
+        sequence: u64,
+        version: Option<String>,
+        stage_dir: std::path::PathBuf,
+        files: std::collections::BTreeMap<String, (u64, Vec<u8>)>,
+    }
+    static PARENT_RELEASED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static ACTIVE_PARENT: std::sync::Mutex<Option<fuze_worker_host::update_handoff::Parent>> =
+        std::sync::Mutex::new(None);
+    static CONFIRMED_STAGE: std::sync::Mutex<Option<VerifiedStage>> = std::sync::Mutex::new(None);
+    static CONFIRMED_REVISION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    fn can_fallback_from_direct(error: &str) -> bool {
+        matches!(
+            error,
+            "update-network"
+                | "update-server-busy"
+                | "update-rate-limited"
+                | "update-forbidden"
+                | "update-unauthorized"
+                | "update-http-status"
+                | "update-range"
+                | "update-not-found"
+                | "update-redirect"
+                | "update-redirect-limit"
+                | "update-cancelled-or-timeout"
+                | "install-index"
+        )
+    }
+
+    fn hash_staged_tree(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, (u64, Vec<u8>)>,
+    ) -> Result<(), &'static str> {
+        for entry in fs::read_dir(dir).map_err(|_| "install-read")? {
+            let entry = entry.map_err(|_| "install-read")?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|_| "install-read")?;
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err("install-reparse");
+            }
+            if meta.is_dir() {
+                hash_staged_tree(root, &path, out)?;
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| "install-path")?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mut file = fs::File::open(&path).map_err(|_| "install-read")?;
+                let mut hasher = fuze_worker_host::update_io::StreamingHasher::new(false)?;
+                let mut buf = [0u8; 65536];
+                let mut total = 0u64;
+                loop {
+                    let n = std::io::Read::read(&mut file, &mut buf).map_err(|_| "install-read")?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n])?;
+                    total += n as u64;
+                }
+                out.insert(rel, (total, hasher.finish()?));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_cached_stage(
+        cached: &VerifiedStage,
+        expected_root: &std::path::Path,
+    ) -> Result<(), &'static str> {
+        let extracted = cached.stage_dir.join("version");
+        if cached.stage_dir.parent() != Some(expected_root) || !extracted.is_dir() {
+            return Err("install-read");
+        }
+        let mut actual = std::collections::BTreeMap::new();
+        hash_staged_tree(&extracted, &extracted, &mut actual)?;
+        if actual != cached.files {
+            return Err("update-file-hash");
+        }
+        let supplied =
+            install::check_bundle_fast(&extracted, Some(&cached.revision), Some(cached.sequence))?;
+        if !supplied.is_empty() {
+            return Err("install-entry");
+        }
+        Ok(())
+    }
+
+    fn release_active_parent() -> Result<(), &'static str> {
+        if PARENT_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut guard = ACTIVE_PARENT.lock().map_err(|_| "update-parent")?;
+        if let Some(parent) = guard.as_mut() {
+            fuze_worker_host::update_progress::present_for_handoff()?;
+            // If waiting times out, `parent` remains in ACTIVE_PARENT with `signaled = true`
+            // and open verified process handles so retry re-waits without re-opening the closed event.
+            parent.release_resumable()?;
+            *guard = None;
+            PARENT_RELEASED.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    if !PARENT_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+        let mut guard = ACTIVE_PARENT.lock().map_err(|_| "update-parent")?;
+        if guard.is_none() {
+            *guard = fuze_worker_host::update_handoff::Parent::from_environment(&root)?;
+        }
+    }
     let _lock = install::lock(&root)?;
     if update::recovery_pending(&root) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while install::desktop_running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
         if install::desktop_running() {
             return Err("install-close-preview-first");
         }
@@ -218,6 +336,67 @@ fn run() -> Result<(), &'static str> {
         update::recover(&root)?;
     }
     let current = install::bundled_version(&root)?;
+    let current_ver = fuze_worker_host::build_identity::package_version(&root);
+    fuze_worker_host::update_progress::set_versions(current_ver.as_deref(), None);
+
+    // Offline interactive retry path: if this updater session already downloaded & verified a
+    // release into `staged-<rev>/version`, re-verify every file against the in-memory trusted
+    // SHA-256 inventory (rejecting any missing/corrupt/extra file) and install with 0 network I/O!
+    let cached_stage = CONFIRMED_STAGE.lock().ok().and_then(|g| g.clone());
+    if let Some(cached) = cached_stage {
+        if current.sequence < cached.sequence && current.revision != cached.revision {
+            match verify_cached_stage(&cached, &root) {
+                Ok(()) => {
+                    fuze_worker_host::update_progress::set_versions(
+                        current_ver.as_deref(),
+                        cached.version.as_deref(),
+                    );
+                    fuze_worker_host::update_progress::set_staged_dir(Some(
+                        cached.stage_dir.clone(),
+                    ));
+                    fuze_worker_host::update_progress::set_staged_ready(true);
+                    fuze_worker_host::update_progress::STAGE
+                        .store(3, std::sync::atomic::Ordering::Release);
+                    release_active_parent()?;
+                    fuze_worker_host::update_progress::STAGE
+                        .store(4, std::sync::atomic::Ordering::Release);
+                    if fuze_worker_host::update_progress::cancelled() {
+                        return Err("update-cancelled");
+                    }
+                    let wait_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while install::desktop_running() && std::time::Instant::now() < wait_deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
+                    if install::desktop_running() {
+                        return Err("install-close-preview-first");
+                    }
+                    update::apply_verified(
+                        &root,
+                        &cached.stage_dir.join("version"),
+                        &cached.stage_dir,
+                        &cached.files,
+                    )?;
+                    let _ = fuze_worker_host::in_place_update::finish_update(&root);
+                    return Ok(());
+                }
+                // Transient read/lock error keeps CONFIRMED_STAGE intact so offline retry survives!
+                Err("install-read") => return Err("install-read"),
+                Err(_) => {
+                    if let Ok(mut g) = CONFIRMED_STAGE.lock() {
+                        *g = None;
+                    }
+                    fuze_worker_host::update_progress::set_staged_ready(false);
+                }
+            }
+        } else {
+            if let Ok(mut g) = CONFIRMED_STAGE.lock() {
+                *g = None;
+            }
+            fuze_worker_host::update_progress::set_staged_ready(false);
+        }
+    }
+
     let session = if action == "--update-directory-private" {
         match Session::private() {
             Ok(session) => session,
@@ -232,12 +411,29 @@ fn run() -> Result<(), &'static str> {
     };
     fuze_worker_host::update_progress::STAGE.store(1, std::sync::atomic::Ordering::Release);
     let release = session.check(&fuze_worker_host::update_progress::cancelled)?;
-    if std::env::var("FUZE_UPDATE_REVISION")
+    // Pin confirmed release identity across both initial handoff (when FUZE_UPDATE_REVISION is set)
+    // and in-session retries so a moving remote channel cannot silently swap the approved build.
+    let pinned_rev = CONFIRMED_REVISION
+        .lock()
         .ok()
-        .is_some_and(|v| v != release.manifest.revision)
+        .and_then(|g| g.clone())
+        .or_else(|| std::env::var("FUZE_UPDATE_REVISION").ok());
+    if pinned_rev
+        .as_deref()
+        .is_some_and(|expected| expected != release.manifest.revision)
     {
+        // In standalone interactive mode, clear the stale session pin so retrying re-prompts for the new release.
+        if !confirmed {
+            if let Ok(mut g) = CONFIRMED_REVISION.lock() {
+                *g = None;
+            }
+        }
         return Err("update-release-changed");
     }
+    fuze_worker_host::update_progress::set_versions(
+        current_ver.as_deref(),
+        release.version.as_deref(),
+    );
     if current.sequence >= release.manifest.sequence
         || current.revision == release.manifest.revision
     {
@@ -251,44 +447,74 @@ fn run() -> Result<(), &'static str> {
                     release
                         .version
                         .clone()
-                        .unwrap_or_else(|| "版本号未提供".into()),
+                        .unwrap_or_else(|| fuze_worker_host::i18n::text("版本号未提供").to_owned()),
                     (release.manifest.size / 1024 / 1024).to_string(),
                 ],
             ),
             true,
         )
     {
+        fuze_worker_host::update_progress::CANCEL.store(true, std::sync::atomic::Ordering::Release);
         return Err("update-cancelled");
     }
-    let stage = root.join(format!(
-        "pending-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| "install-clock")?
-            .as_nanos()
-    ));
-    if stage.exists() {
-        return Err("update-stage-exists");
+    if let Ok(mut g) = CONFIRMED_REVISION.lock() {
+        *g = Some(release.manifest.revision.clone());
     }
-    install::safe_dir(&stage)?;
+    // Persistent per-revision staging directory: uses `create_dir` + `create_new` ownership marker
+    // so an unowned pre-existing user directory with the same name is NEVER claimed or modified.
+    let stage_dir_name = format!("staged-{}", release.manifest.revision);
+    let stage = update::prepare_owned_stage_dir(&root, &release.manifest.revision)?;
+    // Clean only directories verified by our `.fuze-stage-owner` ownership marker (never user dirs).
+    if !update::recovery_pending(&root) {
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name != stage_dir_name && update::is_owned_stage_dir(&entry.path(), &name, None)
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+    fuze_worker_host::update_progress::set_staged_dir(Some(stage.clone()));
+    let extracted = stage.join("version");
+
     let result = (|| {
-        // One budget spans map, delta and fallback, rather than restarting per phase.
+        // Distinguish real user cancellation from the 600-second transfer deadline so timeouts
+        // preserve the retryable error UI instead of silently closing as user-cancelled.
         let started = std::time::Instant::now();
-        let cancelled = || {
-            fuze_worker_host::update_progress::cancelled()
-                || started.elapsed() > std::time::Duration::from_secs(600)
+        let timed_out = || started.elapsed() > std::time::Duration::from_secs(600);
+        let cancelled = || fuze_worker_host::update_progress::cancelled() || timed_out();
+        let classify_cancel = |err: &'static str| {
+            if err == "update-cancelled"
+                && !fuze_worker_host::update_progress::cancelled()
+                && timed_out()
+            {
+                "update-cancelled-or-timeout"
+            } else {
+                err
+            }
         };
         fuze_worker_host::update_progress::reset_transfer();
-        let extracted = stage.join("version");
         let destination = stage.join("package.fuz");
+        let _ = fs::remove_file(&destination);
         fuze_worker_host::update_progress::STAGE.store(2, std::sync::atomic::Ordering::Release);
-        let archive_map = if session.direct_file_update(&release, &root, &extracted, &cancelled)? {
+        let direct_inventory =
+            match session.direct_file_update(&release, &root, &extracted, &cancelled) {
+                Ok(Some(inv)) => Some(inv),
+                Ok(None) => None,
+                Err("update-cancelled") => return Err(classify_cancel("update-cancelled")),
+                // Only fall back to L2/L3 on transport/CDN/companion errors; never swallow local
+                // disk write, permission, reparse, or hash-verification failures.
+                Err(error) if !cancelled() && can_fallback_from_direct(error) => None,
+                Err(error) => return Err(classify_cancel(error)),
+            };
+        let archive_bundle = if direct_inventory.is_some() {
             if root.join("download.resume").exists() {
                 if let Ok(mut cache) =
                     fuze_worker_host::update_resume::Cache::open(&root, &release.manifest)
                 {
-                    cache.clear()?;
+                    let _ = cache.clear();
                 }
             }
             None
@@ -300,30 +526,33 @@ fn run() -> Result<(), &'static str> {
                 .as_deref()
                 .map(|map| (baseline_archive.as_path(), map))
                 .filter(|(p, _)| p.is_file());
-            // Blockmaps are optional optimization; failed/missing maps cause one full download.
-            let map = session
+            // Fetch optional blockmap and IMMEDIATELY verify its SHA-256 against the official manifest
+            // so a corrupt/unverified mirror blockmap is NEVER used or persisted to `package.blockmap`.
+            let expected_map_hash =
+                update_channel::decode_hex(&release.manifest.blockmap_sha256, 32)?;
+            let raw_map = session
                 .bytes(&release.map, 8 * 1024 * 1024, &cancelled)
                 .or_else(|e| {
                     if matches!(
                         e,
-                        "update-cancelled-or-timeout"
-                            | "update-access-or-release"
-                            | "update-unauthorized"
-                            | "update-forbidden"
-                            | "update-proxy-auth"
-                            | "update-rate-limited"
-                            | "update-redirect-policy"
-                            | "update-redirect-limit"
-                            | "private-url"
-                            | "update-auth-policy"
-                    ) {
-                        Err(e)
+                        "update-cancelled" | "update-proxy-auth" | "update-auth-policy"
+                    ) || cancelled()
+                    {
+                        Err(classify_cancel(e))
                     } else {
                         Ok(Vec::new())
                     }
                 })?;
+            let map = if !raw_map.is_empty()
+                && fuze_worker_host::update_io::digest(&raw_map, false).ok()
+                    == Some(expected_map_hash)
+            {
+                raw_map
+            } else {
+                Vec::new()
+            };
             let resume = std::cell::RefCell::new(None);
-            let transfer_result = update_channel::fetch_observed(
+            let transfer_result = update_channel::fetch_observed_locked(
                 &release.manifest,
                 &destination,
                 old,
@@ -360,58 +589,127 @@ fn run() -> Result<(), &'static str> {
                 },
                 &cancelled,
                 &fuze_worker_host::update_progress::transfer_event,
-            );
-            if transfer_result.is_ok() || transfer_result == Err("update-final-hash") {
+            )
+            .map_err(classify_cancel);
+            if transfer_result.is_ok()
+                || transfer_result.as_ref().err() == Some(&"update-final-hash")
+            {
                 let mut cached = resume.borrow_mut();
-                // A later successful delta should also release an older full-download prefix.
                 if cached.is_none() && root.join("download.resume").exists() {
                     *cached =
                         fuze_worker_host::update_resume::Cache::open(&root, &release.manifest).ok();
                 }
                 if let Some(cache) = cached.as_mut() {
-                    cache.clear()?;
+                    let _ = cache.clear();
                 }
             }
-            transfer_result?;
-            Some(map)
+            let (_, locked_archive) = transfer_result?;
+            Some((map, locked_archive))
         };
         fuze_worker_host::update_progress::STAGE.store(3, std::sync::atomic::Ordering::Release);
-        if archive_map.is_some() {
-            install::unpack(&destination, &extracted, &release.manifest.revision)?;
-        }
-        install::check_bundle(&extracted)?;
-        if fuze_worker_host::update_progress::cancelled() {
-            return Err("update-cancelled");
-        }
-        if let Some(map) = archive_map {
-            fs::rename(destination, extracted.join("package.fuz")).map_err(|_| "install-cache")?;
+        // Build the trusted expected inventory purely from verified sources:
+        // - L1 direct path: official `.files.json` FileIndex
+        // - L2/L3 archive path: computed directly from the write/delete-locked, SHA-512-verified
+        //   archive handle during `unpack_from_file` (plus locked `package.fuz` + verified `map`).
+        let mut expected_inventory = if let Some((map, mut locked_archive)) = archive_bundle {
+            use std::io::{Read, Seek, SeekFrom};
+            if extracted.exists() {
+                fs::remove_dir_all(&extracted).map_err(|_| "install-write")?;
+            }
+            let mut inv = install::unpack_from_file(
+                &mut locked_archive,
+                &extracted,
+                &release.manifest.revision,
+            )?;
+            // Compute SHA-256 of `package.fuz` directly from the STILL-LOCKED SHA-512-verified handle,
+            // then atomically move that handle into `extracted/package.fuz`.
+            locked_archive
+                .seek(SeekFrom::Start(0))
+                .map_err(|_| "install-cache")?;
+            let mut hasher = fuze_worker_host::update_io::StreamingHasher::new(false)?;
+            let mut buf = vec![0u8; 262_144];
+            let mut total = 0u64;
+            loop {
+                let n = locked_archive.read(&mut buf).map_err(|_| "install-cache")?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n])?;
+                total += n as u64;
+            }
+            let pkg_sha = hasher.finish()?;
+            if total != release.manifest.size {
+                return Err("update-size");
+            }
+            let _ = fs::remove_file(extracted.join("package.fuz"));
+            update::rename_open_file(&locked_archive, &extracted.join("package.fuz"))
+                .map_err(|_| "install-cache")?;
+            drop(locked_archive);
+            inv.insert("package.fuz".to_owned(), (total, pkg_sha));
             if !map.is_empty() {
+                let map_sha = fuze_worker_host::update_io::digest(&map, false)?;
                 let mut f = fs::File::create(extracted.join("package.blockmap"))
                     .map_err(|_| "install-cache")?;
                 f.write_all(&map).map_err(|_| "install-cache")?;
+                f.sync_all().map_err(|_| "install-cache")?;
+                inv.insert("package.blockmap".to_owned(), (map.len() as u64, map_sha));
+            }
+            inv
+        } else {
+            direct_inventory.unwrap()
+        };
+        let supplied_runtime = install::check_bundle_fast(
+            &extracted,
+            Some(&release.manifest.revision),
+            Some(release.manifest.sequence),
+        )?;
+        for (name, hash) in supplied_runtime {
+            expected_inventory.entry(name).or_insert(hash);
+        }
+        if fuze_worker_host::update_progress::cancelled() {
+            return Err("update-cancelled");
+        }
+        // Cross-check EVERY file currently in `extracted` against `expected_inventory` (both L1
+        // and L2/L3, plus only VC++ DLLs freshly supplied from the trusted runtime source) with
+        // ZERO filename exemptions.
+        let mut verified_files = std::collections::BTreeMap::new();
+        hash_staged_tree(&extracted, &extracted, &mut verified_files)?;
+        for (path, expected) in &expected_inventory {
+            if verified_files.get(path) != Some(expected) {
+                return Err("update-file-hash");
             }
         }
-        if let Some(parent) = parent {
-            fuze_worker_host::update_progress::present_for_handoff()?;
-            parent.release()?;
+        for path in verified_files.keys() {
+            if !expected_inventory.contains_key(path) {
+                return Err("install-entry");
+            }
         }
+        let verified_for_apply = verified_files.clone();
+        if let Ok(mut slot) = CONFIRMED_STAGE.lock() {
+            *slot = Some(VerifiedStage {
+                revision: release.manifest.revision.clone(),
+                sequence: release.manifest.sequence,
+                version: release.version.clone(),
+                stage_dir: stage.clone(),
+                files: verified_files,
+            });
+        }
+        fuze_worker_host::update_progress::set_staged_ready(true);
+        release_active_parent()?;
         fuze_worker_host::update_progress::STAGE.store(4, std::sync::atomic::Ordering::Release);
         if fuze_worker_host::update_progress::cancelled() {
             return Err("update-cancelled");
         }
+        // Gracefully wait briefly for Windows to release the single-instance mutex after parent exit.
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while install::desktop_running() && std::time::Instant::now() < wait_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
         if install::desktop_running() {
             return Err("install-close-preview-first");
         }
-        update::apply(&root, &extracted, &stage)
+        update::apply_verified(&root, &extracted, &stage, &verified_for_apply)
     })();
-    // Before a transaction starts, the stage belongs to this invocation. Once journaled,
-    // recovery owns it until the update has been committed or rolled back.
-    if !update::recovery_pending(&root)
-        && fs::canonicalize(&stage).ok().as_ref() == Some(&stage)
-        && stage.parent() == Some(root.as_path())
-    {
-        let _ = fs::remove_dir_all(&stage);
-    }
     result?;
     // Cleanup is secondary to a successful restart; never hide startup errors in a child.
     let _ = fuze_worker_host::in_place_update::finish_update(&root);

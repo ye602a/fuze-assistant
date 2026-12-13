@@ -1591,6 +1591,7 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.61.3",
+ "windows-numerics",
  "windows-sys 0.59.0",
 ]
 

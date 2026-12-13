@@ -222,17 +222,21 @@ pub fn dock_rect_for_client(
     }
 }
 
-/// Inspect the live League Client (`RCLIENT`) window geometry and foreground eligibility.
-pub unsafe fn active_client_viewport() -> Option<ClientViewport> {
-    let hwnd = FindWindowW(w!("RCLIENT"), w!("League of Legends"))
-        .ok()
-        .filter(|h| !h.0.is_null())
-        .or_else(|| FindWindowW(w!("RCLIENT"), None).ok())?;
+/// Validate a candidate `RCLIENT` HWND and compute its screen-space 16:9 client rect.
+unsafe fn valid_rclient_rect(hwnd: HWND) -> Option<RECT> {
     if hwnd.0.is_null()
         || !IsWindow(Some(hwnd)).as_bool()
         || !IsWindowVisible(hwnd).as_bool()
         || IsIconic(hwnd).as_bool()
     {
+        return None;
+    }
+    let mut class = [0u16; 32];
+    let len = GetClassNameW(hwnd, &mut class) as usize;
+    let rclient = [
+        'R' as u16, 'C' as u16, 'L' as u16, 'I' as u16, 'E' as u16, 'N' as u16, 'T' as u16,
+    ];
+    if len != rclient.len() || class[..len] != rclient {
         return None;
     }
     let mut client = RECT::default();
@@ -255,12 +259,44 @@ pub unsafe fn active_client_viewport() -> Option<ClientViewport> {
     if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
         return None;
     }
-    let rect = RECT {
+    Some(RECT {
         left: tl.x,
         top: tl.y,
         right: br.x,
         bottom: br.y,
-    };
+    })
+}
+
+/// Inspect the live League Client (`RCLIENT`) window geometry and foreground eligibility.
+/// Enumerates all top-level windows so hidden/helper `RCLIENT` windows (common on WeGame/Tencent
+/// clients) never shadow the visible 16:9 LeagueClientUx window.
+pub unsafe fn active_client_viewport() -> Option<ClientViewport> {
+    struct Search {
+        best: Option<(HWND, RECT, bool, i64)>,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let search = &mut *(lparam.0 as *mut Search);
+        if let Some(rect) = valid_rclient_rect(hwnd) {
+            let mut title_buf = [0u16; 64];
+            let tlen = GetWindowTextW(hwnd, &mut title_buf) as usize;
+            let title = String::from_utf16_lossy(&title_buf[..tlen]);
+            let preferred = title.eq_ignore_ascii_case("League of Legends") || title == "英雄联盟";
+            let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
+            let replace = match search.best {
+                None => true,
+                Some((_, _, prev_pref, prev_area)) => {
+                    (preferred && !prev_pref) || (preferred == prev_pref && area > prev_area)
+                }
+            };
+            if replace {
+                search.best = Some((hwnd, rect, preferred, area));
+            }
+        }
+        windows::core::BOOL(1)
+    }
+    let mut search = Search { best: None };
+    let _ = EnumWindows(Some(enum_cb), LPARAM(&mut search as *mut Search as isize));
+    let (hwnd, rect, _, _) = search.best?;
     let fg = GetForegroundWindow();
     let foreground_ok = if fg == hwnd {
         true
@@ -1990,8 +2026,8 @@ impl ChampCrownOverlay {
                     return Err(e.into());
                 }
             };
-            let _ = SetWindowDisplayAffinity(canvas_hwnd, WDA_EXCLUDEFROMCAPTURE);
-            let _ = SetWindowDisplayAffinity(ear_hwnd, WDA_EXCLUDEFROMCAPTURE);
+            // Champ Select uses LCU data only (never screen capture), so keep the overlay
+            // visible to user screenshots / OBS instead of setting WDA_EXCLUDEFROMCAPTURE.
             state.canvas_hwnd = canvas_hwnd;
             state.ear_hwnd = ear_hwnd;
             let _ = SetTimer(Some(canvas_hwnd), TRACK_TIMER, 80, None);

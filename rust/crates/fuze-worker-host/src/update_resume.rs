@@ -61,20 +61,25 @@ impl Cache {
         header[8..12].copy_from_slice(&(identity.len() as u32).to_le_bytes());
         header[12..12 + identity.len()].copy_from_slice(&identity);
         if !fresh {
-            let mut saved = [0u8; HEADER as usize];
-            file.read_exact(&mut saved)
-                .map_err(|_| "update-resume-header")?;
-            let len = u32::from_le_bytes(saved[8..12].try_into().unwrap()) as usize;
-            if &saved[..8] != MAGIC || len > HEADER as usize - 12 {
+            let mut magic = [0u8; 8];
+            if file.read_exact(&mut magic).is_err() || &magic != MAGIC {
                 return Err("update-resume-header");
             }
-            let old: Manifest =
-                serde_json::from_slice(&saved[12..12 + len]).map_err(|_| "update-resume-header")?;
-            old.validate().map_err(|_| "update-resume-header")?;
-            if metadata.len() < HEADER || metadata.len() > HEADER + old.size {
-                return Err("update-resume-size");
-            }
-            if saved == header {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|_| "update-resume-open")?;
+            let mut saved = [0u8; HEADER as usize];
+            let valid_saved = file.read_exact(&mut saved).is_ok() && {
+                let len = u32::from_le_bytes(saved[8..12].try_into().unwrap()) as usize;
+                len <= HEADER as usize - 12
+                    && serde_json::from_slice::<Manifest>(&saved[12..12 + len])
+                        .ok()
+                        .is_some_and(|old| {
+                            old.validate().is_ok()
+                                && metadata.len() >= HEADER
+                                && metadata.len() <= HEADER + old.size
+                        })
+            };
+            if valid_saved && saved == header {
                 return Ok(Self {
                     file,
                     size: manifest.size,
@@ -135,7 +140,7 @@ impl Cache {
             .map_err(|_| "update-resume-write")?;
         reused(prefix);
         let mut result = fetch(prefix, &mut self.file);
-        if prefix > 0 && result == Err("update-http-status") && !cancel() {
+        if prefix > 0 && matches!(result, Err("update-http-status" | "update-range")) && !cancel() {
             self.clear()?;
             self.file
                 .seek(SeekFrom::Start(HEADER))

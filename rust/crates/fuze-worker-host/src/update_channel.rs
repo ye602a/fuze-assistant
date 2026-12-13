@@ -20,67 +20,198 @@ pub const PUBLIC_DOWNLOAD: &str =
 pub struct Session {
     secret: Option<Secret>,
 }
-// A route belongs to a single archive. Serialize only discovery/refresh, never
-// requests using a known route. Arc identity distinguishes concurrent expiry
-// responses even when GitHub issues the same URL twice.
-struct ArchiveRoute<'a> {
-    original: &'a str,
-    resolved: Mutex<Option<Result<Arc<str>>>>,
+// A route belongs to a single archive across official + optional public mirror endpoints.
+// Serialize only discovery/failover, never requests using a healthy resolved route.
+// Arc identity distinguishes concurrent expiry/failover events.
+struct ArchiveRoute {
+    candidates: Vec<(String, String)>,
+    state: Mutex<RouteState>,
 }
-impl<'a> ArchiveRoute<'a> {
-    fn new(original: &'a str) -> Self {
+struct RouteState {
+    index: usize,
+    resolved: Option<Result<Arc<str>>>,
+    first_origin_recoverable: Option<&'static str>,
+}
+impl ArchiveRoute {
+    fn new(original: &str, public: bool) -> Self {
+        let candidates = if public {
+            private_update::public_route_urls(original)
+        } else {
+            vec![("GitHub 通道".to_owned(), original.to_owned())]
+        };
+        Self::from_candidates(candidates)
+    }
+    fn from_candidates(candidates: Vec<(String, String)>) -> Self {
         Self {
-            original,
-            resolved: Mutex::new(None),
+            candidates,
+            state: Mutex::new(RouteState {
+                index: 0,
+                resolved: None,
+                first_origin_recoverable: None,
+            }),
         }
     }
-    fn fetch<T>(&self, request: impl Fn(&str, &dyn Fn(&str)) -> Result<(String, T)>) -> Result<T> {
-        let mut route = self.resolved.lock().map_err(|_| "update-download-worker")?;
-        if let Some(cached) = route.clone().transpose()? {
-            drop(route);
-            match request(&cached, &|_| {}) {
-                Ok((_, value)) => return Ok(value),
-                Err("update-forbidden" | "update-unauthorized" | "update-http-status")
-                    if &*cached != self.original => {}
-                Err(error) => return Err(error),
+    fn should_failover(error: &str, is_mirror: bool) -> bool {
+        (is_mirror && error == "update-not-found")
+            || matches!(
+                error,
+                "update-network"
+                    | "update-cancelled-or-timeout"
+                    | "update-rate-limited"
+                    | "update-server-busy"
+                    | "update-forbidden"
+                    | "update-unauthorized"
+                    | "update-http-status"
+                    | "update-range"
+                    | "update-redirect"
+                    | "update-redirect-policy"
+                    | "update-redirect-limit"
+                    | "private-url"
+            )
+    }
+    fn fetch<T>(
+        &self,
+        cancel: &dyn Fn() -> bool,
+        request: impl Fn(&str, &dyn Fn(&str)) -> Result<(String, T)>,
+    ) -> Result<T> {
+        let mut refreshes = 0u8;
+        loop {
+            if cancel() {
+                return Err("update-cancelled");
             }
-            route = self.resolved.lock().map_err(|_| "update-download-worker")?;
-            if let Some(new) = route
-                .clone()
-                .transpose()?
-                .filter(|new| !Arc::ptr_eq(&cached, new))
-            {
-                drop(route);
-                return request(&new, &|_| {}).map(|(_, value)| value);
-            }
-            *route = None;
-        }
-        // WinHTTP validates the redirect, 206 and Content-Range before the
-        // first body write. Release waiting workers at that point, even if
-        // the rest of this first response is slow.
-        let discovery = Cell::new(Some(route));
-        let publish = |target: &str| {
-            if let Some(mut guard) = discovery.take() {
-                *guard = Some(Ok(target.into()));
-            }
-        };
-        match request(self.original, &publish) {
-            Ok((target, value)) => {
-                publish(&target);
-                Ok(value)
-            }
-            Err(error) => {
-                // A terminal rejection from the original route is shared
-                // with outstanding workers, including a server ignoring Range.
-                if matches!(
-                    error,
-                    "update-forbidden" | "update-unauthorized" | "update-http-status"
-                ) {
-                    if let Some(mut guard) = discovery.take() {
-                        *guard = Some(Err(error));
+            let mut guard = self.state.lock().map_err(|_| "update-download-worker")?;
+            let active_index = guard.index;
+            let (label, origin) = self.candidates[active_index].clone();
+            if let Some(cached) = guard.resolved.clone().transpose()? {
+                drop(guard);
+                match request(&cached, &|_| {}) {
+                    Ok((_, value)) => return Ok(value),
+                    Err(error) if !cancel() && Self::should_failover(error, active_index > 0) => {
+                        guard = self.state.lock().map_err(|_| "update-download-worker")?;
+                        if active_index == 0 && guard.first_origin_recoverable.is_none() {
+                            guard.first_origin_recoverable = Some(error);
+                        }
+                        if guard.index != active_index {
+                            drop(guard);
+                            continue;
+                        }
+                        if guard
+                            .resolved
+                            .clone()
+                            .transpose()?
+                            .is_some_and(|new| !Arc::ptr_eq(&cached, &new))
+                            && refreshes < 4
+                        {
+                            // Another thread refreshed this route's CDN URL; re-enter the unified loop
+                            // so if the refreshed URL also fails, failover still advances to mirrors.
+                            refreshes += 1;
+                            drop(guard);
+                            continue;
+                        }
+                        // First try refreshing this route's redirect once if it was a cached CDN URL;
+                        // if it fails again or was already the origin, advance to the next mirror.
+                        if &*cached != origin.as_str()
+                            && refreshes < 4
+                            && matches!(
+                                error,
+                                "update-forbidden" | "update-unauthorized" | "update-http-status"
+                            )
+                        {
+                            refreshes += 1;
+                            guard.resolved = None;
+                        } else if guard.index + 1 < self.candidates.len() {
+                            guard.index += 1;
+                            guard.resolved = None;
+                            refreshes = 0;
+                            crate::update_progress::set_route(&self.candidates[guard.index].0);
+                            drop(guard);
+                            continue;
+                        } else {
+                            let preserved = guard.first_origin_recoverable;
+                            return Err(if active_index > 0 && error == "update-not-found" {
+                                preserved.unwrap_or(error)
+                            } else {
+                                error
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let preserved = self
+                            .state
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.first_origin_recoverable);
+                        return Err(if active_index > 0 && error == "update-not-found" {
+                            preserved.unwrap_or(error)
+                        } else {
+                            error
+                        });
                     }
                 }
-                Err(error)
+            }
+            crate::update_progress::set_route(&label);
+            // WinHTTP validates the redirect, 206 and Content-Range before the
+            // first body write. Release waiting workers at that point, even if
+            // the rest of this first response is slow.
+            let discovery = Cell::new(Some(guard));
+            let publish = |target: &str| {
+                if let Some(mut g) = discovery.take() {
+                    g.resolved = Some(Ok(target.into()));
+                }
+            };
+            match request(&origin, &publish) {
+                Ok((target, value)) => {
+                    publish(&target);
+                    return Ok(value);
+                }
+                Err(error) => {
+                    let mut preserved = None;
+                    if !cancel() && Self::should_failover(error, active_index > 0) {
+                        let mut g = match discovery.take() {
+                            Some(g) => g,
+                            None => self.state.lock().map_err(|_| "update-download-worker")?,
+                        };
+                        if active_index == 0 && g.first_origin_recoverable.is_none() {
+                            g.first_origin_recoverable = Some(error);
+                        }
+                        preserved = g.first_origin_recoverable;
+                        // If another concurrent worker already rotated to a newer route,
+                        // retry on the new active route instead of aborting the pool.
+                        if g.index != active_index {
+                            drop(g);
+                            continue;
+                        }
+                        if g.index + 1 < self.candidates.len() {
+                            g.index += 1;
+                            g.resolved = None;
+                            refreshes = 0;
+                            crate::update_progress::set_route(&self.candidates[g.index].0);
+                            drop(g);
+                            continue;
+                        }
+                        if matches!(
+                            error,
+                            "update-forbidden" | "update-unauthorized" | "update-http-status"
+                        ) {
+                            g.resolved = Some(Err(error));
+                        }
+                    } else if active_index > 0 && error == "update-not-found" {
+                        preserved = discovery
+                            .take()
+                            .map(|g| g.first_origin_recoverable)
+                            .unwrap_or_else(|| {
+                                self.state
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.first_origin_recoverable)
+                            });
+                    }
+                    return Err(if active_index > 0 && error == "update-not-found" {
+                        preserved.unwrap_or(error)
+                    } else {
+                        error
+                    });
+                }
             }
         }
     }
@@ -155,23 +286,28 @@ impl Session {
         out: &mut dyn Write,
         transfer: &dyn Fn(&str, &str, Option<&str>, &mut dyn Write) -> Result<Option<String>>,
     ) -> Result<String> {
+        let allow_mirrors = self.secret.is_none();
         let mut current = url.to_owned();
         let mut cdn = false;
         for _ in 0..4 {
-            let (host, path, auth) = match private_update::target(&current)? {
-                Target::Api(p) if !cdn => {
-                    ("api.github.com", p, self.secret.as_ref().map(Secret::text))
-                }
-                Target::Cdn { host, path } => {
-                    cdn = true;
-                    (host, path, None)
-                }
-                _ => return Err("update-redirect-policy"),
-            };
+            let (host, path, auth) =
+                match private_update::target_with_policy(&current, allow_mirrors)? {
+                    Target::Api(p) if !cdn => {
+                        ("api.github.com", p, self.secret.as_ref().map(Secret::text))
+                    }
+                    Target::Cdn { host, path } => {
+                        cdn = true;
+                        (host, path, None)
+                    }
+                    _ => return Err("update-redirect-policy"),
+                };
             match transfer(host, path, auth, out)? {
                 None => return Ok(current),
                 Some(next) => {
-                    if !matches!(private_update::target(&next)?, Target::Cdn { .. }) {
+                    if !matches!(
+                        private_update::target_with_policy(&next, allow_mirrors)?,
+                        Target::Cdn { .. }
+                    ) {
                         return Err("update-redirect-policy");
                     }
                     current = next;
@@ -180,10 +316,58 @@ impl Session {
         }
         Err("update-redirect-limit")
     }
-    pub fn bytes(&self, url: &str, limit: usize, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+    /// Fetch trusted metadata (release manifests and `.files.json` hash indexes) strictly from
+    /// official GitHub endpoints only — mirrors may NEVER supply verification hashes.
+    pub fn bytes_official(
+        &self,
+        url: &str,
+        limit: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        crate::update_progress::set_route(if self.secret.is_some() {
+            "GitHub 私有通道"
+        } else {
+            "GitHub 官方直连"
+        });
         let mut b = Vec::new();
-        self.download(url, limit, None, &mut b, cancel)?;
+        self.download_resolved_with(url, &mut b, &|host, path, auth, output| {
+            // Even on public channel, never accept a mirror host for trusted metadata.
+            if !matches!(
+                private_update::target_with_policy(&format!("https://{host}{path}"), false),
+                Ok(_)
+            ) {
+                return Err("update-redirect-policy");
+            }
+            update_io::transfer(host, path, limit, auth, None, cancel, output)
+        })?;
         Ok(b)
+    }
+    /// Fetch hash-verified binary artifacts (e.g. `.blockmap` verified against official `blockmap_sha256`),
+    /// trying official GitHub first and failing over to public mirrors on transport/mirror faults.
+    pub fn bytes(&self, url: &str, limit: usize, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        if self.secret.is_some() {
+            return self.bytes_official(url, limit, cancel);
+        }
+        let routes = private_update::public_route_urls(url);
+        let mut last_error = "update-network";
+        for (idx, (label, candidate)) in routes.into_iter().enumerate() {
+            if cancel() {
+                return Err("update-cancelled");
+            }
+            crate::update_progress::set_route(&label);
+            let mut b = Vec::new();
+            match self.download(&candidate, limit, None, &mut b, cancel) {
+                Ok(()) => return Ok(b),
+                Err(error) => {
+                    last_error = error;
+                    // Only official origin (idx == 0) 404 is authoritative; a stale mirror 404 rotates.
+                    if cancel() || (idx == 0 && error == "update-not-found") {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Err(last_error)
     }
     /// Reuse the validated redirect across all requests for this archive.
     pub fn range_fetcher<'a>(
@@ -201,12 +385,12 @@ impl Session {
         cancel: &'a (dyn Fn() -> bool + Sync),
         progress: &'a (dyn Fn(u64) + Sync),
     ) -> impl Fn(u64, u64) -> Result<Vec<u8>> + Sync + 'a {
-        let route = ArchiveRoute::new(url);
+        let route = ArchiveRoute::new(url, self.secret.is_none());
         move |offset: u64, length: u64| {
             if length == 0 || offset.checked_add(length).is_none_or(|end| end > size) {
                 return Err("update-range");
             }
-            route.fetch(|target, publish| {
+            route.fetch(cancel, |target, publish| {
                 let mut bytes = Vec::with_capacity(length as usize);
                 let final_url =
                     self.download_resolved_with(target, &mut bytes, &|host, path, auth, out| {
@@ -287,22 +471,68 @@ impl Session {
             &fetch,
             &cancelled,
         );
-        // A non-range server may be retried as a stream only before the first
-        // sequential write. Resumed transfers reset their own prefix first.
-        if result == Err("update-http-status") && offset == 0 && !written.get() && !cancelled() {
-            return self.download(
-                url,
-                size as usize,
-                None,
-                &mut Received { out, progress },
-                &cancelled,
-            );
+        // A non-range server (or mirror stripping Range / returning 404) may be retried as a
+        // stream across candidate routes only before the first sequential write.
+        if matches!(
+            result,
+            Err("update-http-status"
+                | "update-range"
+                | "update-network"
+                | "update-server-busy"
+                | "update-not-found")
+        ) && offset == 0
+            && !written.get()
+            && !cancelled()
+        {
+            let routes = if self.secret.is_none() {
+                private_update::public_route_urls(url)
+            } else {
+                vec![("GitHub 通道".to_owned(), url.to_owned())]
+            };
+            let mut last = result;
+            for (idx, (label, candidate)) in routes.into_iter().enumerate() {
+                if cancelled() {
+                    return Err("update-cancelled");
+                }
+                crate::update_progress::set_route(&label);
+                let wrote_any = Cell::new(false);
+                match self.download(
+                    &candidate,
+                    size as usize,
+                    None,
+                    &mut Received {
+                        out,
+                        progress: &|n| {
+                            if n > 0 {
+                                wrote_any.set(true);
+                            }
+                            progress(n);
+                        },
+                    },
+                    &cancelled,
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        last = Err(error);
+                        if wrote_any.get()
+                            || cancelled()
+                            || (idx == 0 && error == "update-not-found")
+                        {
+                            return last;
+                        }
+                    }
+                }
+            }
+            return last;
         }
         result
     }
     pub fn check(&self, cancel: &dyn Fn() -> bool) -> Result<Release> {
         if self.secret.is_none() {
-            return check_public(&|url, limit| self.bytes(url, limit, cancel));
+            // Manifest discovery MUST come from official GitHub only (never an untrusted mirror).
+            return check_public(&|url, limit| {
+                update_io::retry_transient(cancel, 2, || self.bytes_official(url, limit, cancel))
+            });
         }
         self.check_private(cancel)
     }
@@ -311,7 +541,7 @@ impl Session {
         if release.version.is_some() {
             return;
         }
-        let details = self.bytes(RELEASE, 2 * 1024 * 1024, cancel);
+        let details = self.bytes_official(RELEASE, 2 * 1024 * 1024, cancel);
         apply_description(release, details);
     }
     fn check_private(&self, cancel: &dyn Fn() -> bool) -> Result<Release> {
@@ -444,8 +674,8 @@ fn apply_description(release: &mut Release, details: Result<Vec<u8>>) {
     release.notes = release_notes(raw["body"].as_str().unwrap_or_default());
 }
 pub(crate) const CHUNK: u64 = 2 * 1024 * 1024;
-const WORKERS: usize = 6;
-const BUFFERED: usize = 12;
+const WORKERS: usize = 8;
+const BUFFERED: usize = 16;
 
 /// At most six tasks in flight. The caller consumes completions immediately and
 /// reports how many are still buffered awaiting an earlier sequential write.
@@ -642,6 +872,8 @@ fn can_retry_full(error: &str) -> bool {
             | "delta-final-hash"
             | "delta-size"
             | "update-network"
+            | "update-server-busy"
+            | "update-rate-limited"
             | "update-http-status"
             | "update-range"
     )
@@ -677,15 +909,47 @@ pub fn fetch_observed(
     cancel: &(dyn Fn() -> bool + Sync),
     notify: &dyn Fn(TransferEvent),
 ) -> Result<Transfer> {
+    fetch_observed_locked(
+        manifest,
+        destination,
+        baseline,
+        new_map,
+        range,
+        full,
+        cancel,
+        notify,
+    )
+    .map(|(transfer, _)| transfer)
+}
+
+/// Same as `fetch_observed`, returning the open write/delete-locked (`FILE_SHARE_READ` + `DELETE`)
+/// SHA-512-verified archive `File` handle so callers can unpack and move it without any TOCTOU gap.
+pub fn fetch_observed_locked(
+    manifest: &Manifest,
+    destination: &Path,
+    baseline: Option<(&Path, &[u8])>,
+    new_map: &[u8],
+    range: &RangeFetch<'_>,
+    full: &FullFetch<'_>,
+    cancel: &(dyn Fn() -> bool + Sync),
+    notify: &dyn Fn(TransferEvent),
+) -> Result<(Transfer, File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE},
+        Storage::FileSystem::{DELETE, FILE_SHARE_READ},
+    };
     manifest.validate()?;
     if cancel() {
         return Err("update-cancelled");
     }
     let expected = decode_hex(&manifest.sha512, 64)?;
     let mut output = OpenOptions::new()
-        .create_new(true)
         .read(true)
         .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ)
         .open(destination)
         .map_err(|_| "update-stage")?;
     let mut fallback = false;
@@ -727,11 +991,14 @@ pub fn fetch_observed(
         match attempt {
             Ok(downloaded) => {
                 output.sync_all().map_err(|_| "update-stage")?;
-                return Ok(Transfer {
-                    mode: "delta",
-                    downloaded,
-                    fallback: false,
-                });
+                return Ok((
+                    Transfer {
+                        mode: "delta",
+                        downloaded,
+                        fallback: false,
+                    },
+                    output,
+                ));
             }
             Err(error) => {
                 if cancel() {
@@ -770,11 +1037,14 @@ pub fn fetch_observed(
         return Err("update-final-hash");
     }
     output.sync_all().map_err(|_| "update-stage")?;
-    Ok(Transfer {
-        mode: "full",
-        downloaded: manifest.size,
-        fallback,
-    })
+    Ok((
+        Transfer {
+            mode: "full",
+            downloaded: manifest.size,
+            fallback,
+        },
+        output,
+    ))
 }
 pub fn bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut b = Vec::new();
@@ -909,11 +1179,11 @@ mod tests {
     #[test]
     fn archive_reuses_validated_route_without_reauthorizing_cdn_or_retrying_denial() {
         let session = Session::with_secret(Secret::new(b"fixture".to_vec()).unwrap());
-        let route = ArchiveRoute::new(RELEASE);
+        let route = ArchiveRoute::new(RELEASE, false);
         let api = std::sync::atomic::AtomicUsize::new(0);
         let cdn = std::sync::atomic::AtomicUsize::new(0);
         let fetch = |_, length| {
-            route.fetch(|url, _| {
+            route.fetch(&|| false, |url, _| {
                 let mut bytes = Vec::new();
                 let target =
                     session.download_resolved_with(url, &mut bytes, &|host, _, auth, out| {
@@ -939,7 +1209,7 @@ mod tests {
         assert_eq!(api.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(cdn.load(std::sync::atomic::Ordering::Relaxed), 4);
         assert!(out.iter().all(|b| *b == 7));
-        let denied: Result<()> = route.fetch(|url, _| {
+        let denied: Result<()> = route.fetch(&|| false, |url, _| {
             session
                 .download_resolved_with(url, &mut Vec::new(), &|host, _, auth, _| {
                     assert_ne!(host, "api.github.com");
@@ -949,27 +1219,28 @@ mod tests {
                 .map(|target| (target, ()))
         });
         assert_eq!(denied, Err("update-access-or-release"));
-        assert!(ArchiveRoute::new(RELEASE)
-            .resolved
+        assert!(ArchiveRoute::new(RELEASE, false)
+            .state
             .lock()
             .unwrap()
+            .resolved
             .is_none());
-        let failed = ArchiveRoute::new(RELEASE);
+        let failed = ArchiveRoute::new(RELEASE, false);
         assert_eq!(
-            failed.fetch::<()>(|_, _| Err("update-range")),
+            failed.fetch::<()>(&|| false, |_, _| Err("update-range")),
             Err("update-range")
         );
-        assert!(failed.resolved.lock().unwrap().is_none());
+        assert!(failed.state.lock().unwrap().resolved.is_none());
     }
     #[test]
     fn initial_route_releases_workers_before_the_first_body_finishes() {
-        let route = ArchiveRoute::new(RELEASE);
+        let route = ArchiveRoute::new(RELEASE, false);
         let (sent, ready) = mpsc::channel();
         let ready = Mutex::new(ready);
         run_pool(
             2,
             |_| {
-                route.fetch(|url, publish| {
+                route.fetch(&|| false, |url, publish| {
                     if url == RELEASE {
                         publish("resolved");
                         ready
@@ -987,11 +1258,11 @@ mod tests {
             |_, ()| Ok(0),
         )
         .unwrap();
-        let denied = ArchiveRoute::new(RELEASE);
+        let denied = ArchiveRoute::new(RELEASE, false);
         let attempts = Cell::new(0);
         for _ in 0..WORKERS {
             assert_eq!(
-                denied.fetch::<()>(|_, _| {
+                denied.fetch::<()>(&|| false, |_, _| {
                     attempts.set(attempts.get() + 1);
                     Err("update-http-status")
                 }),
@@ -1012,14 +1283,16 @@ mod tests {
             "update-unauthorized",
             "update-http-status",
         ] {
-            let route = ArchiveRoute::new(RELEASE);
-            route.fetch(|_, _| Ok(("expired".into(), ()))).unwrap();
+            let route = ArchiveRoute::new(RELEASE, false);
+            route
+                .fetch(&|| false, |_, _| Ok(("expired".into(), ())))
+                .unwrap();
             let together = Barrier::new(WORKERS);
             let refreshed = AtomicUsize::new(0);
             run_pool(
                 WORKERS,
                 |_| {
-                    route.fetch(|url, _| match url {
+                    route.fetch(&|| false, |url, _| match url {
                         "expired" => {
                             together.wait();
                             Err(error)
@@ -1038,7 +1311,7 @@ mod tests {
             assert_eq!(refreshed.load(Ordering::Relaxed), 1);
             let attempts = Cell::new(0);
             assert_eq!(
-                route.fetch::<()>(|_, _| {
+                route.fetch::<()>(&|| false, |_, _| {
                     attempts.set(attempts.get() + 1);
                     Err(error)
                 }),
@@ -1056,6 +1329,70 @@ mod tests {
                 ok
             );
         }
+        // Public archive route fails over automatically across official timeout -> mirror 404 -> next mirror
+        // (using deterministic fixed candidates so host env FUZE_UPDATE_MIRROR cannot perturb assertions).
+        let official = format!("{PUBLIC_DOWNLOAD}Fuze-Rust-0123456789ab.fuz");
+        let m1 = format!("https://ghfast.top/{official}");
+        let m2 = format!("https://gh-proxy.com/{official}");
+        let public_route = ArchiveRoute::from_candidates(vec![
+            ("GitHub 官方直连".into(), official.clone()),
+            ("加速镜像 #1".into(), m1.clone()),
+            ("加速镜像 #2".into(), m2.clone()),
+        ]);
+        let seen = Mutex::new(Vec::new());
+        let val = public_route
+            .fetch(&|| false, |url, _| {
+                seen.lock().unwrap().push(url.to_owned());
+                if url == official {
+                    Err("update-cancelled-or-timeout")
+                } else if url == m1 {
+                    Err("update-not-found")
+                } else {
+                    Ok((url.to_owned(), 42u32))
+                }
+            })
+            .unwrap();
+        assert_eq!(val, 42);
+        let history = seen.lock().unwrap();
+        assert_eq!(*history, vec![official.clone(), m1.clone(), m2.clone()]);
+        // Official origin 404 remains authoritative (does not silently rotate to mirrors).
+        let missing_route = ArchiveRoute::from_candidates(vec![
+            ("GitHub 官方直连".into(), official.clone()),
+            ("加速镜像 #1".into(), m1.clone()),
+        ]);
+        let missing_seen = Mutex::new(Vec::new());
+        assert_eq!(
+            missing_route.fetch::<()>(&|| false, |url, _| {
+                missing_seen.lock().unwrap().push(url.to_owned());
+                Err("update-not-found")
+            }),
+            Err("update-not-found")
+        );
+        assert_eq!(missing_seen.lock().unwrap().len(), 1);
+        // Official Range failure + mirror 404 exhaustion preserves original `update-range`
+        // so L2 `can_retry_full` cleanly falls back to official full GET.
+        let range_fallback = ArchiveRoute::from_candidates(vec![
+            ("GitHub 官方直连".into(), official.clone()),
+            ("加速镜像 #1".into(), m1),
+            ("加速镜像 #2".into(), m2),
+        ]);
+        let err = range_fallback
+            .fetch::<()>(&|| false, |url, _| {
+                if url == official {
+                    Err("update-range")
+                } else {
+                    Err("update-not-found")
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err, "update-range");
+        assert!(can_retry_full(err));
+        // A second concurrent/follow-up worker entering AFTER route already rotated to mirrors
+        // must STILL observe the shared preserved `update-range` instead of mirror 404.
+        let err_second = range_fallback
+            .fetch::<()>(&|| false, |_, _| Err("update-not-found"))
+            .unwrap_err();
+        assert_eq!(err_second, "update-range");
     }
     #[test]
     fn redirects_strip_authorization_and_never_return_to_api() {
@@ -1273,7 +1610,7 @@ mod tests {
         let mut out = Vec::new();
         transfer_chunks(
             0,
-            15 * CHUNK,
+            (BUFFERED as u64 + 3) * CHUNK,
             &mut out,
             &|offset, length| {
                 let index = offset / CHUNK;
