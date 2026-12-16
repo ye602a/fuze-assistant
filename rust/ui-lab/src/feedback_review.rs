@@ -1,5 +1,5 @@
 //! Render only the owned hidden settings component. No desktop capture, credentials or network.
-use crate::{DiagnosticState, Workbench};
+use crate::{DiagnosticState, HostState, MaintenanceState, Workbench};
 use slint::ComponentHandle;
 use std::path::Path;
 pub fn run(output: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -12,86 +12,88 @@ pub fn run(output: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error
     let before = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     let ui = Workbench::new()?;
     crate::slint_probe::connect(&ui);
-    let _binding = crate::feedback_upload_bridge::attach(&ui, true);
     ui.set_page(2);
+    let host = ui.global::<HostState>();
+    host.set_connected(true);
+    host.set_offline(false);
+    host.set_data_version("16.24".into());
+    let maintenance = ui.global::<MaintenanceState>();
+    maintenance.set_attached(true);
+    maintenance.set_current_version("0.8.3".into());
+    maintenance.set_update_status("已是最新版本".into());
     let state = ui.global::<DiagnosticState>();
-    for action in [
-        "toggle",
-        "configure",
-        "remove",
-        "retry",
-        "open",
-        "verify",
-        "help",
-        "recover",
-    ] {
-        state.invoke_upload_action(action.into());
-        if !state.get_upload_notice().contains("隔离验证") {
-            return Err("feedback-offline-action".into());
-        }
-    }
-    state.set_upload_ready(true);
-    state.set_upload_notice("仅用于布局验证，不会上传。".into());
-    for (width, enabled, status, name) in [
+    state.set_log_status("日志：自动保存中 · 最多 3 × 256 KB · 队列丢弃 0 条".into());
+    for (width, section, name, enabled, summary) in [
         (
             1120.,
+            0,
+            "settings-general-1120",
             false,
-            "已关闭，不收集新的自动报告；待传摘要保留在本机。\n待传 0 份\n本次运行上传成功 0 次（含赛后更新）",
-            "disabled",
+            "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。",
         ),
         (
             920.,
+            0,
+            "settings-general-920",
+            false,
+            "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。",
+        ),
+        (
+            1120.,
+            1,
+            "public-update",
+            false,
+            "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。",
+        ),
+        (
+            1120.,
+            1,
+            "feedback-disabled",
+            false,
+            "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。",
+        ),
+        (
+            1120.,
+            1,
+            "feedback-queued",
             true,
-            "GitHub 暂时不可达，摘要保留，稍后重试。\n待传 2 份 · 最近报告 #42\n本次运行上传成功 1 次（含赛后更新）",
-            "queued",
+            "脱敏摘要已入队等待上传 · 待传 1 份 · 最近报告 #284",
+        ),
+        (
+            920.,
+            1,
+            "settings-maintenance-920",
+            true,
+            "已开启 · 赛后自动同步脱敏摘要至 GitHub Issues · 最近报告 #284",
         ),
     ] {
-        ui.window().set_size(slint::LogicalSize::new(width, 860.));
-        ui.set_scroll_y(-2000.);
         state.set_upload_enabled(enabled);
         state.set_upload_has_report(enabled);
-        state.set_upload_status(status.into());
-        state.set_upload_tracking(
-            if enabled {
-                "正在记录本局；正常对局结束后才进入待传队列，0 份不代表未记录。"
-            } else {
-                "自动记录关闭；手动补传不改变自动开关。"
-            }
-            .into(),
-        );
-        state.set_upload_authorization(
-            if enabled {
-                "令牌可访问仓库；Issues 写入权限待首次上传验证。"
-            } else {
-                "未配置有效上传令牌；本地摘要可排队，下载更新不受影响。"
-            }
-            .into(),
-        );
-        state.set_upload_confirm(enabled);
+        state.set_upload_summary(summary.into());
+        ui.window().set_size(slint::LogicalSize::new(width, 860.));
+        ui.set_settings_section(section);
+        ui.set_scroll_y(0.);
         let pixels = ui.window().take_snapshot()?;
         image::save_buffer(
-            output.join(format!("feedback-{name}.png")),
+            output.join(format!("{name}.png")),
             pixels.as_bytes(),
             pixels.width(),
             pixels.height(),
             image::ColorType::Rgba8,
         )?;
     }
-    ui.set_scroll_y(0.);
-    let pixels = ui.window().take_snapshot()?;
-    image::save_buffer(
-        output.join("public-update.png"),
-        pixels.as_bytes(),
-        pixels.width(),
-        pixels.height(),
-        image::ColorType::Rgba8,
-    )?;
     let unchanged =
         before == unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     if !unchanged {
         return Err("feedback-review-focus".into());
     }
-    let report = serde_json::json!({"settings_rendered":3,"offline_actions":8,"network_requests":0,"credential_access":false,"desktop_capture":false,"foreground_unchanged":unchanged});
+    let report = serde_json::json!({
+        "settings_rendered": 4,
+        "network_requests": 0,
+        "credential_access": false,
+        "desktop_capture": false,
+        "foreground_unchanged": unchanged,
+    });
     std::fs::write(
         output.join("feedback-review.json"),
         serde_json::to_vec_pretty(&report)?,

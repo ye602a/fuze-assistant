@@ -46,12 +46,12 @@ impl ScreenGate {
         kind: fuze_contract::wire::TitleKind,
     ) -> bool {
         use fuze_contract::{wire::TitleKind, Slot};
-        if (self.skill_only && kind != TitleKind::SkillChoice) || kind == TitleKind::Unknown {
-            return false;
-        }
         if kind == TitleKind::StatShard {
             self.titles.fill(None);
             return true;
+        }
+        if (self.skill_only && kind != TitleKind::SkillChoice) || kind == TitleKind::Unknown {
+            return false;
         }
         let ids = slots.each_ref().map(|slot| match slot {
             Slot::Known { id, .. } => Some(*id),
@@ -191,6 +191,10 @@ mod tests {
             confidence: 1.,
         }));
         assert!(!g.accept_titles(&ordinary, TitleKind::Candidate));
+        // Stat Anvils also lack reroll buttons (TitlesOnly); StatShard must still be accepted
+        // so stale augment offers clear immediately and session records Selection::StatShard.
+        let empty = CardSlots::Three([Slot::Unreadable, Slot::Unreadable, Slot::Unreadable]);
+        assert!(g.accept_titles(&empty, TitleKind::StatShard));
         let mut skills =
             CardSlots::Three(["重型", "力量", "鞭挞"].map(|n| skill_choice::read(n, 1.).unwrap()));
         assert!(!g.accept_titles(

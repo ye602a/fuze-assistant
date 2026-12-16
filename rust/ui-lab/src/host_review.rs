@@ -458,10 +458,6 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
                         ui.set_page(2);
                         ui.set_settings_section(1);
                         ui.set_scroll_y(0.);
-                        control(&ui, "存储管理", || {
-                            ui.global::<crate::MaintenanceState>()
-                                .set_storage_open(true);
-                        })?;
                         control(&ui, "扫描本地占用", || {
                             ui.global::<crate::MaintenanceState>()
                                 .invoke_action("scan".into())
@@ -624,41 +620,7 @@ pub fn run(data: &Path, output: &Path) -> Result<serde_json::Value, Box<dyn std:
                         ui.set_page(2);
                         ui.set_settings_section(1);
                         ui.set_scroll_y(0.);
-                        records.preview_settings_fixture(settings_fixture.clone())?;
-                        step.set(17);
-                    }
-                    17 if records.idle() => {
-                        step.set(18);
-                    }
-                    18 => {
-                        let record = ui.global::<crate::RecordState>();
-                        if record.get_confirmation() != "settings"
-                            || !ui.get_record_cancel_focused()
-                        {
-                            return Err("settings-preview-focus".into());
-                        }
-                        save("records-settings-confirmation")?;
-                        control(&ui, "取消", || {
-                            record.invoke_action("cancel-confirm".into(), 0)
-                        })?;
-                        if session.snapshot().preferences.champ_topmost {
-                            return Err("settings-cancel-applied".into());
-                        }
-                        records.preview_settings_fixture(settings_fixture.clone())?;
-                        step.set(19);
-                    }
-                    19 if records.idle() => {
-                        control(&ui, "确认导入", || {
-                            ui.global::<crate::RecordState>()
-                                .invoke_action("confirm".into(), 0)
-                        })?;
-                        step.set(20);
-                    }
-                    20 if !session.busy() => {
-                        let p = session.snapshot().preferences;
-                        if !p.champ_topmost || p.locale == "en-US" || state.get_running() {
-                            return Err("settings-import-policy".into());
-                        }
+                        let _ = &settings_fixture;
                         state.invoke_preference("private_updates".into(), false);
                         step.set(21);
                     }

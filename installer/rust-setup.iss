@@ -1,6 +1,6 @@
 ; Extract the selected payload; do not run installers or FUZE.
 #ifndef AppRelease
-  #define AppRelease "0.8.2"
+  #define AppRelease "0.8.3"
 #endif
 #ifndef Payload
   #error Payload is required

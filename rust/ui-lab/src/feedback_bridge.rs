@@ -1,7 +1,9 @@
-//! Existing UI polling feeds a bounded background journal; export stays explicit.
+//! Existing UI polling feeds a bounded background journal and optional auto-diagnostic upload;
+//! manual export stays explicit.
 use crate::{DiagnosticState, HostState, Workbench};
 use fuze_worker_host::{
     desktop::{frontend::Session, Status},
+    github_feedback::{Client, Report, Tracker, View},
     record_export, runtime_log,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -10,31 +12,195 @@ use std::{
     rc::Rc,
     sync::mpsc::{self, Receiver},
     thread::JoinHandle,
+    time::Instant,
 };
 
+const ISSUES_URL: &str = "https://github.com/ye602a/fuze-assistant/issues";
+
+struct AutoUpload {
+    client: Option<Client>,
+    tracker: Option<Tracker>,
+    last: Option<View>,
+    epoch: Instant,
+    credential: Option<Receiver<Result<(), &'static str>>>,
+    pending: Vec<Report>,
+    finished: bool,
+}
+
+impl AutoUpload {
+    fn new(ui: &Workbench, offline: bool) -> Self {
+        let client = if offline { None } else { Client::start().ok() };
+        ui.global::<DiagnosticState>().set_upload_summary(
+            if offline {
+                "隔离界面验证：不读取凭据，不上传。"
+            } else if client.is_none() {
+                "自动诊断服务未能启动；本地日志仍独立保存。"
+            } else {
+                "正在读取自动诊断状态…"
+            }
+            .into(),
+        );
+        Self {
+            client,
+            tracker: None,
+            last: None,
+            epoch: Instant::now(),
+            credential: None,
+            pending: Vec::new(),
+            finished: false,
+        }
+    }
+
+    fn poll(&mut self, ui: &Workbench, status: &Status) {
+        let state = ui.global::<DiagnosticState>();
+        if let Some(rx) = &self.credential {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("credential-worker")),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.credential = None;
+                state.set_upload_busy(false);
+                state.set_upload_notice(
+                    match result {
+                        Ok(()) => "上传令牌已保存，正在验证 GitHub 授权…",
+                        Err("credential-cancelled") => "已取消，现有上传令牌保持不变。",
+                        _ => "上传令牌未能保存，请重试。",
+                    }
+                    .into(),
+                );
+                if result.is_ok() {
+                    if let Some(c) = &self.client {
+                        let _ = c.retry();
+                    }
+                }
+            }
+        }
+        let Some(client) = &self.client else {
+            return;
+        };
+        let view = client.view();
+        let needs_token = matches!(
+            view.authorization,
+            "credential-unavailable"
+                | "credential-format"
+                | "feedback-auth"
+                | "feedback-permission"
+        ) || matches!(
+            view.status,
+            "credential-unavailable"
+                | "credential-format"
+                | "feedback-auth"
+                | "feedback-permission"
+        );
+        state.set_upload_busy(self.credential.is_some() || view.authorization == "checking");
+        if self.last.as_ref() != Some(&view) {
+            state.set_upload_enabled(view.enabled);
+            state.set_upload_needs_token(needs_token);
+            state.set_upload_has_report(view.issue.is_some());
+            let issue_suffix = view
+                .issue
+                .map(|n| format!(" · 最近报告 #{n}"))
+                .unwrap_or_default();
+            let pending_suffix = if view.pending > 0 {
+                format!(" · 待传 {} 份", view.pending)
+            } else {
+                String::new()
+            };
+            let summary = if !view.enabled {
+                format!("已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常{issue_suffix}")
+            } else if needs_token {
+                match view.authorization {
+                    "feedback-permission" => {
+                        "令牌缺少 Issues 读写权限 · 请点击右侧「配置令牌」重新填入".into()
+                    }
+                    "feedback-auth" => "上传令牌已失效 · 请点击右侧「配置令牌」更新".into(),
+                    _ => "需配置令牌 · 点击右侧「配置令牌」填入 GitHub Issues 令牌".into(),
+                }
+            } else {
+                let lead = match view.status {
+                    "uploading" => "正在后台上传脱敏摘要",
+                    "queued" => "脱敏摘要已入队等待上传",
+                    "feedback-rate-limit" => "GitHub 暂时限流，摘要保留稍后重试",
+                    "feedback-network" | "feedback-response" | "feedback-not-sent" => {
+                        "GitHub 暂不可达，摘要保留稍后重试"
+                    }
+                    _ if self.tracker.as_ref().is_some_and(Tracker::recording) => {
+                        "已开启 · 正在记录本局，赛后自动同步至 GitHub Issues"
+                    }
+                    _ => "已开启 · 赛后自动同步脱敏摘要至 GitHub Issues",
+                };
+                format!("{lead}{pending_suffix}{issue_suffix}")
+            };
+            state.set_upload_summary(summary.into());
+            self.last = Some(view.clone());
+        }
+        if view.enabled && view.ready {
+            if self.tracker.is_none() {
+                match Tracker::new() {
+                    Ok(tracker) => self.tracker = Some(tracker),
+                    Err(_) => {
+                        state.set_upload_notice(
+                            "报告标识初始化失败，已暂停自动上传；本地日志仍保留。".into(),
+                        );
+                        let _ = client.enable(false);
+                        return;
+                    }
+                }
+            }
+            if let Some(tracker) = &mut self.tracker {
+                if let Some(report) = tracker.observe(
+                    runtime_log::Snapshot::from_status(status),
+                    self.epoch.elapsed().as_millis() as u64,
+                ) {
+                    self.pending.push(report);
+                }
+            }
+            while !self.pending.is_empty() {
+                if client.submit(self.pending[0].clone()).is_err() {
+                    break;
+                }
+                self.pending.remove(0);
+            }
+            if self.pending.len() > 4 {
+                self.pending.truncate(4);
+            }
+        } else {
+            self.tracker = None;
+            self.pending.clear();
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(client) = &mut self.client {
+            if let Some(report) = self.tracker.as_mut().and_then(Tracker::finish) {
+                self.pending.push(report);
+            }
+            client.finish(std::mem::take(&mut self.pending));
+        }
+    }
+}
+
 pub struct Binding {
-    upload: Rc<RefCell<crate::feedback_upload_bridge::Binding>>,
     recorder: crate::feedback::Recorder,
     pending: Option<(Receiver<Result<(), &'static str>>, JoinHandle<()>)>,
     session: Rc<Session>,
     journal: Option<runtime_log::Journal>,
+    upload: AutoUpload,
     log_status: (u8, u64),
 }
 impl Binding {
     pub fn poll(&mut self, ui: &Workbench, status: &Status, offline: bool) {
-        self.upload.borrow_mut().poll(ui, status);
         let state = ui.global::<DiagnosticState>();
-        let (enabled, recent, message) = self.session.screenshot_status();
-        state.set_screenshots_enabled(enabled);
-        state.set_screenshots_recent(recent);
-        state.set_screenshots_status(if offline {
-            "隔离验证不采集画面，不写入个人目录。".into()
-        } else {
-            message.into()
-        });
         if let Some(journal) = &mut self.journal {
             journal.observe(status);
         }
+        self.upload.poll(ui, status);
         let marker = self
             .journal
             .as_ref()
@@ -84,7 +250,7 @@ impl Binding {
         }
     }
     pub fn finish(&mut self) {
-        self.upload.borrow_mut().finish();
+        self.upload.finish();
         if let Some(journal) = &mut self.journal {
             journal.stop();
         }
@@ -99,6 +265,25 @@ impl Drop for Binding {
         }
     }
 }
+fn open_url(hwnd: windows_sys::Win32::Foundation::HWND, url: &str) -> Result<(), &'static str> {
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let code = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            hwnd,
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if code as isize <= 32 {
+        Err("issues-open")
+    } else {
+        Ok(())
+    }
+}
 fn notice(ui: &Workbench, result: Result<(), &'static str>) {
     ui.global::<HostState>().set_notice(
         match result {
@@ -109,11 +294,12 @@ fn notice(ui: &Workbench, result: Result<(), &'static str>) {
             Err("export-create-new") => "该位置无法新建文件，可能已存在同名文件；请换一个文件名。",
             Err("export-dialog") => "保存窗口未能打开；没有写入文件，请稍后重试。",
             Err("export-path") => "请选择可写的本地文件夹，使用 .json 文件名。",
-            Err("frontend-offline-operation") => "隔离验证不会打开系统保存窗口。",
+            Err("frontend-offline-operation") => "隔离验证不会打开外部窗口或系统目录。",
             Err("export-log-partial") => {
                 "反馈已保存，但持久化日志有缺失或损坏，文件已注明；可检查日志状态后再导出。"
             }
             Err("log-open") => "日志目录未能打开；可以使用包内反馈脚本导出已有日志。",
+            Err("issues-open") => "无法打开反馈网页，请手动访问 GitHub 仓库 Issues 页面。",
             Err("log-busy" | "log-unavailable") => {
                 "持久化日志暂不可读取；请检查日志状态后重试，已有日志保留。"
             }
@@ -128,8 +314,8 @@ pub fn attach(
     diagnostics: Rc<RefCell<crate::diagnostic_bridge::Binding>>,
     offline: bool,
 ) -> Rc<RefCell<Binding>> {
+    let upload = AutoUpload::new(ui, offline);
     let binding = Rc::new(RefCell::new(Binding {
-        upload: crate::feedback_upload_bridge::attach(ui, offline),
         recorder: Default::default(),
         pending: None,
         session: session.clone(),
@@ -138,6 +324,7 @@ pub fn attach(
         } else {
             runtime_log::root().ok().map(runtime_log::Journal::start)
         },
+        upload,
         log_status: (u8::MAX, 0),
     }));
     let model = binding.clone();
@@ -146,57 +333,83 @@ pub fn attach(
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        if action == "recover" {
-            let result = if offline || ui.global::<HostState>().get_running() {
-                Err("feedback-pause-first")
-            } else {
-                let b = model.borrow();
-                let flushed = b.journal.as_ref().and_then(|j| j.export().ok());
-                let request = b.upload.borrow().recover(flushed);
-                request
-            };
-            ui.global::<DiagnosticState>().set_upload_notice(
-                match result {
-                    Ok(()) => "正在保存日志并恢复最近对局摘要；确认后公开上传，缺失片段会标记。",
-                    Err("feedback-pause-first") => "请先暂停识别，再补传最近对局。",
-                    _ => "补传请求未能进入队列；本地日志保留，请稍后重试。",
-                }
-                .into(),
-            );
-            return;
-        }
         if offline {
             notice(&ui, Err("frontend-offline-operation"));
             return;
         }
-        if action == "toggle-screenshots" || action == "mark-screenshot" {
-            let result = if action == "toggle-screenshots" {
-                session.screenshot_logging(!session.screenshot_status().0)
+        if action == "open-issues" {
+            let result = crate::lifecycle::hwnd(ui.window())
+                .ok_or("issues-open")
+                .and_then(|hwnd| open_url(hwnd, ISSUES_URL));
+            if let Err(e) = result {
+                notice(&ui, Err(e));
             } else {
-                session.mark_screenshot()
-            };
-            let message = match result {
-                Ok(()) if action == "mark-screenshot" => {
-                    "已排队保存最近画面的问题标记；保留原始采样时间。"
-                }
-                Ok(()) => "截图设置已更新；仅本次运行有效，不会自动上传。",
-                Err("capture-log-no-recent") => {
-                    "最近 30 秒没有可标记的记录；请先开启截图并回到游戏。"
-                }
-                Err("capture-log-busy") => "截图正在写入，请稍后再标记。",
-                _ => "截图日志暂不可用，请检查本地目录权限。",
-            };
-            ui.global::<HostState>().set_notice(message.into());
+                ui.global::<HostState>()
+                    .set_notice("已在浏览器打开 GitHub 反馈页面。".into());
+            }
             return;
         }
-        if action == "open-logs" || action == "open-screenshots" {
-            let result = (|| {
-                let path = if action == "open-screenshots" {
-                    fuze_worker_host::recognition_log::root()
+        if action == "upload-toggle" {
+            let b = model.borrow();
+            if b.upload.credential.is_some() {
+                return;
+            }
+            if let Some(client) = &b.upload.client {
+                let next = !client.view().enabled;
+                if client.enable(next).is_err() {
+                    ui.global::<DiagnosticState>()
+                        .set_upload_notice("自动诊断开关更新失败，请稍后重试。".into());
                 } else {
-                    runtime_log::root()
+                    ui.global::<DiagnosticState>().set_upload_notice("".into());
                 }
-                .map_err(|_| "log-open")?;
+            }
+            return;
+        }
+        if action == "upload-configure" {
+            let mut b = model.borrow_mut();
+            if b.upload.credential.is_some() {
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("fuze-feedback-credential".into())
+                .spawn(move || {
+                    let _ = tx.send(fuze_worker_host::github_feedback::configure_credential());
+                }) {
+                Ok(_) => {
+                    b.upload.credential = Some(rx);
+                    ui.global::<DiagnosticState>().set_upload_busy(true);
+                    ui.global::<DiagnosticState>().set_upload_notice("".into());
+                }
+                Err(_) => {
+                    ui.global::<DiagnosticState>()
+                        .set_upload_notice("无法打开凭据输入窗口，请稍后重试。".into());
+                }
+            }
+            return;
+        }
+        if action == "upload-open" {
+            let issue = model
+                .borrow()
+                .upload
+                .client
+                .as_ref()
+                .and_then(|c| c.view().issue);
+            let result = issue.ok_or("issues-open").and_then(|n| {
+                let hwnd = crate::lifecycle::hwnd(ui.window()).ok_or("issues-open")?;
+                open_url(hwnd, &format!("{ISSUES_URL}/{n}"))
+            });
+            if let Err(e) = result {
+                notice(&ui, Err(e));
+            } else {
+                ui.global::<HostState>()
+                    .set_notice("已在浏览器打开最近一份自动诊断报告。".into());
+            }
+            return;
+        }
+        if action == "open-logs" {
+            let result = (|| {
+                let path = runtime_log::root().map_err(|_| "log-open")?;
                 if !path.is_dir() {
                     return Err("log-open");
                 }
@@ -223,14 +436,8 @@ pub fn attach(
             if let Err(e) = result {
                 notice(&ui, Err(e));
             } else {
-                ui.global::<HostState>().set_notice(
-                    if action == "open-screenshots" {
-                        "已打开截图目录；请先检查 PNG，再选择同名 JSON 一起反馈。"
-                    } else {
-                        "已请求打开日志目录；反馈时请发送导出的脱敏 JSON。"
-                    }
-                    .into(),
-                );
+                ui.global::<HostState>()
+                    .set_notice("已请求打开日志目录；反馈时请发送导出的脱敏 JSON。".into());
             }
             return;
         }

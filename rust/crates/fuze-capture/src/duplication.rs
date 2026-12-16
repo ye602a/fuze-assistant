@@ -123,6 +123,35 @@ impl Drop for FrameLease<'_> {
         let _ = unsafe { self.0.ReleaseFrame() };
     }
 }
+
+// A successful acquire may describe only the pointer. Keep the lease with the
+// resource so every skipped frame is released before the next acquire.
+fn acquire_presented<T>(
+    timeout: Duration,
+    mut acquire: impl FnMut(u32, &mut DXGI_OUTDUPL_FRAME_INFO) -> windows::core::Result<T>,
+) -> windows::core::Result<Option<T>> {
+    let budget = timeout.min(Duration::from_millis(750));
+    let started = Instant::now();
+    let mut wait_ms = budget.as_millis() as u32;
+    for attempt in 0..3 {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let frame = match acquire(wait_ms, &mut info) {
+            Ok(frame) => frame,
+            Err(e) if attempt > 0 && e.code() == DXGI_ERROR_WAIT_TIMEOUT => break,
+            Err(e) => return Err(e),
+        };
+        if info.LastPresentTime != 0 {
+            return Ok(Some(frame));
+        }
+        drop(frame);
+        wait_ms = budget.saturating_sub(started.elapsed()).as_millis() as u32;
+        if wait_ms == 0 {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 impl DesktopStream {
     /// Starts duplication on the game monitor when available, otherwise on output zero.
     pub fn start_primary_screen() -> Result<Self> {
@@ -209,21 +238,18 @@ impl DesktopStream {
                 }
             }
         }
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
-        unsafe {
-            match self.duplication.AcquireNextFrame(
-                timeout.as_millis().min(750) as u32,
-                &mut info,
-                &mut resource,
-            ) {
-                Ok(()) => (),
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(FrameStatus::Timeout),
-                // Access lost / mode changes are recovered by ScreenCapture's bounded fallback.
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let _lease = FrameLease(&self.duplication);
+        let duplication = &self.duplication;
+        let (resource, _lease) = match acquire_presented(timeout, |wait_ms, info| {
+            let mut resource = None;
+            unsafe { duplication.AcquireNextFrame(wait_ms, info, &mut resource)? };
+            Ok((resource, FrameLease(duplication)))
+        }) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(FrameStatus::Duplicate),
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(FrameStatus::Timeout),
+            // Access lost / mode changes are recovered by ScreenCapture's bounded fallback.
+            Err(e) => return Err(e.into()),
+        };
         // Consume only the pixels supplied by Windows (protected content stays masked).
         // A protected/excluded window elsewhere on the desktop must not disable all three ROIs.
         let texture: ID3D11Texture2D = resource.ok_or("desktop-frame-missing")?.cast()?;
@@ -274,6 +300,70 @@ impl DesktopStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_only_lease_is_released_before_retry_and_presented_lease_is_kept() {
+        use std::cell::Cell;
+        struct Lease<'a>(&'a Cell<bool>);
+        impl Drop for Lease<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let held = Cell::new(false);
+        let mut attempts = 0;
+        let frame = acquire_presented(Duration::from_secs(1), |wait, info| {
+            assert!(!held.replace(true));
+            attempts += 1;
+            if attempts == 1 {
+                assert_eq!(wait, 750);
+                info.LastMouseUpdateTime = 1;
+            } else {
+                assert!(wait <= 750);
+                info.LastPresentTime = 2;
+            }
+            Ok(Lease(&held))
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(frame.is_some() && held.get());
+        drop(frame);
+        assert!(!held.get());
+    }
+
+    #[test]
+    fn metadata_only_acquires_are_bounded_even_when_polling() {
+        for (timeout, expected) in [(Duration::ZERO, 1), (Duration::from_millis(750), 3)] {
+            let mut attempts = 0;
+            let frame = acquire_presented(timeout, |wait, _| {
+                assert!(wait as u128 <= timeout.as_millis());
+                attempts += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert!(frame.is_none());
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[test]
+    fn retry_timeout_keeps_duplicate_but_access_loss_propagates() {
+        for code in [DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_ACCESS_LOST] {
+            let mut first = true;
+            let result = acquire_presented(Duration::from_millis(750), |_, _| {
+                if std::mem::take(&mut first) {
+                    Ok(())
+                } else {
+                    Err(code.into())
+                }
+            });
+            if code == DXGI_ERROR_WAIT_TIMEOUT {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert_eq!(result.unwrap_err().code(), code);
+            }
+        }
+    }
 
     #[test]
     fn matches_secondary_output_by_full_signed_bounds_and_falls_back_to_output_zero() {

@@ -1,4 +1,4 @@
-//! Match the visible art on a clicked card against a new glyph in the game's own HUD.
+//! Match offered card art against a new glyph in the game's own HUD.
 //! Geometry is anchored by the game's pending-choice marker, which scales with the HUD.
 use fuze_capture::pick_pixels::{PickPixels, PixelStrip};
 use fuze_contract::{titles, CardSlots, Layout};
@@ -26,6 +26,7 @@ pub(super) const MARKER: [i8; CELLS] = [
 
 type Shape = [f32; CELLS];
 const CARD_MATCH: f32 = 0.74;
+const CARD_MARGIN: f32 = 0.06;
 const SAME_ICON: f32 = 0.78;
 const MARKER_MATCH: f32 = 0.82;
 
@@ -74,6 +75,53 @@ impl Offer {
         self.cards[slot]
             .as_ref()
             .is_some_and(|card| self.inventory.added(hud, card))
+    }
+
+    pub fn confirm_any(
+        &self,
+        cards: &CardSlots<Option<(u32, String)>>,
+        hud: PixelStrip<'_>,
+    ) -> Option<usize> {
+        if cards.layout() != self.cards.layout() {
+            return None;
+        }
+        let pandora = cards
+            .iter()
+            .position(|c| c.as_ref().is_some_and(|c| c.0 == super::PANDORAS_BOX));
+        if pandora.is_some() && self.inventory.transformed(hud) {
+            return pandora;
+        }
+        let after = self.inventory.grid.read_icons(hud)?;
+        let old = &self.inventory.icons;
+        if after.len() <= old.len() {
+            return None;
+        }
+        // Reserve each possible addition in turn. Reordering old icons is fine
+        // only if every old icon still has a distinct match in the remaining HUD.
+        let added: Vec<_> = after
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keeps_existing(old, &after, 1 << i))
+            .map(|(_, icon)| icon)
+            .collect();
+        let (mut winner, mut best, mut second) = (None, 0_f32, 0_f32);
+        for (i, glyph) in self.cards.iter().enumerate() {
+            if Some(i) == pandora {
+                continue;
+            }
+            let Some(glyph) = glyph else { continue };
+            let score = added
+                .iter()
+                .map(|new| similarity(glyph, new))
+                .fold(0., f32::max);
+            if score > best {
+                (winner, best, second) = (Some(i), score, best);
+            } else {
+                second = second.max(score);
+            }
+        }
+        // An unreadable title can veto a near tie, but can never earn a pick.
+        winner.filter(|&i| cards[i].is_some() && best >= CARD_MATCH && best - second >= CARD_MARGIN)
     }
 }
 

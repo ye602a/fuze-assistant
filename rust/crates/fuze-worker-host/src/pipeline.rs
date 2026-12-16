@@ -109,6 +109,32 @@ fn select_occlusion_policy(
     }
 }
 
+fn effective_retention_inputs(
+    slots: &fuze_contract::CardSlots<fuze_contract::Slot>,
+    title_kind: TitleKind,
+    title_reads: &fuze_contract::CardSlots<fuze_contract::wire::TitleRead>,
+    base_policy: crate::retention::OcclusionPolicy,
+) -> (TitleKind, crate::retention::OcclusionPolicy) {
+    use crate::retention::OcclusionPolicy;
+    use fuze_contract::{wire::TitleRead, Slot};
+    // When every slot is unreadable as an augment AND OCR clearly read non-catalog / shard
+    // titles across the panel (e.g. a new Stat Anvil shard name or non-augment 3-card modal),
+    // never let hover-occlusion retention hold a stale previous augment offer on screen.
+    if title_kind == TitleKind::Unknown && slots.iter().all(|s| *s == Slot::Unreadable) {
+        let non_catalog = title_reads
+            .iter()
+            .filter(|r| matches!(r, TitleRead::NoCatalog | TitleRead::StatShard))
+            .count();
+        if non_catalog == title_reads.layout().count() {
+            return (TitleKind::StatShard, OcclusionPolicy::Strict);
+        }
+        if non_catalog >= 2 && base_policy == OcclusionPolicy::UnclickedOpenScreen {
+            return (title_kind, OcclusionPolicy::Strict);
+        }
+    }
+    (title_kind, base_policy)
+}
+
 fn capture_delay(source: &str, fast_active: bool, mode: Mode, interval: u64) -> Option<u64> {
     if !fast_active {
         Some(500)
@@ -273,10 +299,12 @@ impl Pipeline {
         captured: u64,
         now: u64,
     ) -> crate::retention::Display {
-        let policy = self.occlusion_policy(evidence);
+        let base_policy = self.occlusion_policy(evidence);
+        let (retention_kind, policy) =
+            effective_retention_inputs(slots, title_kind, &self.title_reads, base_policy);
         let display = self
             .retention
-            .apply_with_policy(slots, title_kind, now, policy);
+            .apply_with_policy(slots, retention_kind, now, policy);
         if !display.visible {
             self.offer_confirmed_at = 0;
         } else if !display.retained {
@@ -874,10 +902,11 @@ impl Pipeline {
                 let screen = evidence.map(|e| (e, self.screen_gate.observe(e, now)));
                 let screen_closed = screen.as_ref().is_some_and(|(_, decision)| decision.closed);
                 if screen_closed {
+                    // Only retire the display. The HUD may update on a later frame.
                     self.clear_selection()?;
                 }
                 if !recognition_due {
-                    // Pending-click confirmation or fast pixel dismissal while OCR is in flight:
+                    // HUD confirmation or fast pixel dismissal while OCR is in flight:
                     // never start an overlapping OCR job.
                     if screen_closed {
                         self.session.screen_probe(false, true, now);
@@ -1005,7 +1034,7 @@ impl Pipeline {
                 let (mode, interval, _) = self.scheduling();
                 let delay =
                     capture_delay(capture.source(), fast_active, mode, interval).unwrap_or(500);
-                self.next_capture_at = self.now().saturating_add(delay);
+                self.next_capture_at = self.now().saturating_add(self.picks.capture_delay(delay));
                 Ok(None)
             }
         })();
@@ -1013,7 +1042,7 @@ impl Pipeline {
             // The first visible frame can move the gate into Selection while being processed.
             let (mode, interval, _) = self.scheduling();
             if let Some(delay) = capture_delay(capture.source(), fast_active, mode, interval) {
-                self.next_capture_at = at.saturating_add(delay);
+                self.next_capture_at = at.saturating_add(self.picks.capture_delay(delay));
             }
         }
         if diagnostic_due
@@ -1199,6 +1228,112 @@ mod tests {
         assert_eq!(
             select_occlusion_policy(Some(Evidence::Partial), false, 1000, 0),
             OcclusionPolicy::ScreenOpen
+        );
+    }
+
+    #[test]
+    fn non_catalog_stat_anvil_screen_clears_stale_augment_overlay_even_when_unclicked() {
+        use crate::retention::{OcclusionPolicy, Retention};
+        use fuze_contract::{wire::TitleRead, CardSlots, Slot};
+
+        let known_offer = CardSlots::Three([
+            Slot::Known {
+                id: 2132,
+                name: "术士果汁盒".into(),
+                confidence: 0.99,
+            },
+            Slot::Known {
+                id: 3085,
+                name: "单曲红人".into(),
+                confidence: 0.99,
+            },
+            Slot::Known {
+                id: 2100,
+                name: "急速之追求".into(),
+                confidence: 0.99,
+            },
+        ]);
+        let unreadable = CardSlots::Three([Slot::Unreadable, Slot::Unreadable, Slot::Unreadable]);
+
+        // 1. All 3 slots read clean non-catalog titles (e.g. an unrecognized future Stat Anvil):
+        //    must immediately clear the stale previous augment offer instead of holding forever.
+        let mut r = Retention::default();
+        let open = r.apply_with_policy(
+            &known_offer,
+            TitleKind::Candidate,
+            1000,
+            OcclusionPolicy::UnclickedOpenScreen,
+        );
+        assert!(open.visible && !open.retained);
+        let all_non_catalog = CardSlots::Three([
+            TitleRead::NoCatalog,
+            TitleRead::NoCatalog,
+            TitleRead::NoCatalog,
+        ]);
+        let (kind, pol) = effective_retention_inputs(
+            &unreadable,
+            TitleKind::Unknown,
+            &all_non_catalog,
+            OcclusionPolicy::UnclickedOpenScreen,
+        );
+        let cleared = r.apply_with_policy(&unreadable, kind, 1200, pol);
+        assert!(!cleared.visible && !cleared.retained);
+
+        // 2. Two non-catalog titles + one empty (0 known slots) downgrades UnclickedOpenScreen
+        //    to Strict so stale overlays expire after short empty grace instead of hanging.
+        let mut r2 = Retention::default();
+        r2.apply_with_policy(
+            &known_offer,
+            TitleKind::Candidate,
+            1000,
+            OcclusionPolicy::UnclickedOpenScreen,
+        );
+        let two_non_catalog =
+            CardSlots::Three([TitleRead::NoCatalog, TitleRead::NoCatalog, TitleRead::Empty]);
+        let (kind2, pol2) = effective_retention_inputs(
+            &unreadable,
+            TitleKind::Unknown,
+            &two_non_catalog,
+            OcclusionPolicy::UnclickedOpenScreen,
+        );
+        assert_eq!(pol2, OcclusionPolicy::Strict);
+        let grace = r2.apply_with_policy(&unreadable, kind2, 1200, pol2);
+        assert!(grace.visible && grace.retained);
+        let expired = r2.apply_with_policy(&unreadable, kind2, 1700, pol2);
+        assert!(!expired.visible);
+
+        // 3. Real hover-tooltip occlusion (all Empty/LowConfidence OR 1+ Known slot still read)
+        //    keeps UnclickedOpenScreen protection intact.
+        let hover_empty =
+            CardSlots::Three([TitleRead::Empty, TitleRead::LowConfidence, TitleRead::Empty]);
+        let (kind3, pol3) = effective_retention_inputs(
+            &unreadable,
+            TitleKind::Unknown,
+            &hover_empty,
+            OcclusionPolicy::UnclickedOpenScreen,
+        );
+        assert_eq!(
+            (kind3, pol3),
+            (TitleKind::Unknown, OcclusionPolicy::UnclickedOpenScreen)
+        );
+        let partial_known = CardSlots::Three([
+            Slot::Known {
+                id: 2132,
+                name: "术士果汁盒".into(),
+                confidence: 0.99,
+            },
+            Slot::Unreadable,
+            Slot::Unreadable,
+        ]);
+        let (kind4, pol4) = effective_retention_inputs(
+            &partial_known,
+            TitleKind::Candidate,
+            &CardSlots::Three([TitleRead::Exact, TitleRead::NoCatalog, TitleRead::NoCatalog]),
+            OcclusionPolicy::UnclickedOpenScreen,
+        );
+        assert_eq!(
+            (kind4, pol4),
+            (TitleKind::Candidate, OcclusionPolicy::UnclickedOpenScreen)
         );
     }
 }
