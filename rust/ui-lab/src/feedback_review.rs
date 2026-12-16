@@ -23,12 +23,53 @@ pub fn run(output: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error
     maintenance.set_update_status("已是最新版本".into());
     let state = ui.global::<DiagnosticState>();
     state.set_log_status("日志：自动保存中 · 最多 3 × 256 KB · 队列丢弃 0 条".into());
-    for (width, section, name) in [
-        (1120., 0, "settings-general-1120"),
-        (920., 0, "settings-general-920"),
-        (1120., 1, "settings-maintenance-1120"),
-        (920., 1, "settings-maintenance-920"),
+    for (width, section, name, enabled, summary) in [
+        (
+            1120.,
+            0,
+            "settings-general-1120",
+            false,
+            "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。",
+        ),
+        (
+            920.,
+            0,
+            "settings-general-920",
+            false,
+            "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。",
+        ),
+        (
+            1120.,
+            1,
+            "public-update",
+            false,
+            "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。",
+        ),
+        (
+            1120.,
+            1,
+            "feedback-disabled",
+            false,
+            "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。",
+        ),
+        (
+            1120.,
+            1,
+            "feedback-queued",
+            true,
+            "脱敏摘要已入队等待上传 · 待传 1 份 · 最近报告 #284",
+        ),
+        (
+            920.,
+            1,
+            "settings-maintenance-920",
+            true,
+            "已开启 · 赛后自动同步脱敏摘要至 GitHub Issues · 最近报告 #284",
+        ),
     ] {
+        state.set_upload_enabled(enabled);
+        state.set_upload_has_report(enabled);
+        state.set_upload_summary(summary.into());
         ui.window().set_size(slint::LogicalSize::new(width, 860.));
         ui.set_settings_section(section);
         ui.set_scroll_y(0.);

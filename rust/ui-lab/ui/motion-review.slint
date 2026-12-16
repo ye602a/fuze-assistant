@@ -12,7 +12,7 @@ export component MotionReview inherits Window {
     out property <float> chevron-progress: disclosure.chevron-progress;
     out property <string> status-text: root.health == 3 ? "连接异常 · 等待重试" : root.health == 2 ? "部分卡位暂不可读" : root.health == 1 ? "识别正常 · 推荐已就绪" : "正在准备";
     entrance := PageEntrance { page: root.page; }
-    tabs := Tabs { x: 16px; y: 8px; width: 608px; labels: ["通用与浮窗", "更新与维护"]; current <=> root.page; }
+    tabs := Tabs { x: 16px; y: 8px; width: 608px; labels: ["总览", "战绩", "设置"]; current <=> root.page; }
     status := StatusSurface {
         x: 16px; y: 66px; width: 608px; height: 146px;
         fill: root.health == 0 ? #12324b : root.health == 1 ? #123d34 : root.health == 2 ? #49391b : #4b222b;
