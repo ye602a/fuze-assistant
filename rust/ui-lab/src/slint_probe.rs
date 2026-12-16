@@ -134,6 +134,9 @@ fn settings_dual_column_offscreen() {
     maintenance.set_can_clean(true);
     let diag = ui.global::<crate::DiagnosticState>();
     diag.set_log_status("日志：自动保存中 · 最多 3 × 256 KB · 队列丢弃 0 条".into());
+    diag.set_upload_enabled(true);
+    diag.set_upload_has_report(true);
+    diag.set_upload_summary("已开启 · 赛后自动同步脱敏摘要至 GitHub Issues · 最近报告 #284".into());
     ui.show().unwrap();
     for (name, section, w, h) in [
         ("settings-general-1120", 0, 1120u32, 860u32),

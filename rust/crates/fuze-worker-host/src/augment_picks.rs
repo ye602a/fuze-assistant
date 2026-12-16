@@ -36,7 +36,7 @@ pub struct Diagnostics {
 }
 
 const FRESH_MS: u64 = 900;
-const HUD_MS: u64 = 2000;
+const HUD_MS: u64 = 2500;
 const PANDORAS_BOX: u32 = 12317;
 /// Confirmed augments still known to be owned, not the history of all choices.
 pub type Owned = Arc<Vec<(u32, String)>>;
@@ -75,15 +75,37 @@ struct Pending {
     press: Press,
     at: u64,
 }
-impl Pending {
-    fn card(&self) -> &(u32, String) {
-        self.press.offer.cards[self.press.slot].as_ref().unwrap()
+struct Passive {
+    offer: Arc<Offer>,
+    at: u64,
+}
+enum Check {
+    Click(Arc<Pending>),
+    Visual(Arc<Offer>),
+}
+impl Check {
+    fn offer(&self) -> &Offer {
+        match self {
+            Self::Click(p) => &p.press.offer,
+            Self::Visual(offer) => offer,
+        }
     }
-    fn matches(&self, pixels: PickPixels<'_>) -> bool {
-        self.press.offer.screen == pixels.screen
-            && self.press.offer.visual.as_ref().is_some_and(|visual| {
-                visual.confirms(self.press.slot, self.card().0 == PANDORAS_BOX, pixels.hud)
-            })
+    fn matched_slot(&self, pixels: PickPixels<'_>) -> Option<usize> {
+        let offer = self.offer();
+        if offer.screen != pixels.screen {
+            return None;
+        }
+        let visual = offer.visual.as_ref()?;
+        match self {
+            Self::Click(p) => {
+                let slot = p.press.slot;
+                let transforms = offer.cards[slot].as_ref()?.0 == PANDORAS_BOX;
+                visual
+                    .confirms(slot, transforms, pixels.hud)
+                    .then_some(slot)
+            }
+            Self::Visual(_) => visual.confirm_any(&offer.cards, pixels.hud),
+        }
     }
 }
 #[derive(Default)]
@@ -92,6 +114,7 @@ pub(crate) struct Tracker {
     offer: Option<Arc<Offer>>,
     down: Option<Press>,
     pending: Option<Arc<Pending>>,
+    passive: Option<Passive>,
     owned: Owned,
     hwnd: isize,
     invalidated_at: u64,
@@ -99,14 +122,35 @@ pub(crate) struct Tracker {
 impl Tracker {
     fn lost_input(&mut self, at: u64) {
         if at > self.invalidated_at {
-            self.cancel();
+            self.unverified_input(at);
             self.invalidated_at = at;
         }
     }
     fn clear_offer(&mut self) {
         self.offer = None;
     }
+    fn retire_offer(&mut self, at: u64) {
+        if let Some(offer) = self.offer.take() {
+            if self.pending.is_none()
+                && self.down.is_none()
+                && offer.visual.is_some()
+                && at.saturating_sub(offer.at) <= HUD_MS
+            {
+                self.passive = Some(Passive { offer, at });
+            }
+        }
+    }
+    fn unverified_input(&mut self, at: u64) {
+        // WindowFromPoint may see an overlay. Never use its coordinates, but
+        // keep an independent HUD comparison if no click was in progress.
+        if self.down.is_some() || self.pending.is_some() {
+            self.cancel();
+        } else {
+            self.retire_offer(at);
+        }
+    }
     fn cancel(&mut self) {
+        self.passive = None;
         let had_press = self.down.take().is_some();
         if self.pending.take().is_some() || had_press {
             self.interrupted(Reason::Interrupted);
@@ -141,6 +185,11 @@ impl Tracker {
         if self.invalidated_at != 0 && at <= self.invalidated_at {
             return;
         }
+        // A reply captured before the panel closed cannot reopen that offer.
+        if self.passive.as_ref().is_some_and(|p| at <= p.at) {
+            return;
+        }
+        self.passive = None;
         if kind != TitleKind::Candidate {
             self.clear_offer();
             return;
@@ -172,7 +221,7 @@ impl Tracker {
     }
     fn pointer(&mut self, down: bool, point: Option<(i32, i32)>, at: u64) {
         let Some((x, y)) = point else {
-            self.cancel();
+            self.unverified_input(at);
             self.invalidated_at = at;
             return;
         };
@@ -206,6 +255,7 @@ impl Tracker {
                     .as_ref()
                     .is_some_and(|v| v.can_follow(press.slot, transforms))
                 {
+                    self.passive = None;
                     self.pending = Some(Arc::new(Pending { press, at }));
                 } else {
                     self.interrupted(Reason::HudUnavailable);
@@ -219,6 +269,13 @@ impl Tracker {
     }
     fn expire(&mut self, at: u64) {
         if self
+            .passive
+            .as_ref()
+            .is_some_and(|p| at.saturating_sub(p.at) > HUD_MS)
+        {
+            self.passive = None;
+        }
+        if self
             .pending
             .as_ref()
             .is_some_and(|p| at.saturating_sub(p.at) > HUD_MS)
@@ -227,35 +284,62 @@ impl Tracker {
             self.interrupted(Reason::HudTimeout);
         }
     }
+    fn awaiting_hud(&self) -> bool {
+        self.pending.is_some() || self.passive.is_some()
+    }
     fn capture_at(&mut self, scheduled: Option<u64>, next_capture: u64, at: u64) -> Option<u64> {
         // Also expire on duplicate/timeout frames, which never reach frame().
         self.expire(at);
         scheduled.map(|at| {
-            if self.pending.is_some() {
+            if self.awaiting_hud() {
                 at.min(next_capture)
             } else {
                 at
             }
         })
     }
-    fn frame(&mut self, evidence: Option<Evidence>, at: u64) -> Option<Arc<Pending>> {
-        if evidence != Some(Evidence::Visible) && at > self.invalidated_at {
-            self.clear_offer();
-        }
+    fn frame(&mut self, evidence: Option<Evidence>, at: u64) -> Option<Check> {
         self.expire(at);
+        if evidence != Some(Evidence::Visible) && at > self.invalidated_at {
+            self.retire_offer(at);
+        }
         // A capture already in flight when the click arrived cannot confirm its result.
-        self.pending.as_ref().filter(|p| at > p.at).cloned()
+        if let Some(p) = &self.pending {
+            return (at > p.at).then(|| Check::Click(p.clone()));
+        }
+        self.visual_offer(at).cloned().map(Check::Visual)
     }
-    fn confirm(&mut self, pending: &Arc<Pending>) -> bool {
-        if self
-            .pending
-            .as_ref()
-            .is_none_or(|live| !Arc::ptr_eq(live, pending))
-        {
+    fn visual_offer(&self, at: u64) -> Option<&Arc<Offer>> {
+        if self.pending.is_some() || self.down.is_some() || at <= self.invalidated_at {
+            return None;
+        }
+        // Compare before OCR replaces the offer, including a chained Visible frame.
+        let offer = if let Some(p) = &self.passive {
+            &p.offer
+        } else {
+            self.offer
+                .as_ref()
+                .filter(|o| at.saturating_sub(o.at) <= HUD_MS)?
+        };
+        (at > offer.at && offer.visual.is_some()).then_some(offer)
+    }
+    fn confirm(&mut self, check: &Check, slot: usize, captured: u64) -> bool {
+        let live = match check {
+            Check::Click(p) => self
+                .pending
+                .as_ref()
+                .is_some_and(|live| Arc::ptr_eq(live, p)),
+            Check::Visual(offer) => self
+                .visual_offer(captured)
+                .is_some_and(|live| Arc::ptr_eq(live, offer)),
+        };
+        if !live {
             return false;
         }
         self.pending = None;
-        let card = pending.card();
+        self.passive = None;
+        self.clear_offer();
+        let card = check.offer().cards[slot].as_ref().unwrap();
         if card.0 == PANDORAS_BOX {
             self.owned = Owned::default();
         } else if !self.owned.iter().any(|c| c.0 == card.0) {
@@ -324,18 +408,30 @@ impl Recorder {
         self.input.is_some() && self.error.is_none()
     }
     pub fn probe(&self) -> PickProbe {
-        if self.root.is_none() || self.error.is_some() {
-            PickProbe::Off
-        } else if self.lock_state().pending.is_some() {
+        if self.root.is_none() {
+            return PickProbe::Off;
+        }
+        let state = self.lock_state();
+        // Ask for the HUD before the evidence is known, so even the first
+        // frame without the panel can carry the new icon.
+        if state.awaiting_hud() || state.offer.as_ref().is_some_and(|o| o.visual.is_some()) {
             PickProbe::Click
         } else {
             PickProbe::Offer
         }
     }
-    /// Finish the observed click even if closing the popup already slowed recognition.
+    /// Finish HUD confirmation even if closing the popup already slowed recognition.
     /// None still means paused/disconnected/faulted; this never starts recognition.
     pub fn capture_at(&self, scheduled: Option<u64>, next_capture: u64) -> Option<u64> {
         self.lock_state().capture_at(scheduled, next_capture, now())
+    }
+    pub(crate) fn capture_delay(&self, delay: u64) -> u64 {
+        if self.lock_state().awaiting_hud() {
+            // Keep the Selection interval even when the screen gate enters Saving.
+            delay.min(120)
+        } else {
+            delay
+        }
     }
     pub fn frame(
         &mut self,
@@ -343,21 +439,27 @@ impl Recorder {
         pixels: Option<PickPixels<'_>>,
         captured: u64,
     ) -> bool {
-        let pending = {
+        let check = {
             let mut state = self.lock_state();
             state.lost_input(self.input_lost.load(Ordering::Acquire));
             state.frame(evidence, captured)
         };
-        let Some(pending) = pending else {
+        let Some(check) = check else {
             return false;
         };
+        let offer = check.offer();
         let client = self.target.as_ref().and_then(|w| w.client_viewport());
+        // Desktop capture can now be showing another application at the same
+        // coordinates. Wait for the game to return within the original window.
+        if matches!(check, Check::Visual(_)) && client.is_some_and(|vp| !vp.foreground) {
+            return false;
+        }
         if client.map(|vp| (vp.left, vp.top, vp.width, vp.height))
             != Some((
-                pending.press.offer.origin.0,
-                pending.press.offer.origin.1,
-                pending.press.offer.screen.0,
-                pending.press.offer.screen.1,
+                offer.origin.0,
+                offer.origin.1,
+                offer.screen.0,
+                offer.screen.1,
             ))
         {
             self.cancel();
@@ -365,10 +467,10 @@ impl Recorder {
         }
         // Keep pixel work outside the input lock. If another input cancelled
         // this attempt while we compared images, its result is now stale.
-        if pixels.is_some_and(|pixels| pending.matches(pixels)) {
+        if let Some(slot) = pixels.and_then(|pixels| check.matched_slot(pixels)) {
             let mut state = self.lock_state();
             state.lost_input(self.input_lost.load(Ordering::Acquire));
-            return state.confirm(&pending);
+            return state.confirm(&check, slot, captured);
         }
         false
     }
@@ -379,9 +481,6 @@ impl Recorder {
         pixels: Option<PickPixels<'_>>,
     ) -> Option<VisualSnapshot> {
         let root = self.root.as_ref()?;
-        if self.error.is_some() {
-            return None;
-        }
         let at = now();
         if self.target.as_ref().is_some_and(|w| !w.valid()) {
             self.target = None;
@@ -423,7 +522,7 @@ impl Recorder {
         snapshot: Option<VisualSnapshot>,
     ) {
         let at = now();
-        if self.root.is_none() || self.error.is_some() || kind != TitleKind::Candidate {
+        if self.root.is_none() || kind != TitleKind::Candidate {
             self.clear_offer();
             return;
         }
@@ -449,13 +548,10 @@ impl Recorder {
             self.cancel();
             return;
         }
-        if self.input.is_none() {
+        if self.input.is_none() && self.error.is_none() {
             match native::Observer::start(self.shared.clone(), self.input_lost.clone()) {
                 Ok(input) => self.input = Some(input),
-                Err(error) => {
-                    self.error = Some(error);
-                    return;
-                }
+                Err(error) => self.error = Some(error),
             }
         }
         let mut state = self.lock_state();

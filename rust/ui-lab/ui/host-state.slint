@@ -17,6 +17,12 @@ export global DiagnosticState {
     in-out property <bool> busy: false;
     in-out property <[string]> rows;
     in-out property <string> summary: "本次启动尚未收到状态；仅存内存，退出后清空。";
+    in-out property <bool> upload-enabled: false;
+    in-out property <bool> upload-busy: false;
+    in-out property <bool> upload-needs-token: false;
+    in-out property <bool> upload-has-report: false;
+    in-out property <string> upload-summary: "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。";
+    in-out property <string> upload-notice;
     callback action(string);
 }
 export global MaintenanceState {

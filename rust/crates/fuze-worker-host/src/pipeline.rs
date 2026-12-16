@@ -902,10 +902,11 @@ impl Pipeline {
                 let screen = evidence.map(|e| (e, self.screen_gate.observe(e, now)));
                 let screen_closed = screen.as_ref().is_some_and(|(_, decision)| decision.closed);
                 if screen_closed {
+                    // Only retire the display. The HUD may update on a later frame.
                     self.clear_selection()?;
                 }
                 if !recognition_due {
-                    // Pending-click confirmation or fast pixel dismissal while OCR is in flight:
+                    // HUD confirmation or fast pixel dismissal while OCR is in flight:
                     // never start an overlapping OCR job.
                     if screen_closed {
                         self.session.screen_probe(false, true, now);
@@ -1033,7 +1034,7 @@ impl Pipeline {
                 let (mode, interval, _) = self.scheduling();
                 let delay =
                     capture_delay(capture.source(), fast_active, mode, interval).unwrap_or(500);
-                self.next_capture_at = self.now().saturating_add(delay);
+                self.next_capture_at = self.now().saturating_add(self.picks.capture_delay(delay));
                 Ok(None)
             }
         })();
@@ -1041,7 +1042,7 @@ impl Pipeline {
             // The first visible frame can move the gate into Selection while being processed.
             let (mode, interval, _) = self.scheduling();
             if let Some(delay) = capture_delay(capture.source(), fast_active, mode, interval) {
-                self.next_capture_at = at.saturating_add(delay);
+                self.next_capture_at = at.saturating_add(self.picks.capture_delay(delay));
             }
         }
         if diagnostic_due

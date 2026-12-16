@@ -6,6 +6,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+const MAX_PICTURES: usize = 192;
+const MAX_RETRY_KEYS: usize = 192;
+
 pub struct Cache {
     memory: HashMap<String, Arc<Picture>>,
     root: Option<PathBuf>,
@@ -65,7 +68,8 @@ impl Cache {
             self.failed(&key, Instant::now());
         }
         let pic = Arc::new(result.ok()?);
-        if self.memory.len() >= 192 {
+        self.retry.remove(&key);
+        if self.memory.len() >= MAX_PICTURES {
             self.memory.clear();
         }
         self.memory.insert(key, pic.clone());
@@ -76,6 +80,18 @@ impl Cache {
     }
     fn failed(&mut self, key: &str, now: Instant) {
         let attempt = self.retry.get(key).map_or(1, |(_, n)| n.saturating_add(1));
+        // The records worker reuses its cache across requests without begin_request().
+        // Evict the earliest deadline only when adding a new key.
+        if attempt == 1 && self.retry.len() >= MAX_RETRY_KEYS {
+            if let Some(earliest) = self
+                .retry
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                self.retry.remove(&earliest);
+            }
+        }
         self.retry.insert(
             key.into(),
             (
@@ -106,6 +122,36 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failures_are_bounded_even_without_request_resets() {
+        let mut c = Cache::new(true);
+        let now = Instant::now();
+        for i in 0..MAX_RETRY_KEYS {
+            c.failed(&format!("v|{i}"), now + Duration::from_secs(i as u64));
+        }
+        c.failed("v|1", now + Duration::from_secs(3));
+        assert_eq!(c.retry.len(), MAX_RETRY_KEYS);
+        assert_eq!(c.retry["v|1"].1, 2);
+        c.failed("new|icon", now + Duration::from_secs(200));
+        assert_eq!(c.retry.len(), MAX_RETRY_KEYS);
+        assert!(!c.retry.contains_key("v|0"));
+        assert!(c.retry.contains_key("new|icon"));
+    }
+
+    #[test]
+    fn successful_decode_drops_backoff_and_version_churn_is_bounded() {
+        let mut c = Cache::new(true);
+        let url = "https://cdn.dtodo.cn/hextech/champion-icons/1.png";
+        let key = format!("0|{url}");
+        c.failed(&key, Instant::now());
+        for i in 0..=MAX_PICTURES {
+            c.get(url, &i.to_string(), false, &|| false).unwrap();
+            assert!(c.memory.len() <= MAX_PICTURES);
+        }
+        assert!(c.retry.is_empty());
+        assert!(!c.memory.contains_key(&key));
+    }
+
     #[test]
     fn a_failed_image_does_not_block_other_images_and_retries_are_bounded() {
         let mut c = Cache::new(true);

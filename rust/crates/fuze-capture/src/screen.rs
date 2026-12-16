@@ -245,14 +245,13 @@ impl<D: ScreenDriver> ScreenCapture<D> {
                     // A static display can stop delivering dirty frames. Periodically verify
                     // through bitmap too, so a silently dead stream cannot block the whole match.
                     let deadline = if self.seen { 8_000 } else { 2_000 };
-                    if now.saturating_sub(self.waiting_since) < deadline {
-                        // During recovery keep using the functioning bitmap until the stream yields a frame.
-                        if !self.bitmap {
-                            return Ok(FrameStatus::Timeout);
-                        }
-                    } else {
+                    if now.saturating_sub(self.waiting_since) >= deadline {
                         self.failed(now, "screen-timeout");
+                    } else if self.seen {
+                        return Ok(FrameStatus::Timeout);
                     }
+                    // Until the first presentation, serve GDI without stopping DXGI
+                    // or extending the startup deadline (including after a rebind).
                 }
                 Ok(FrameStatus::Suspended) => self.failed(now, "screen-frame"),
                 Err(error) if error.to_string() == "desktop-output-moved" => {
@@ -502,13 +501,52 @@ mod tests {
         assert_eq!(c.driver.bitmaps, 2);
     }
     #[test]
+    fn startup_serves_bitmap_until_a_real_presentation_without_black_frame_cooldown() {
+        let mut c = capture();
+        c.driver.black = true;
+        for (now, status) in [(0, FrameStatus::Duplicate), (100, FrameStatus::Timeout)] {
+            c.driver.frame = status;
+            assert_eq!(
+                c.next_at(now, Duration::ZERO, Layout::Three).unwrap(),
+                FrameStatus::Ready
+            );
+            assert_eq!(c.source(), "screen-bitmap");
+            assert!(c.titles().unwrap().has_lit_pixel());
+            assert_eq!(c.fallback(), None);
+            assert!(c.fallback_details().is_none());
+            assert!(!c.seen);
+        }
+        c.driver.black = false;
+        c.driver.frame = FrameStatus::Ready;
+        c.next_at(200, Duration::ZERO, Layout::Three).unwrap();
+        assert_eq!(c.source(), "screen-stream");
+        assert_eq!(c.key(), (2, 3));
+        assert_eq!(
+            (c.driver.starts, c.driver.stops, c.driver.bitmaps),
+            (1, 0, 2)
+        );
+        c.driver.frame = FrameStatus::Duplicate;
+        assert_eq!(
+            c.next_at(300, Duration::ZERO, Layout::Three).unwrap(),
+            FrameStatus::Timeout
+        );
+        assert!(c.titles().is_err());
+        assert_eq!(c.key(), (2, 3));
+        assert_eq!(c.driver.bitmaps, 2);
+    }
+
+    #[test]
     fn startup_stall_black_frames_and_stalled_active_stream_do_not_wait_forever() {
         let mut c = capture();
         c.driver.frame = FrameStatus::Timeout;
         assert_eq!(
             c.next_at(0, Duration::ZERO, Layout::Three).unwrap(),
-            FrameStatus::Timeout
+            FrameStatus::Ready
         );
+        assert_eq!(c.fallback(), None);
+        c.driver.frame = FrameStatus::Duplicate;
+        c.next_at(1_999, Duration::ZERO, Layout::Three).unwrap();
+        assert_eq!(c.driver.stops, 0);
         assert_eq!(
             c.next_at(2_000, Duration::ZERO, Layout::Three).unwrap(),
             FrameStatus::Ready
