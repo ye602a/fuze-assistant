@@ -108,34 +108,65 @@ fn release_label_offscreen() {
 }
 
 #[test]
-fn recognition_log_settings_offscreen() {
+fn settings_dual_column_offscreen() {
     // Actual Slint layout, in memory only: no HWND, engine, desktop pixels or network.
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
     let ui = Workbench::new().unwrap();
     ui.set_page(2);
-    ui.set_settings_section(2);
-    ui.global::<crate::HostState>().set_connected(true);
-    ui.global::<crate::HostState>().set_offline(false);
+    let host = ui.global::<crate::HostState>();
+    host.set_connected(true);
+    host.set_offline(false);
+    host.set_can_show_reference(true);
+    host.set_data_version("16.24 · 2026-12-16".into());
+    host.set_preferences(crate::host_bridge::rows(
+        &fuze_worker_host::preferences::Preferences::default(),
+    ));
+    let shell = ui.global::<crate::ShellState>();
+    shell.set_attached(true);
+    shell.set_tray_hint("已启用：点击关闭将留在系统托盘待命。".into());
+    shell.set_hotkey_hint("已启用：Ctrl + Shift + F8 随时暂停/恢复。".into());
+    let maintenance = ui.global::<crate::MaintenanceState>();
+    maintenance.set_attached(true);
+    maintenance.set_current_version("0.8.3".into());
+    maintenance.set_update_status("已是最新版本 · 无需更新".into());
+    maintenance.set_storage_summary("本地缓存约 14.2 MB，可回收 3.8 MB。".into());
+    maintenance.set_can_clean(true);
+    let diag = ui.global::<crate::DiagnosticState>();
+    diag.set_log_status("日志：自动保存中 · 最多 3 × 256 KB · 队列丢弃 0 条".into());
     ui.show().unwrap();
-    window.set_size(slint::PhysicalSize::new(920, 760));
-    for (name, enabled, message) in [
-        ("disabled", false, "本次运行已关闭，已有文件保留；下次启动默认开启。 已保存 0 条，队列繁忙跳过 0 条。"),
-        ("enabled", true, "已开启，等待前台主屏游戏画面；关闭或退出后停止采样。 已保存 12 条，队列繁忙跳过 0 条。"),
-        ("limit", false, "已到 1200 条或 256 MiB 上限，请先移走目录内的旧记录，再重启后开启。 已保存 1200 条，队列繁忙跳过 0 条。"),
+    for (name, section, w, h) in [
+        ("settings-general-1120", 0, 1120u32, 860u32),
+        ("settings-maintenance-1120", 1, 1120u32, 860u32),
+        ("settings-general-920", 0, 920u32, 760u32),
+        ("settings-maintenance-920", 1, 920u32, 760u32),
     ] {
-        let state = ui.global::<crate::DiagnosticState>();
-        state.set_screenshots_enabled(enabled);
-        state.set_screenshots_recent(enabled);
-        state.set_screenshots_status(message.into());
-        ui.set_scroll_y(-360.);
-        let mut pixels = vec![Rgb8Pixel::default(); 920 * 760];
+        ui.set_settings_section(section);
+        ui.set_scroll_y(0.);
+        window.set_size(slint::PhysicalSize::new(w, h));
+        let mut pixels = vec![Rgb8Pixel::default(); (w * h) as usize];
         window.request_redraw();
-        window.draw_if_needed(|r| { r.render(&mut pixels, 920); });
+        window.draw_if_needed(|r| {
+            r.render(&mut pixels, w as usize);
+        });
+        slint::platform::update_timers_and_animations();
+        window.request_redraw();
+        window.draw_if_needed(|r| {
+            r.render(&mut pixels, w as usize);
+        });
         assert!(pixels.iter().filter(|p| p.g > 20).count() > 100_000);
         if let Some(output) = std::env::var_os("FUZE_CAPTURE_REVIEW") {
-            image::save_buffer(std::path::Path::new(&output).join(format!("captures-{name}.png")),
-                &pixels.iter().flat_map(|p|[p.r,p.g,p.b]).collect::<Vec<_>>(), 920,760,image::ColorType::Rgb8).unwrap();
+            image::save_buffer(
+                std::path::Path::new(&output).join(format!("{name}.png")),
+                &pixels
+                    .iter()
+                    .flat_map(|p| [p.r, p.g, p.b])
+                    .collect::<Vec<_>>(),
+                w,
+                h,
+                image::ColorType::Rgb8,
+            )
+            .unwrap();
         }
     }
 }
@@ -271,7 +302,6 @@ pub fn native_review(
                 ("settings", 2, 0, false, false),
                 ("settings-bottom", 2, 0, true, false),
                 ("settings-data", 2, 1, false, false),
-                ("settings-help", 2, 2, false, false),
                 ("history-empty", 1, 0, false, false),
                 ("history-sample", 1, 0, false, true),
             ] {

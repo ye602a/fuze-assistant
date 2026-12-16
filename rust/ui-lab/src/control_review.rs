@@ -281,9 +281,6 @@ fn bind(ui: &Workbench, events: &Events) {
     ui.global::<DiagnosticState>()
         .on_action(move |v| e.borrow_mut().push(format!("diagnostic:{v}")));
     let e = events.clone();
-    ui.global::<DiagnosticState>()
-        .on_upload_action(move |v| e.borrow_mut().push(format!("upload:{v}")));
-    let e = events.clone();
     ui.global::<RecordState>()
         .on_action(move |v, i| e.borrow_mut().push(format!("record:{v}:{i}")));
     let e = events.clone();
@@ -303,7 +300,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     let s = ui.global::<HostState>();
     let m = ui.global::<MaintenanceState>();
     let r = ui.global::<RecordState>();
-    let d = ui.global::<DiagnosticState>();
+    let _d = ui.global::<DiagnosticState>();
     s.set_connected(true);
     s.set_can_show_reference(true);
     s.set_offline(false);
@@ -430,7 +427,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     );
     ui.set_page(2);
     ui.set_scroll_y(0.);
-    for (label, section) in [("数据与更新", 1), ("帮助与反馈", 2), ("常用设置", 0)] {
+    for (label, section) in [("更新与维护", 1), ("通用与浮窗", 0)] {
         a.click(ui, label, None);
         a.check(
             label,
@@ -448,6 +445,13 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
             "查看字段详情",
             "移除旧更新令牌",
             "界面语言",
+            "旧设置迁移",
+            "选择旧设置并预览",
+            "帮助与反馈",
+            "查看最近状态",
+            "本地识别截图录制",
+            "每局自动上传到公开 Issues",
+            "配置上传令牌",
         ] {
             a.check(
                 &format!("普通设置移除 {removed}"),
@@ -459,14 +463,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
             );
         }
     }
-    a.click(ui, "数据与更新", None);
-    a.check(
-        "维护默认收起",
-        target(ui, "扫描本地占用").is_err() && target(ui, "选择旧设置并预览").is_err(),
-        "secondary tools collapsed",
-    );
-    a.click(ui, "存储管理", None);
-    a.click(ui, "旧设置迁移", None);
+    a.click(ui, "更新与维护", None);
     for (label, command) in [
         ("检查更新", "check"),
         ("更新并重启", "install"),
@@ -480,9 +477,19 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
         target(ui, "设置私有授权").is_err() && target(ui, "使用私有更新频道").is_err(),
         "public channel has no credential entry or private toggle",
     );
-    a.click(ui, "选择旧设置并预览", Some("record:import-settings:0"));
     a.click(ui, "检查数据更新", Some("host:data-update"));
-    a.click(ui, "常用设置", None);
+    a.click(ui, "导出脱敏反馈", Some("diagnostic:export"));
+    a.click(ui, "打开日志目录", Some("diagnostic:open-logs"));
+    a.click(ui, "GitHub 反馈", Some("diagnostic:open-issues"));
+    a.check(
+        "日志正常时隐藏重试",
+        target(ui, "重试日志").is_err(),
+        "retry only after a log failure",
+    );
+    ui.global::<crate::DiagnosticState>().set_log_retry(true);
+    a.click(ui, "重试日志", Some("diagnostic:retry-log"));
+    ui.global::<crate::DiagnosticState>().set_log_retry(false);
+    a.click(ui, "通用与浮窗", None);
     a.check(
         "进阶选项默认收起",
         target(ui, "识别后端").is_err(),
@@ -517,86 +524,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     a.click(ui, "恢复自动连接", Some("directory:"));
     a.click(ui, "收起进阶与兼容选项", None);
     a.click(ui, "重开局内资料", Some("host:show-reference"));
-    a.click(ui, "帮助与反馈", None);
-    a.click(ui, "查看最近状态", None);
-    a.check(
-        "最近状态展开",
-        ui.global::<crate::DiagnosticState>().get_open(),
-        "local diagnostic disclosure",
-    );
-    a.click(ui, "收起最近状态", None);
-    a.click(ui, "导出脱敏反馈", Some("diagnostic:export"));
-    a.click(ui, "打开日志目录", Some("diagnostic:open-logs"));
-    a.check(
-        "日志正常时隐藏重试",
-        target(ui, "重试日志").is_err(),
-        "retry only after a log failure",
-    );
-    ui.global::<crate::DiagnosticState>().set_log_retry(true);
-    a.click(ui, "重试日志", Some("diagnostic:retry-log"));
-    ui.global::<crate::DiagnosticState>().set_log_retry(false);
-    a.check(
-        "公开反馈默认收起",
-        target(ui, "配置上传令牌").is_err(),
-        "advanced feedback controls hidden",
-    );
-    a.click(
-        ui,
-        "开发者调试与问题上报（识别截图录制 · GitHub 诊断上传）",
-        None,
-    );
-    a.click(ui, "展开公开诊断反馈", None);
-    d.set_upload_ready(true);
-    d.set_upload_has_report(true);
-    for (label, action) in [
-        ("每局自动上传到公开 Issues", "toggle"),
-        ("获取上传令牌", "help"),
-        ("配置上传令牌", "configure"),
-        ("验证授权", "verify"),
-        ("重试待传报告", "retry"),
-        ("查看报告", "open"),
-        ("删除上传令牌", "remove"),
-    ] {
-        a.click(ui, label, Some(&format!("upload:{action}")));
-    }
-    a.click(ui, "补传最近对局", None);
-    a.check(
-        "补传必须确认",
-        d.get_upload_confirm() && a.events.borrow().is_empty(),
-        "opening confirmation performs no upload",
-    );
-    a.click(ui, "取消", None);
-    a.check(
-        "取消补传不上传",
-        !d.get_upload_confirm() && a.events.borrow().is_empty(),
-        "cancel closes confirmation only",
-    );
-    a.click(ui, "补传最近对局", None);
-    a.click_once(ui, "确认公开补传", Some("upload:recover"));
-    a.check(
-        "补传确认关闭",
-        !d.get_upload_confirm(),
-        "callback recorded only; no host or network attached",
-    );
-    d.set_upload_busy(true);
-    for label in [
-        "每局自动上传到公开 Issues",
-        "获取上传令牌",
-        "配置上传令牌",
-        "正在验证…",
-        "补传最近对局",
-        "重试待传报告",
-        "删除上传令牌",
-    ] {
-        a.disabled(ui, label);
-    }
-    d.set_upload_busy(false);
-    s.set_running(true);
-    a.disabled(ui, "补传最近对局");
-    s.set_running(false);
-    a.click(ui, "收起公开诊断反馈", None);
-    a.click(ui, "收起开发者调试与问题上报", None);
-    a.click(ui, "数据与更新", None);
+    a.click(ui, "更新与维护", None);
     for kind in ["clean", "available"] {
         m.set_confirmation(kind.into());
         a.click(ui, "取消", Some("maintenance:cancel"));
@@ -623,21 +551,16 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
         m.set_confirmation("".into());
     }
     s.set_running(true);
-    a.click(ui, "帮助与反馈", None);
     a.disabled(ui, "导出脱敏反馈");
-    a.click(ui, "数据与更新", None);
     a.click(ui, "检查更新", Some("maintenance:check"));
     a.click(ui, "扫描本地占用", Some("maintenance:scan"));
     a.disabled(ui, "清理可回收文件");
     a.click(ui, "检查数据更新", Some("host:data-update"));
-    a.click(ui, "暂停并管理", Some("host:toggle-running"));
     s.set_running(false);
     for (mode, offline, busy) in [("服务忙", false, true), ("离线", true, false)] {
         s.set_offline(offline);
         s.set_busy(busy);
-        for label in ["检查数据更新", "选择旧设置并预览"] {
-            a.disabled(ui, label);
-        }
+        a.disabled(ui, "检查数据更新");
         a.check(
             mode,
             true,

@@ -202,7 +202,7 @@ impl Review {
         if !ui.global::<HostState>().get_notice().contains("隔离验证") {
             return Err("feedback-offline-boundary".into());
         }
-        for action in ["open-logs", "retry-log"] {
+        for action in ["open-logs", "retry-log", "open-issues"] {
             ui.global::<crate::DiagnosticState>()
                 .invoke_action(action.into());
             if !ui.global::<HostState>().get_notice().contains("隔离验证") {
@@ -212,12 +212,8 @@ impl Review {
         ui.global::<HostState>().set_notice("".into());
         ui.set_feedback("".into());
         ui.set_page(2);
-        ui.set_settings_section(2);
+        ui.set_settings_section(1);
         ui.set_scroll_y(0.);
-        #[cfg(feature = "ui-audit")]
-        crate::control_review::hit(ui, "查看最近状态")?;
-        #[cfg(not(feature = "ui-audit"))]
-        ui.global::<crate::DiagnosticState>().set_open(true);
         save(ui, &output.join("closure-feedback.png"))?;
         claim.set_details_open(true);
         save(ui, &output.join("closure-diagnostics.png"))?;

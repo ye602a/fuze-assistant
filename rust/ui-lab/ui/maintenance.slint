@@ -1,47 +1,127 @@
 import { HostState, MaintenanceState } from "host-state.slint";
 import { Theme, ActivityFill, Label, Action, Panel, SectionTitle } from "components.slint";
-export component MaintenancePage inherits VerticalLayout {
-    in property <float> entrance: 1;
-    spacing: 12px;
-    Panel { height: update-content.preferred-height + 40px; entrance: root.entrance;
-        update-content := VerticalLayout { x: 21px; y: 20px; width: parent.width - 42px; height: self.preferred-height; spacing: 14px;
-            Rectangle { height: 64px;
-                SectionTitle { x: 0px; y: 0px; height: 26px; text: "软件更新"; }
-                Label { x: 0px; y: 32px; width: parent.width - 180px; height: 32px; text: MaintenanceState.current-version; font-size: 22px; font-weight: 700; }
-                Action { x: parent.width - 150px; y: 30px; width: 150px; height: 34px; busy: MaintenanceState.busy; label: MaintenanceState.busy ? "正在处理…" : "检查更新"; enabled: MaintenanceState.attached && !MaintenanceState.busy; clicked => { MaintenanceState.action("check"); } }
+
+export component UpdateCard inherits Panel {
+    in property <float> card-entrance: 1;
+    entrance: root.card-entrance;
+    preferred-height: max(124px, update-content.preferred-height + 36px);
+    min-height: 124px;
+    update-content := VerticalLayout {
+        x: 20px; y: 18px; width: parent.width - 40px; height: self.preferred-height; spacing: 10px;
+        Rectangle {
+            height: 62px;
+            SectionTitle { x: 0px; y: 0px; height: 24px; text: "软件版本"; }
+            Label {
+                x: 0px; y: 30px; width: parent.width - 144px; height: 30px;
+                text: MaintenanceState.current-version;
+                font-size: root.width < 410px ? 17px : 20px; font-weight: 700; color: Theme.gold-bright;
             }
-            if MaintenanceState.update-status != "": Label { width: parent.width; height: self.preferred-height; text: MaintenanceState.update-status; wrap: word-wrap; color: MaintenanceState.installable || MaintenanceState.updating ? Theme.blue : Theme.muted; font-size: 13px; }
-            if MaintenanceState.updating && MaintenanceState.update-detail != "": Label { width: parent.width; height: self.preferred-height; text: MaintenanceState.update-detail; wrap: word-wrap; color: Theme.muted; font-size: 11.5px; }
-            if MaintenanceState.installable && !MaintenanceState.updating && MaintenanceState.update-notes != "": Rectangle {
-                height: notes.preferred-height + 24px; background: Theme.background; border-radius: 6px;
-                notes := Label { x: 12px; y: 12px; width: parent.width - 24px; height: self.preferred-height; wrap: word-wrap; text: MaintenanceState.update-notes; color: Theme.ivory; font-size: 12px; }
-            }
-            if MaintenanceState.installable && !MaintenanceState.updating: HorizontalLayout { height: 38px; spacing: 16px;
-                Action { width: 150px; horizontal-stretch: 0; primary: true; label: "更新并重启"; enabled: !MaintenanceState.busy; clicked => { MaintenanceState.action("install"); } }
-                Label { text: "后台并发增量下载，完成后平滑切换并重启。"; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
-            }
-            if MaintenanceState.updating: HorizontalLayout { height: 34px; spacing: 12px;
-                Action { width: 112px; horizontal-stretch: 0; label: "取消更新"; enabled: MaintenanceState.update-cancellable; clicked => { MaintenanceState.action("cancel-update"); } }
-                Label { text: MaintenanceState.update-cancellable ? "下载期间可随时取消，当前识别继续运行。" : "即将切换至新版本，请稍候…"; wrap: word-wrap; color: Theme.muted; font-size: 12px; }
+            Action {
+                x: parent.width - 134px; y: 26px; width: 134px; min-width: 0px; height: 34px;
+                busy: MaintenanceState.busy;
+                label: MaintenanceState.busy ? "正在处理…" : "检查更新";
+                enabled: MaintenanceState.attached && !MaintenanceState.busy;
+                clicked => { MaintenanceState.action("check"); }
             }
         }
-        if MaintenanceState.updating: ActivityFill { x: 1px; y: parent.height - 5px; width: parent.width - 2px; height: 4px; active: true; fraction: MaintenanceState.update-fraction; }
-    }
-    Action { label: MaintenanceState.storage-open ? "收起存储管理" : "存储管理"; clicked => { MaintenanceState.storage-open = !MaintenanceState.storage-open; } }
-    if MaintenanceState.storage-open: Panel { height: storage-content.preferred-height + 40px; entrance: root.entrance; entrance-group: 1;
-        storage-content := VerticalLayout { x: 21px; y: 20px; width: parent.width - 42px; height: self.preferred-height; spacing: 14px;
-            SectionTitle { height: 26px; text: "存储管理"; }
-            if MaintenanceState.storage-summary != "": Label { width: parent.width; height: self.preferred-height; wrap: word-wrap; text: MaintenanceState.storage-summary; color: Theme.muted; font-size: 12px; }
-            if MaintenanceState.storage-rows.length > 0: VerticalLayout { height: MaintenanceState.storage-rows.length * 30px; spacing: 0px;
-                for row in MaintenanceState.storage-rows: Label { height: 30px; text: row; font-size: 13px; }
+        if MaintenanceState.update-status != "": Label {
+            width: parent.width; height: self.preferred-height;
+            text: MaintenanceState.update-status; wrap: word-wrap;
+            color: MaintenanceState.installable || MaintenanceState.updating ? Theme.blue : Theme.muted;
+            font-size: 12px;
+        }
+        if MaintenanceState.updating && MaintenanceState.update-detail != "": Label {
+            width: parent.width; height: self.preferred-height;
+            text: MaintenanceState.update-detail; wrap: word-wrap;
+            color: Theme.muted; font-size: 11.5px;
+        }
+        if MaintenanceState.installable && !MaintenanceState.updating && MaintenanceState.update-notes != "": Rectangle {
+            height: notes.preferred-height + 20px;
+            background: #08151b; border-width: 1px; border-color: Theme.gold-deep; border-radius: 3px;
+            notes := Label {
+                x: 12px; y: 10px; width: parent.width - 24px; height: self.preferred-height;
+                wrap: word-wrap; text: MaintenanceState.update-notes; color: Theme.ivory; font-size: 11.5px;
             }
-            HorizontalLayout { height: 36px; spacing: 10px;
-                Action { label: "扫描本地占用"; enabled: MaintenanceState.attached && !MaintenanceState.busy; clicked => { MaintenanceState.action("scan"); } }
-                if MaintenanceState.can-clean: Action { label: "清理可回收文件"; enabled: !MaintenanceState.busy && !HostState.running; clicked => { MaintenanceState.action("clean"); } }
+        }
+        if MaintenanceState.installable && !MaintenanceState.updating: HorizontalLayout {
+            height: 34px; spacing: 12px;
+            Action {
+                width: 136px; horizontal-stretch: 0; primary: true;
+                label: "更新并重启"; enabled: !MaintenanceState.busy;
+                clicked => { MaintenanceState.action("install"); }
+            }
+            Label {
+                text: "后台并发增量下载，完成后无缝重启。";
+                wrap: word-wrap; color: Theme.muted; font-size: 11.5px;
+            }
+        }
+        if MaintenanceState.updating: HorizontalLayout {
+            height: 34px; spacing: 12px;
+            Action {
+                width: 108px; horizontal-stretch: 0;
+                label: "取消更新"; enabled: MaintenanceState.update-cancellable;
+                clicked => { MaintenanceState.action("cancel-update"); }
+            }
+            Label {
+                text: MaintenanceState.update-cancellable ? "下载期间可随时取消。" : "即将切换至新版本，请稍候…";
+                wrap: word-wrap; color: Theme.muted; font-size: 11.5px;
+            }
+        }
+    }
+    if MaintenanceState.updating: ActivityFill {
+        x: 1px; y: parent.height - 5px; width: parent.width - 2px; height: 4px;
+        active: true; fraction: MaintenanceState.update-fraction;
+    }
+}
+
+export component StorageCard inherits Panel {
+    in property <float> card-entrance: 1;
+    entrance: root.card-entrance;
+    entrance-group: 1;
+    height: storage-content.preferred-height + 36px;
+    storage-content := VerticalLayout {
+        x: 20px; y: 18px; width: parent.width - 40px; height: self.preferred-height; spacing: 12px;
+        Rectangle {
+            height: 34px;
+            SectionTitle { x: 0px; y: 5px; height: 24px; text: "本地存储"; }
+            HorizontalLayout {
+                x: parent.width - (MaintenanceState.can-clean ? 286px : 136px);
+                y: 0px;
+                width: MaintenanceState.can-clean ? 286px : 136px;
+                height: 34px;
+                spacing: 10px;
+                Action {
+                    width: 136px; height: 34px;
+                    label: "扫描本地占用";
+                    enabled: MaintenanceState.attached && !MaintenanceState.busy;
+                    clicked => { MaintenanceState.action("scan"); }
+                }
+                if MaintenanceState.can-clean: Action {
+                    width: 140px; height: 34px;
+                    label: "清理可回收文件";
+                    enabled: !MaintenanceState.busy && !HostState.running;
+                    clicked => { MaintenanceState.action("clean"); }
+                }
+            }
+        }
+        if MaintenanceState.storage-summary != "": Label {
+            width: parent.width; height: self.preferred-height; wrap: word-wrap;
+            text: HostState.running && MaintenanceState.can-clean ? MaintenanceState.storage-summary + "（清理前请先暂停识别）" : MaintenanceState.storage-summary;
+            color: Theme.muted; font-size: 12px;
+        }
+        if MaintenanceState.storage-rows.length > 0: Rectangle {
+            height: rows-box.preferred-height + 16px;
+            background: #08151b; border-width: 1px; border-color: #1c363e; border-radius: 3px;
+            rows-box := VerticalLayout {
+                x: 12px; y: 8px; width: parent.width - 24px; height: self.preferred-height; spacing: 2px;
+                for row in MaintenanceState.storage-rows: Label {
+                    height: 24px; text: row; color: Theme.ivory; font-size: 12px;
+                }
             }
         }
     }
 }
+
 export component MaintenanceConfirm inherits Rectangle {
     in property <bool> opened: MaintenanceState.confirmation != "";
     out property <bool> cancel-focused: cancel.focused;

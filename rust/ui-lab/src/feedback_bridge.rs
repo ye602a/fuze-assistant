@@ -12,8 +12,9 @@ use std::{
     thread::JoinHandle,
 };
 
+const ISSUES_URL: &str = "https://github.com/ye602a/fuze-assistant/issues";
+
 pub struct Binding {
-    upload: Rc<RefCell<crate::feedback_upload_bridge::Binding>>,
     recorder: crate::feedback::Recorder,
     pending: Option<(Receiver<Result<(), &'static str>>, JoinHandle<()>)>,
     session: Rc<Session>,
@@ -22,16 +23,7 @@ pub struct Binding {
 }
 impl Binding {
     pub fn poll(&mut self, ui: &Workbench, status: &Status, offline: bool) {
-        self.upload.borrow_mut().poll(ui, status);
         let state = ui.global::<DiagnosticState>();
-        let (enabled, recent, message) = self.session.screenshot_status();
-        state.set_screenshots_enabled(enabled);
-        state.set_screenshots_recent(recent);
-        state.set_screenshots_status(if offline {
-            "隔离验证不采集画面，不写入个人目录。".into()
-        } else {
-            message.into()
-        });
         if let Some(journal) = &mut self.journal {
             journal.observe(status);
         }
@@ -84,7 +76,6 @@ impl Binding {
         }
     }
     pub fn finish(&mut self) {
-        self.upload.borrow_mut().finish();
         if let Some(journal) = &mut self.journal {
             journal.stop();
         }
@@ -109,11 +100,12 @@ fn notice(ui: &Workbench, result: Result<(), &'static str>) {
             Err("export-create-new") => "该位置无法新建文件，可能已存在同名文件；请换一个文件名。",
             Err("export-dialog") => "保存窗口未能打开；没有写入文件，请稍后重试。",
             Err("export-path") => "请选择可写的本地文件夹，使用 .json 文件名。",
-            Err("frontend-offline-operation") => "隔离验证不会打开系统保存窗口。",
+            Err("frontend-offline-operation") => "隔离验证不会打开外部窗口或系统目录。",
             Err("export-log-partial") => {
                 "反馈已保存，但持久化日志有缺失或损坏，文件已注明；可检查日志状态后再导出。"
             }
             Err("log-open") => "日志目录未能打开；可以使用包内反馈脚本导出已有日志。",
+            Err("issues-open") => "无法打开反馈网页，请手动访问 GitHub 仓库 Issues 页面。",
             Err("log-busy" | "log-unavailable") => {
                 "持久化日志暂不可读取；请检查日志状态后重试，已有日志保留。"
             }
@@ -129,7 +121,6 @@ pub fn attach(
     offline: bool,
 ) -> Rc<RefCell<Binding>> {
     let binding = Rc::new(RefCell::new(Binding {
-        upload: crate::feedback_upload_bridge::attach(ui, offline),
         recorder: Default::default(),
         pending: None,
         session: session.clone(),
@@ -146,57 +137,42 @@ pub fn attach(
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        if action == "recover" {
-            let result = if offline || ui.global::<HostState>().get_running() {
-                Err("feedback-pause-first")
-            } else {
-                let b = model.borrow();
-                let flushed = b.journal.as_ref().and_then(|j| j.export().ok());
-                let request = b.upload.borrow().recover(flushed);
-                request
-            };
-            ui.global::<DiagnosticState>().set_upload_notice(
-                match result {
-                    Ok(()) => "正在保存日志并恢复最近对局摘要；确认后公开上传，缺失片段会标记。",
-                    Err("feedback-pause-first") => "请先暂停识别，再补传最近对局。",
-                    _ => "补传请求未能进入队列；本地日志保留，请稍后重试。",
-                }
-                .into(),
-            );
-            return;
-        }
         if offline {
             notice(&ui, Err("frontend-offline-operation"));
             return;
         }
-        if action == "toggle-screenshots" || action == "mark-screenshot" {
-            let result = if action == "toggle-screenshots" {
-                session.screenshot_logging(!session.screenshot_status().0)
+        if action == "open-issues" {
+            let result = (|| {
+                let hwnd = crate::lifecycle::hwnd(ui.window()).ok_or("issues-open")?;
+                let verb: Vec<u16> = "open\0".encode_utf16().collect();
+                let target: Vec<u16> = ISSUES_URL.encode_utf16().chain(Some(0)).collect();
+                let code = unsafe {
+                    windows_sys::Win32::UI::Shell::ShellExecuteW(
+                        hwnd,
+                        verb.as_ptr(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                    )
+                };
+                if code as isize <= 32 {
+                    Err("issues-open")
+                } else {
+                    Ok(())
+                }
+            })();
+            if let Err(e) = result {
+                notice(&ui, Err(e));
             } else {
-                session.mark_screenshot()
-            };
-            let message = match result {
-                Ok(()) if action == "mark-screenshot" => {
-                    "已排队保存最近画面的问题标记；保留原始采样时间。"
-                }
-                Ok(()) => "截图设置已更新；仅本次运行有效，不会自动上传。",
-                Err("capture-log-no-recent") => {
-                    "最近 30 秒没有可标记的记录；请先开启截图并回到游戏。"
-                }
-                Err("capture-log-busy") => "截图正在写入，请稍后再标记。",
-                _ => "截图日志暂不可用，请检查本地目录权限。",
-            };
-            ui.global::<HostState>().set_notice(message.into());
+                ui.global::<HostState>()
+                    .set_notice("已在浏览器打开 GitHub 反馈页面。".into());
+            }
             return;
         }
-        if action == "open-logs" || action == "open-screenshots" {
+        if action == "open-logs" {
             let result = (|| {
-                let path = if action == "open-screenshots" {
-                    fuze_worker_host::recognition_log::root()
-                } else {
-                    runtime_log::root()
-                }
-                .map_err(|_| "log-open")?;
+                let path = runtime_log::root().map_err(|_| "log-open")?;
                 if !path.is_dir() {
                     return Err("log-open");
                 }
@@ -223,14 +199,8 @@ pub fn attach(
             if let Err(e) = result {
                 notice(&ui, Err(e));
             } else {
-                ui.global::<HostState>().set_notice(
-                    if action == "open-screenshots" {
-                        "已打开截图目录；请先检查 PNG，再选择同名 JSON 一起反馈。"
-                    } else {
-                        "已请求打开日志目录；反馈时请发送导出的脱敏 JSON。"
-                    }
-                    .into(),
-                );
+                ui.global::<HostState>()
+                    .set_notice("已请求打开日志目录；反馈时请发送导出的脱敏 JSON。".into());
             }
             return;
         }

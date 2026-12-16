@@ -63,7 +63,7 @@ export component RecordConfirm inherits Rectangle {
         Panel {
             x: (root.width - 440px) / 2; y: (root.height - 248px) / 2; width: 440px; height: 248px;
             TouchArea { }
-            SectionTitle { x: 22px; y: 18px; text: RecordState.confirmation == "settings" ? "确认导入旧设置" : "确认导入战绩"; }
+            SectionTitle { x: 22px; y: 18px; text: "确认导入战绩"; }
             Label { x: 22px; y: 56px; width: 396px; height: 118px; wrap: word-wrap; text: RecordState.confirm-text; color: Theme.muted; font-size: 12px; }
             HorizontalLayout {
                 x: 218px; y: 192px; width: 200px; height: 34px; spacing: 10px;
