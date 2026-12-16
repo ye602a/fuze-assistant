@@ -159,6 +159,24 @@ pub unsafe fn choose_feedback(
     }
     Ok(Some(path))
 }
+/// Open-file dialog for explicit user-selected JSON record import; no directory scanning.
+pub unsafe fn choose_open_json(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut file = [0u16; 32768];
+    let filter: Vec<u16> = "JSON\0*.json\0\0".encode_utf16().collect();
+    let mut dialog: OPENFILENAMEW = std::mem::zeroed();
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = hwnd;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = file.as_mut_ptr();
+    dialog.nMaxFile = file.len() as u32;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
+    if GetOpenFileNameW(&mut dialog) == 0 {
+        return None;
+    }
+    let n = file.iter().position(|c| *c == 0)?;
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..n])))
+}
 pub unsafe fn choose(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut file = [0u16; 32768];

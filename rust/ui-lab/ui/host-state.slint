@@ -12,25 +12,17 @@ export global ClaimState {
     callback action(string);
 }
 export global DiagnosticState {
-    in-out property <bool> screenshots-enabled: false;
-    in-out property <bool> screenshots-recent: false;
-    in-out property <string> screenshots-status: "未开启；仅本次运行有效。";
-    in-out property <bool> upload-ready: false;
-    in-out property <bool> upload-enabled: false;
-    in-out property <bool> upload-busy: false;
-    in-out property <bool> upload-has-report: false;
-    in-out property <string> upload-status: "默认关闭；开启后才收集并上传每局脱敏摘要。";
-    in-out property <string> upload-notice;
-    in-out property <string> upload-authorization: "上传反馈需要 GitHub 授权。";
-    in-out property <string> upload-tracking: "自动反馈关闭；已有记录可手动补传。";
-    in-out property <bool> upload-confirm: false;
-    callback upload-action(string);
     in-out property <string> log-status: "日志：等待宿主初始化。";
     in-out property <bool> log-retry: false;
-    in-out property <bool> open: false;
     in-out property <bool> busy: false;
     in-out property <[string]> rows;
     in-out property <string> summary: "本次启动尚未收到状态；仅存内存，退出后清空。";
+    in-out property <bool> upload-enabled: false;
+    in-out property <bool> upload-busy: false;
+    in-out property <bool> upload-needs-token: false;
+    in-out property <bool> upload-has-report: false;
+    in-out property <string> upload-summary: "已关闭 · 开启后自动上传脱敏对局摘要，便于排查异常。";
+    in-out property <string> upload-notice;
     callback action(string);
 }
 export global MaintenanceState {
@@ -38,7 +30,6 @@ export global MaintenanceState {
     in-out property <float> update-fraction: -1;
     in-out property <bool> update-cancellable: false;
     in-out property <string> update-detail;
-    in-out property <bool> storage-open: false;
     in-out property <bool> attached: false;
     in-out property <bool> offline: true;
     in-out property <bool> busy: false;

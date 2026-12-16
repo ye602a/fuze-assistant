@@ -1,6 +1,6 @@
 //! Explicitly enabled GitHub feedback. A typed allowlist, never a raw log uploader.
 use crate::{
-    runtime_log::{Capture, Issue, Ocr, Phase, Snapshot},
+    runtime_log::{Capture, Failure, Issue, Ocr, Phase, Snapshot, Stream},
     Result,
 };
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,9 @@ mod io;
 mod tests;
 pub const REPOSITORY: &str = "ye602a/fuze-assistant";
 const TARGET: &str = "Fuze/Rust/GitHubFeedback/ye602a/fuze-assistant";
-const MAX_EVENTS: usize = 48;
+const LEGACY_RECEIPT_EVENTS: usize = 48;
+const MAX_EVENTS: usize = 64;
+const RETAINING_COOLDOWN_MS: u64 = 1_500;
 const MAX_QUEUE: usize = 32;
 const MAX_PAYLOAD_BYTES: usize = 60 * 1024;
 pub fn configure_credential() -> Result<()> {
@@ -42,6 +44,34 @@ pub struct Event {
     important: bool,
     elapsed_ms: u64,
     state: Snapshot,
+}
+impl Event {
+    fn should_record(&self, next: &Snapshot, elapsed_ms: u64, fault: bool, legacy: bool) -> bool {
+        let age = elapsed_ms.saturating_sub(self.elapsed_ms);
+        if age >= 30_000 {
+            return true;
+        }
+        if self.state.same_state(next) {
+            return false;
+        }
+        if legacy || fault || next.issue != Issue::None || next.failure != Failure::None {
+            return true;
+        }
+        // Compare only. Keep the original snapshot on transitions and periodic samples.
+        let mut previous = self.state.clone();
+        match next.stream {
+            Stream::WaitingSelection if !next.overlay_prepared => {
+                previous.gate = next.gate;
+                previous.capture_fallback = next.capture_fallback;
+            }
+            Stream::Retaining if age < RETAINING_COOLDOWN_MS => {
+                previous.title_reads = next.title_reads;
+                previous.readable_slots = next.readable_slots;
+            }
+            _ => return true,
+        }
+        !previous.same_state(next)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +215,7 @@ pub struct Tracker {
     nonce: u64,
     serial: u64,
     active: Option<Report>,
+    saw_pregame: bool,
     start: u64,
     previous_analyses: u64,
     fault_sent: bool,
@@ -218,13 +249,29 @@ impl Tracker {
             nonce,
             serial: 0,
             active: None,
+            saw_pregame: false,
             start: 0,
             previous_analyses: 0,
             fault_sent: false,
         }
     }
     pub fn observe(&mut self, snapshot: Snapshot, now: u64) -> Option<Report> {
+        self.observe_inner(snapshot, now, false)
+    }
+    fn observe_inner(
+        &mut self,
+        snapshot: Snapshot,
+        now: u64,
+        legacy_receipt: bool,
+    ) -> Option<Report> {
+        // Loading opens a report itself. Remember other evidence when LCU skips it.
+        if matches!(snapshot.phase, Phase::Lobby | Phase::Selection)
+            || (snapshot.phase == Phase::PostGame && self.active.is_some())
+        {
+            self.saw_pregame = true;
+        }
         if self.active.is_none() && matches!(snapshot.phase, Phase::Loading | Phase::Playing) {
+            let saw_pregame = std::mem::take(&mut self.saw_pregame);
             self.serial += 1;
             self.start = now;
             // Controller's counter spans matches. Count only increments observed in this report.
@@ -235,7 +282,8 @@ impl Tracker {
                 incomplete_log: false,
                 id: format!("{:016x}{:016x}", self.nonce, self.serial),
                 end: End::Fault,
-                started_in_progress: snapshot.phase == Phase::Playing,
+                started_in_progress: snapshot.phase == Phase::Playing
+                    && (legacy_receipt || !saw_pregame || snapshot.level.is_some_and(|l| l > 3)),
                 duration_ms: 0,
                 analysed: 0,
                 partial_observations: 0,
@@ -292,9 +340,10 @@ impl Tracker {
                 state: snapshot.clone(),
             });
         }
-        let changed = r.events.back().is_none_or(|e| {
-            !e.state.same_state(&snapshot) || r.duration_ms.saturating_sub(e.elapsed_ms) >= 30_000
-        });
+        let changed = r
+            .events
+            .back()
+            .is_none_or(|e| e.should_record(&snapshot, r.duration_ms, fault, legacy_receipt));
         let ending = match snapshot.phase {
             Phase::PostGame => Some(End::PostGame),
             Phase::Lobby | Phase::Selection => Some(End::LeftMatch),
@@ -307,7 +356,12 @@ impl Tracker {
                     e.state.picks != snapshot.picks || e.state.combos != snapshot.combos
                 }));
         if changed || ending.is_some() {
-            if r.events.len() == MAX_EVENTS {
+            let capacity = if legacy_receipt {
+                LEGACY_RECEIPT_EVENTS
+            } else {
+                MAX_EVENTS
+            };
+            if r.events.len() == capacity {
                 // Keep choice/combo transitions ahead of repetitive idle samples.
                 let discard = r.events.iter().position(|e| !e.important).unwrap_or(0);
                 r.events.remove(discard);
@@ -348,15 +402,36 @@ fn recover_with_revision(
 ) -> Result<Report> {
     let rows: Vec<crate::runtime_log::Record> =
         serde_json::from_value(value["records"].clone()).map_err(|_| "feedback-no-local-match")?;
+    if rows.iter().any(|row| !row.valid()) {
+        return Err("feedback-invalid");
+    }
+    let log_ok = value["status"].as_str() == Some("ok");
+    // Receipts hash the entire old report, including its start flag and 48-event FIFO.
+    // Recreate that input only on explicit recovery so old receipts still prevent reposts.
+    let mut receipt = replay(rows.iter().cloned(), log_ok, true)?;
+    receipt.id.clear();
+    receipt.package_revision = None;
+    let bytes = serde_json::to_vec(&receipt).map_err(|_| "feedback-invalid")?;
+    let mut report = replay(rows.into_iter(), log_ok, false)?;
+    report.id = crate::update_io::hex(&crate::update_io::digest(&bytes, false)?)[..32].into();
+    report.package_revision = exporter;
+    if !report.valid() {
+        return Err("feedback-invalid");
+    }
+    Ok(report)
+}
+
+fn replay(
+    rows: impl Iterator<Item = crate::runtime_log::Record>,
+    log_ok: bool,
+    legacy_receipt: bool,
+) -> Result<Report> {
     let mut tracker = Tracker::with_nonce(0);
     let mut latest = None;
     let mut previous = 0;
     let mut previous_revision = None;
     let mut seen = false;
     for row in rows {
-        if !row.valid() {
-            return Err("feedback-invalid");
-        }
         // A version boundary is also a session boundary when rotation removed its start line.
         if !seen
             || row.event == crate::runtime_log::Event::Start
@@ -371,7 +446,7 @@ fn recover_with_revision(
         seen = true;
         previous_revision = row.runtime_revision;
         previous = row.elapsed_ms;
-        if let Some(report) = tracker.observe(row.state, row.elapsed_ms) {
+        if let Some(report) = tracker.observe_inner(row.state, row.elapsed_ms, legacy_receipt) {
             if report.end != End::Fault {
                 latest = Some(report);
             }
@@ -382,22 +457,9 @@ fn recover_with_revision(
         .or(latest)
         .ok_or("feedback-no-local-match")?;
     report.recovered = true;
-    report.incomplete_log = value["status"].as_str() != Some("ok")
-        || report.started_in_progress
-        || report.end == End::AppStopped;
+    report.incomplete_log = !log_ok || report.started_in_progress || report.end == End::AppStopped;
     if report.end == End::AppStopped {
         report.end = End::RecoveredPartial;
-    }
-    // Once per explicit recovery, never per frame. Stable identity prevents repeated manual POSTs.
-    report.id.clear();
-    // Preserve the exact legacy hash when runtime identity is absent. Exporting the
-    // same logs from a newer package must not create a second issue or bypass a receipt.
-    report.package_revision = None;
-    let bytes = serde_json::to_vec(&report).map_err(|_| "feedback-invalid")?;
-    report.id = crate::update_io::hex(&crate::update_io::digest(&bytes, false)?)[..32].into();
-    report.package_revision = exporter;
-    if !report.valid() {
-        return Err("feedback-invalid");
     }
     Ok(report)
 }

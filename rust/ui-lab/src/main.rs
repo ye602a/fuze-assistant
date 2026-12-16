@@ -36,7 +36,6 @@ mod feedback;
 mod feedback_bridge;
 #[cfg(any(test, feature = "dev-review"))]
 mod feedback_review;
-mod feedback_upload_bridge;
 #[cfg(any(test, feature = "dev-review"))]
 mod font_probe;
 mod game_windows;

@@ -246,6 +246,42 @@ fn state(phase: Phase) -> Snapshot {
     s.ocr = Ocr::Waiting;
     s
 }
+
+#[test]
+fn recovered_idle_match_keeps_legacy_receipt_across_filter_and_capacity_changes() {
+    use crate::runtime_log::{Event as LogEvent, Gate, Record, Stream};
+    let rows: Vec<_> = (0..=100)
+        .map(|i| {
+            let mut s = state(match i {
+                0 => Phase::Selection,
+                100 => Phase::PostGame,
+                _ => Phase::Playing,
+            });
+            s.stream = Stream::WaitingSelection;
+            s.gate = if i % 2 == 0 {
+                Gate::Saving
+            } else {
+                Gate::Pending
+            };
+            Record {
+                schema: 1,
+                runtime_revision: None,
+                event: LogEvent::State,
+                elapsed_ms: i * 120,
+                state: s,
+                dropped: 0,
+            }
+        })
+        .collect();
+    let report = recover_recent(serde_json::json!({"status":"ok", "records":rows})).unwrap();
+    // Captured before the start classification, jitter filter and capacity changes.
+    assert_eq!(report.id, "ed3c72e41e1eb78f98fbd34dac2eb8e2");
+    assert!(!report.started_in_progress);
+    assert!(!report.incomplete_log);
+    assert_eq!(report.events.len(), 2);
+    assert_eq!(report.dropped_events, 0);
+}
+
 #[test]
 fn every_game_including_zero_analyses_uploads_once_and_disconnect_is_not_completion() {
     let mut t = Tracker::with_nonce(1);
@@ -261,9 +297,95 @@ fn every_game_including_zero_analyses_uploads_once_and_disconnect_is_not_complet
     t.observe(state(Phase::Playing), 7);
     let second = t.observe(state(Phase::Lobby), 8).unwrap();
     assert_eq!(second.end, End::LeftMatch);
-    assert!(second.started_in_progress);
+    assert!(!second.started_in_progress);
     assert_ne!(first.id, second.id);
 }
+
+#[test]
+fn playing_without_loading_uses_pregame_evidence_and_initial_level() {
+    for phase in [Phase::Unknown, Phase::Lobby, Phase::Selection] {
+        for level in [None, Some(3), Some(4)] {
+            let mut t = Tracker::with_nonce(1);
+            t.observe(state(phase), 0);
+            t.observe(state(Phase::Unknown), 1);
+            let mut s = state(Phase::Playing);
+            s.level = level;
+            t.observe(s.clone(), 2);
+            s.level = Some(10);
+            t.observe(s, 3);
+            let report = t.finish().unwrap();
+            assert_eq!(
+                report.started_in_progress,
+                phase == Phase::Unknown || level == Some(4),
+                "{phase:?} {level:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn idle_gate_and_black_frame_churn_keep_periodic_samples_and_real_changes() {
+    use crate::runtime_log::{CaptureFallback, Gate, Stream};
+    let mut t = Tracker::with_nonce(1);
+    let mut s = state(Phase::Playing);
+    s.stream = Stream::WaitingSelection;
+    for i in 0..=500 {
+        s.gate = [Gate::Saving, Gate::Pending, Gate::Fallback][i % 3];
+        s.interval_ms = Some(if i % 3 == 0 { 1000 } else { 120 });
+        s.capture_fallback = (i % 3 != 0).then_some(CaptureFallback::BlackFrame);
+        t.observe(s.clone(), i as u64 * 120);
+    }
+    s.level = Some(4);
+    t.observe(s.clone(), 60_120);
+    s.overlay_prepared = true;
+    t.observe(s.clone(), 60_240);
+    s.gate = Gate::Saving;
+    t.observe(s, 60_360);
+    let r = t.observe(state(Phase::PostGame), 60_480).unwrap();
+    assert_eq!(r.dropped_events, 0);
+    assert_eq!(
+        r.events.iter().map(|e| e.elapsed_ms).collect::<Vec<_>>(),
+        [0, 30_000, 60_000, 60_120, 60_240, 60_360, 60_480]
+    );
+}
+
+#[test]
+fn retaining_flicker_preserves_diagnostics_faults_and_analysis_totals() {
+    use crate::runtime_log::{Failure, Stream};
+    use fuze_contract::wire::TitleRead::{Empty, LowConfidence};
+    let mut t = Tracker::with_nonce(1);
+    let mut s = state(Phase::Playing);
+    s.stream = Stream::Retaining;
+    for i in 0..=13 {
+        s.analyses = i;
+        s.title_reads = [if i % 2 == 0 { Empty } else { LowConfidence }; 3].into();
+        s.analysis_ms = Some(if i == 5 { 42.0 } else { 1.0 });
+        t.observe(s.clone(), i * 120);
+    }
+    s.picks = Some(Default::default());
+    t.observe(s.clone(), 1600);
+    s.combos = Some(crate::augment_combos::Diagnostics {
+        data: crate::augment_combos::DataState::Ready,
+        rows: 1,
+        matched: 1,
+        delivered: true,
+    });
+    t.observe(s.clone(), 1700);
+    s.issue = Issue::Ocr;
+    t.observe(s.clone(), 1800);
+    s.failure = Failure::Worker;
+    t.observe(s.clone(), 1900);
+    s.ocr = Ocr::Failed;
+    let r = t.observe(s, 2000).unwrap();
+    assert_eq!(r.first_fault.unwrap().elapsed_ms, 2000);
+    assert_eq!(r.analysed, 13);
+    assert_eq!(r.peak_analysis_ms, Some(42.0));
+    assert_eq!(
+        r.events.iter().map(|e| e.elapsed_ms).collect::<Vec<_>>(),
+        [0, 1560, 1600, 1700, 1800, 1900, 2000]
+    );
+}
+
 #[test]
 fn fault_is_immediate_and_final_report_updates_same_issue_after_restart() {
     let mut t = Tracker::with_nonce(2);
@@ -612,18 +734,18 @@ fn dense_post_game_report_compacts_json_instead_of_exceeding_60kb_and_clogging_q
         t.observe(s.clone(), n * 1_000);
     }
     s.phase = Phase::PostGame;
-    let report = t.observe(s, 60_000).unwrap();
+    let report = t.observe(s, MAX_EVENTS as u64 * 1_000).unwrap();
     assert_eq!(report.events.len(), MAX_EVENTS);
     assert!(report.first_fault.is_some());
-    // Pretty-printed JSON for a fully populated 48-event match exceeds 60 KB.
+    // Pretty-printed JSON for a fully populated buffer exceeds 60 KB.
     let pretty_len = report.encode_payload(true).unwrap().len();
     assert!(
         pretty_len > MAX_PAYLOAD_BYTES,
         "expected pretty payload > 60KB, got {pretty_len}"
     );
-    // payload() falls back to compact JSON, preserving all 48 events well under 60 KB.
+    // Compact JSON preserves the full buffer with room for larger field values.
     let bytes = report.payload().unwrap();
-    assert!(bytes.len() <= MAX_PAYLOAD_BYTES);
+    assert!(bytes.len() <= MAX_PAYLOAD_BYTES - 4 * 1024);
     let outer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let body = outer["body"].as_str().unwrap();
     let json_block = body

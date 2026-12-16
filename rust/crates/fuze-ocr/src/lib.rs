@@ -550,14 +550,17 @@ impl Recognizer {
         use fuze_contract::{CardSlots, Layout};
         let mut slots = CardSlots::from_fn(layout, |_| Slot::Unreadable);
         let mut shards = CardSlots::from_fn(layout, |_| false);
+        let mut icon_fast_slots = CardSlots::from_fn(layout, |_| false);
         let mut title_reads =
             CardSlots::from_fn(layout, |_| fuze_contract::wire::TitleRead::Unknown);
         let mut inferred = false;
         let slot_icon_bytes = fuze_contract::wire::ICON_SLOT_BYTES;
         let valid_icons = icons.filter(|buf| buf.len() == layout.count() * slot_icon_bytes);
+        // Tight OOD gate: monochrome Stat Anvil icons (e.g. shield silhouette) can reach ~0.78
+        // cosine against augment icons; real augments score 0.94–0.99.
         let icon_cfg = icon_encoder::EncoderMatchConfig {
-            min_cosine: 0.78,
-            min_margin: 0.08,
+            min_cosine: 0.86,
+            min_margin: 0.12,
         };
         // One recognition pass per card: try <2ms icon encoder first when available,
         // falling back cleanly to PaddleOCR on shared artwork, OOD, or removed IDs.
@@ -580,6 +583,7 @@ impl Recognizer {
                             inferred = true;
                             *slot = known;
                             title_reads[i] = read;
+                            icon_fast_slots[i] = true;
                             continue;
                         }
                     }
@@ -599,6 +603,50 @@ impl Recognizer {
                 title_reads[i] = fuze_contract::wire::TitleRead::Exact;
             } else {
                 (*slot, title_reads[i]) = self.catalog.read(&name, confidence);
+            }
+        }
+        // If any slot in a 3-card screen read as a Stat Anvil shard or unrecognized non-catalog
+        // title, re-verify any icon-only fast-path slots with PaddleOCR so an OOD shard/modal icon
+        // can never poison the screen.
+        if layout == Layout::Three
+            && icon_fast_slots.iter().any(|&v| v)
+            && title_reads.iter().any(|r| {
+                matches!(
+                    r,
+                    fuze_contract::wire::TitleRead::StatShard
+                        | fuze_contract::wire::TitleRead::NoCatalog
+                )
+            })
+        {
+            for i in 0..layout.count() {
+                if !icon_fast_slots[i] {
+                    continue;
+                }
+                let (name, confidence) = self.recognize_crop(trim_title_padding(crop(i)?))?;
+                let shard_name = selection::shard_title(&name, 1.0);
+                shards[i] = shard_name && confidence.is_finite() && confidence >= 0.9;
+                if shard_name {
+                    slots[i] = Slot::Unreadable;
+                    title_reads[i] = fuze_contract::wire::TitleRead::StatShard;
+                } else if let Some(choice) = fuze_contract::skill_choice::read(&name, confidence) {
+                    slots[i] = choice;
+                    title_reads[i] = fuze_contract::wire::TitleRead::Exact;
+                } else {
+                    let (ocr_slot, ocr_read) = self.catalog.read(&name, confidence);
+                    // Only overwrite an icon fast-path match when OCR read a real title (matched
+                    // or clean non-catalog) OR another slot already proved this is a StatShard
+                    // screen; never discard a valid icon match due to hover-tooltip Empty/LowConf.
+                    if shards.iter().any(|&v| v)
+                        || !matches!(
+                            ocr_read,
+                            fuze_contract::wire::TitleRead::Empty
+                                | fuze_contract::wire::TitleRead::LowConfidence
+                        )
+                    {
+                        slots[i] = ocr_slot;
+                        title_reads[i] = ocr_read;
+                    }
+                }
             }
         }
         Ok(FrameResult {

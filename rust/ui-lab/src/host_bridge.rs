@@ -98,7 +98,7 @@ pub(crate) fn submitted(ui: &Workbench, result: Result<(), &'static str>, action
         notice(ui, result);
     }
 }
-fn rows(p: &Preferences) -> ModelRc<PreferenceRow> {
+pub(crate) fn rows(p: &Preferences) -> ModelRc<PreferenceRow> {
     let values = [
         (
             "automatic",

@@ -73,7 +73,7 @@ pub fn pick_regions(
 ) -> Result<CardSlots<Region>, &'static str> {
     // Interior of the four-card body (192–720 at 1080p). Reroll starts at y=743.
     let (top, bottom) = match layout {
-        Layout::Three => (0.19, 0.61),
+        Layout::Three => (0.19, 0.68),
         Layout::Four => (198. / 1080., 714. / 1080.),
     };
     let regions = regions_for(width, height, layout)?;
@@ -140,6 +140,16 @@ impl<'a> Atlas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn three_card_pick_includes_selection_button_and_four_stays_above_reroll() {
+        for r in pick_regions(1920, 1080, Layout::Three).unwrap().iter() {
+            assert_eq!((r.y, r.y + r.height), (205, 734));
+        }
+        for r in pick_regions(1920, 1080, Layout::Four).unwrap().iter() {
+            assert_eq!((r.y, r.y + r.height), (198, 714));
+        }
+    }
+
     #[test]
     fn geometry_and_atlas_preserve_positions_and_bounds() {
         for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
