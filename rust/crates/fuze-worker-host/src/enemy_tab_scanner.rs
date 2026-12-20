@@ -303,7 +303,9 @@ fn load_encoder() -> Option<IconEncoder> {
         .with_name("fuze-enemy-tab")
         .commit()
         .ok()?;
-    IconEncoder::load(&base.join("resources/vision")).ok()
+    IconEncoder::load(&base.join("resources/vision"))
+        .or_else(|_| IconEncoder::load_embedded())
+        .ok()
 }
 
 struct Worker {

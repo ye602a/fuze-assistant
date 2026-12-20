@@ -1,4 +1,7 @@
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 fn parse_hex_key(raw: &str) -> Option<[u8; 32]> {
     let trimmed = raw.trim();
@@ -25,8 +28,33 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+fn stage_embedded_vision(bundle_dir: &Path, out_dir: &Path) -> bool {
+    const FILES: [&str; 4] = [
+        "manifest.json",
+        "augment_icon_encoder.fzm",
+        "icon_embeddings.fzm",
+        "unique_map.json",
+    ];
+    for name in FILES {
+        let src = bundle_dir.join(name);
+        println!("cargo:rerun-if-changed={}", src.display());
+        if !src.is_file() {
+            return false;
+        }
+    }
+    let dst_dir = out_dir.join("embedded_vision");
+    fs::create_dir_all(&dst_dir).expect("create embedded_vision dir");
+    for name in FILES {
+        let src = bundle_dir.join(name);
+        let dst = dst_dir.join(name);
+        fs::copy(&src, &dst).expect("copy encrypted vision bundle asset");
+    }
+    true
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=FUZE_MODEL_KEY_HEX");
+    println!("cargo:rerun-if-env-changed=FUZE_VISION_BUNDLE_DIR");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let dest = out_dir.join("model_key.rs");
 
@@ -34,7 +62,12 @@ fn main() {
         .ok()
         .and_then(|v| parse_hex_key(&v));
 
-    let code = match key {
+    let has_embedded = key.is_some()
+        && env::var_os("FUZE_VISION_BUNDLE_DIR")
+            .map(PathBuf::from)
+            .is_some_and(|dir| stage_embedded_vision(&dir, &out_dir));
+
+    let mut code = match key {
         Some(key) => {
             // Deterministic XOR mask split so the raw 32-byte key never appears contiguously in the binary.
             let mut seed = 0x517C_C1B7_2722_0A95u64;
@@ -66,6 +99,30 @@ fn main() {
             "pub(crate) fn resolve_model_key() -> Option<[u8; 32]> {\n    None\n}\n".to_string()
         }
     };
+
+    code.push_str(
+        "#[allow(dead_code)]\n\
+         pub(crate) struct EmbeddedVision {\n\
+         \x20   pub manifest: &'static [u8],\n\
+         \x20   pub model: &'static [u8],\n\
+         \x20   pub embeddings: &'static [u8],\n\
+         \x20   pub unique_map: &'static [u8],\n\
+         }\n",
+    );
+    if has_embedded {
+        code.push_str(
+            "pub(crate) fn embedded_vision() -> Option<EmbeddedVision> {\n\
+             \x20   Some(EmbeddedVision {\n\
+             \x20       manifest: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded_vision/manifest.json\")),\n\
+             \x20       model: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded_vision/augment_icon_encoder.fzm\")),\n\
+             \x20       embeddings: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded_vision/icon_embeddings.fzm\")),\n\
+             \x20       unique_map: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded_vision/unique_map.json\")),\n\
+             \x20   })\n\
+             }\n",
+        );
+    } else {
+        code.push_str("pub(crate) fn embedded_vision() -> Option<EmbeddedVision> {\n    None\n}\n");
+    }
 
     fs::write(dest, code).expect("write model_key.rs");
 }

@@ -171,13 +171,10 @@ pub(crate) fn allowed(path: &str) -> bool {
         .any(|file| file == path)
         || path == "resources/inference.onnx"
         || path == "resources/dictionary.json"
-        || matches!(
-            path,
-            "resources/vision/manifest.json"
-                | "resources/vision/augment_icon_encoder.fzm"
-                | "resources/vision/icon_embeddings.fzm"
-                | "resources/vision/unique_map.json"
-        )
+        || path.starts_with("resources/vision/")
+            && [".json", ".fzm", ".bin", ".dat", ".webp", ".png"]
+                .iter()
+                .any(|ext| path.ends_with(ext))
         || path.starts_with("resources/client-data/") && path.ends_with(".json")
 }
 pub fn unpack(archive: &Path, destination: &Path, revision: &str) -> Result<()> {

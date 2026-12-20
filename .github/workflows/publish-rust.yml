@@ -87,11 +87,41 @@ jobs:
         uses: ./.github/actions/rust-build-cache
         with:
           lane: publish
+      - name: Fetch closed-source encrypted vision bundle for compile-time embedding (optional)
+        env:
+          FUZE_VISION_BUNDLE_URL: ${{ secrets.FUZE_VISION_BUNDLE_URL }}
+          FUZE_VISION_BUNDLE_TOKEN: ${{ secrets.FUZE_VISION_BUNDLE_TOKEN || github.token }}
+          FUZE_MODEL_KEY_HEX: ${{ secrets.FUZE_MODEL_KEY_HEX }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:FUZE_VISION_BUNDLE_URL) -or [string]::IsNullOrWhiteSpace($env:FUZE_MODEL_KEY_HEX)) {
+            Write-Host 'No private vision bundle secrets configured; compiling without embedded closed-source vision model.'
+            exit 0
+          }
+          $headers = @{ 'User-Agent' = 'FUZE-Release-Builder' }
+          if (-not [string]::IsNullOrWhiteSpace($env:FUZE_VISION_BUNDLE_TOKEN)) {
+            $headers['Authorization'] = "Bearer $env:FUZE_VISION_BUNDLE_TOKEN"
+            $headers['Accept'] = 'application/octet-stream'
+          }
+          $zipPath = Join-Path $env:RUNNER_TEMP 'fuze-vision-bundle.zip'
+          $bundleDir = Join-Path $env:RUNNER_TEMP 'fuze-vision-bundle'
+          if (Test-Path -LiteralPath $bundleDir) { Remove-Item -Recurse -Force -LiteralPath $bundleDir }
+          Invoke-WebRequest -Uri $env:FUZE_VISION_BUNDLE_URL -Headers $headers -OutFile $zipPath
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $bundleDir -Force
+          Remove-Item -LiteralPath $zipPath -Force
+          foreach ($f in @('manifest.json','augment_icon_encoder.fzm','icon_embeddings.fzm','unique_map.json')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $bundleDir $f))) {
+              throw "missing-encrypted-vision-file:$f"
+            }
+          }
+          "FUZE_VISION_BUNDLE_DIR=$bundleDir" >> $env:GITHUB_ENV
       - name: Compile exact source with build receipt
         id: native-build
         env:
           FUZE_VC_TOOLS_DIR: ${{ steps.msvc.outputs.vc-tools-dir }}
           FUZE_MODEL_KEY_HEX: ${{ secrets.FUZE_MODEL_KEY_HEX }}
+          FUZE_VISION_BUNDLE_DIR: ${{ env.FUZE_VISION_BUNDLE_DIR }}
         shell: pwsh
         run: |
           if ((git rev-parse HEAD).Trim() -ne $env:SOURCE_SHA) { throw 'source-mismatch' }
@@ -103,33 +133,6 @@ jobs:
         with:
           path: ${{ steps.rust-cache.outputs.cache-paths }}
           key: ${{ steps.rust-cache.outputs.cache-key }}
-      - name: Fetch closed-source encrypted vision bundle (optional)
-        env:
-          FUZE_VISION_BUNDLE_URL: ${{ secrets.FUZE_VISION_BUNDLE_URL }}
-          FUZE_VISION_BUNDLE_TOKEN: ${{ secrets.FUZE_VISION_BUNDLE_TOKEN || github.token }}
-          FUZE_MODEL_KEY_HEX: ${{ secrets.FUZE_MODEL_KEY_HEX }}
-        shell: pwsh
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:FUZE_VISION_BUNDLE_URL) -or [string]::IsNullOrWhiteSpace($env:FUZE_MODEL_KEY_HEX)) {
-            Write-Host 'No private vision bundle secrets configured; packaging without closed-source vision model.'
-            exit 0
-          }
-          $headers = @{ 'User-Agent' = 'FUZE-Release-Builder' }
-          if (-not [string]::IsNullOrWhiteSpace($env:FUZE_VISION_BUNDLE_TOKEN)) {
-            $headers['Authorization'] = "Bearer $env:FUZE_VISION_BUNDLE_TOKEN"
-            $headers['Accept'] = 'application/octet-stream'
-          }
-          $zipPath = Join-Path $env:RUNNER_TEMP 'fuze-vision-bundle.zip'
-          Invoke-WebRequest -Uri $env:FUZE_VISION_BUNDLE_URL -Headers $headers -OutFile $zipPath
-          New-Item -ItemType Directory -Force -Path 'resources/vision' | Out-Null
-          Expand-Archive -LiteralPath $zipPath -DestinationPath 'resources/vision' -Force
-          Remove-Item -LiteralPath $zipPath -Force
-          foreach ($f in @('manifest.json','augment_icon_encoder.fzm','icon_embeddings.fzm','unique_map.json')) {
-            if (-not (Test-Path -LiteralPath (Join-Path 'resources/vision' $f))) {
-              throw "missing-encrypted-vision-file:$f"
-            }
-          }
-          "FUZE_BUNDLE_VISION=1" >> $env:GITHUB_ENV
       - name: Prepare public data and self-check preview
         shell: pwsh
         run: |
