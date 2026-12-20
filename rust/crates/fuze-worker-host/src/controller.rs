@@ -721,6 +721,7 @@ pub struct PipelineStatus {
 }
 pub struct Controller {
     pub enemy_threats: Arc<Vec<fuze_data::enemy_threats::EnemyThreatAlert>>,
+    pub local_team: Option<fuze_lcu::transport::Team>,
     tab_scanner: crate::enemy_tab_scanner::Scanner,
     threat_history: crate::enemy_tab_scanner::AlertHistory,
     pick_resume: Option<(Context, crate::augment_picks::Owned)>,
@@ -900,6 +901,7 @@ impl Controller {
     pub fn new(config: Config) -> Self {
         Self {
             enemy_threats: Arc::default(),
+            local_team: None,
             tab_scanner: Default::default(),
             threat_history: Default::default(),
             pick_resume: None,
@@ -938,6 +940,7 @@ impl Controller {
     }
     fn clear(&mut self) {
         self.clear_threats();
+        self.local_team = None;
         if let Some(reader) = &self.level_reader {
             reader.enable(false);
         }
@@ -1043,6 +1046,7 @@ impl Controller {
             );
         }
         let (level, dead) = if let Some((state, at)) = live {
+            self.local_team = state.local_team;
             self.update_enemies(&state.enemies);
             (Some((state.level, at)), state.dead)
         } else {

@@ -911,7 +911,11 @@ impl Manager {
             if !active || phase != Phase::InProgress {
                 banner.clear();
             } else {
-                banner.sync(&status.enemy_threats, allow_threat_banner);
+                banner.sync(
+                    &status.enemy_threats,
+                    status.local_team,
+                    allow_threat_banner,
+                );
             }
         }
         // Prewarm the Direct2D overlay during Loading so the first in-game augment
