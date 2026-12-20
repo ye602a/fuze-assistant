@@ -24,7 +24,7 @@ No bulky windows, no browser bloat, and zero game injection. FUZE renders native
 
 Transparent **Hextech crowns** float cleanly above every augment card without blocking clicks or reroll buttons, dismissing instantly once picked.
 
-![FUZE native Direct2D in-game augment crown overlay](docs/assets/homepage/hextech-popup.png)
+![FUZE native Direct2D in-game augment crown overlay](docs/assets/homepage/ingame-augment-crown.jpg)
 
 - **Breaking-Out S / A / B / C Diamond Tiers**: Per-champion win rates and sample grading with gold best-pick highlights and honest low-sample tags.
 - **Signature God-Rolls & Combo Chains**: Flags champion-defining augments and tracks owned synergy paths with smooth reroll transitions.
@@ -37,7 +37,7 @@ Transparent **Hextech crowns** float cleanly above every augment card without bl
 
 Holding `Tab` automatically welds a low-profile **Hextech crown directly onto the enemy half of League's Tab scoreboard top gold border** whenever an opponent hits a statistically outrageous augment or combo.
 
-![FUZE Tab-rail docked enemy threat crown](docs/assets/homepage/tab-threat-crown.png)
+![FUZE Tab-rail docked enemy threat crown in-game](docs/assets/homepage/ingame-tab-threat.jpg)
 
 - **Docked to the Enemy Rail**: Red side docks to the left rail, Blue side to the right rail — clear of the center medallion, equalizer bars, and third-party meters; auto-retracts after 4.5s.
 - **Pure Objective Empirical Bayes (`n ≥ 500`)**: Flags high-confidence single god-rolls and 2-augment combos separately; shared-artwork augments degrade honestly to `"Suspected"` candidates.
@@ -47,7 +47,7 @@ Holding `Tab` automatically welds a low-profile **Hextech crown directly onto th
 
 ## 3. Champ Select: In-Place Crowns, Bench `[抢]` & Docked Wing
 
-![FUZE in-place Champ Select Choice Crowns and Top Bench Grab strip](docs/assets/homepage/champ-crown.png)
+![FUZE in-place Champ Select Choice Crowns, ally win rates & Top Bench Grab](docs/assets/homepage/ingame-champ-select.jpg)
 
 - **In-Place 2-/3-Pick Crowns**: Anchored directly beneath League's hero cards with tier, win rate, and delta; the side wing stays collapsed before lock-in to prevent hover flicker.
 - **Zero-Overlap Ally/Bench Win Rates + Instant Grab**: Clean badges under portraits with S-tier gold highlights and one-click auto-grab (`F9` to stop anytime).
