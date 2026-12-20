@@ -273,6 +273,17 @@ impl MonitorControl {
             .unwrap_or(BenchDisplay::Waiting)
     }
 
+    pub(crate) fn capture_root(&self) -> Option<PathBuf> {
+        let latest = self.latest.lock().ok()?;
+        if !self.enabled.load(Ordering::Acquire)
+            || latest.updated.elapsed() >= Duration::from_secs(8)
+            || !matches!(latest.state, fuze_lcu::reconnect::State::Connected(phase) if phase != Phase::Disconnected)
+        {
+            return None;
+        }
+        latest.root.clone()
+    }
+
     pub(crate) fn diagnostic_context(&self) -> (u64, bool) {
         self.latest
             .lock()
@@ -1515,6 +1526,22 @@ mod tests {
             assert_eq!(task.outcome(), result);
             assert!(!task.active.load(Ordering::Acquire));
         }
+    }
+    #[test]
+    fn capture_root_requires_a_fresh_live_connection() {
+        use fuze_lcu::reconnect::State;
+        let monitor = Monitor::review();
+        let control = monitor.control();
+        let root = PathBuf::from("fixture-only");
+        monitor.latest.lock().unwrap().root = Some(root.clone());
+        assert_eq!(control.capture_root(), None);
+        monitor.latest.lock().unwrap().state = State::Connected(Phase::ChampSelect);
+        assert_eq!(control.capture_root(), Some(root));
+        monitor.latest.lock().unwrap().updated -= Duration::from_secs(8);
+        assert_eq!(control.capture_root(), None);
+        monitor.latest.lock().unwrap().updated = Instant::now();
+        control.enable(false);
+        assert_eq!(control.capture_root(), None);
     }
     #[test]
     fn locale_context_requires_fresh_connected_detection() {

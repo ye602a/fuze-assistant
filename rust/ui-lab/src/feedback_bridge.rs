@@ -299,6 +299,7 @@ fn notice(ui: &Workbench, result: Result<(), &'static str>) {
                 "反馈已保存，但持久化日志有缺失或损坏，文件已注明；可检查日志状态后再导出。"
             }
             Err("log-open") => "日志目录未能打开；可以使用包内反馈脚本导出已有日志。",
+            Err("captures-open") => "截图目录未能打开，请检查本地数据目录权限。",
             Err("issues-open") => "无法打开反馈网页，请手动访问 GitHub 仓库 Issues 页面。",
             Err("log-busy" | "log-unavailable") => {
                 "持久化日志暂不可读取；请检查日志状态后重试，已有日志保留。"
@@ -404,6 +405,44 @@ pub fn attach(
             } else {
                 ui.global::<HostState>()
                     .set_notice("已在浏览器打开最近一份自动诊断报告。".into());
+            }
+            return;
+        }
+        if action == "open-captures" {
+            let result = (|| {
+                let path =
+                    fuze_worker_host::recognition_log::root().map_err(|_| "captures-open")?;
+                let _ = std::fs::create_dir_all(&path);
+                if !path.is_dir() {
+                    return Err("captures-open");
+                }
+                let hwnd = crate::lifecycle::hwnd(ui.window()).ok_or("captures-open")?;
+                let verb: Vec<u16> = "open\0".encode_utf16().collect();
+                use std::os::windows::ffi::OsStrExt;
+                let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                let code = unsafe {
+                    windows_sys::Win32::UI::Shell::ShellExecuteW(
+                        hwnd,
+                        verb.as_ptr(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                    )
+                };
+                if code as isize <= 32 {
+                    Err("captures-open")
+                } else {
+                    Ok(())
+                }
+            })();
+            if let Err(e) = result {
+                notice(&ui, Err(e));
+            } else {
+                ui.global::<HostState>().set_notice(
+                    "已打开本地识别截图目录（自动异常截图与 Ctrl+Shift+F10 手动截图均存放在此）。"
+                        .into(),
+                );
             }
             return;
         }

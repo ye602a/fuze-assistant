@@ -76,6 +76,7 @@ pub fn attach(
                     Action::Hide => "hide",
                     Action::Toggle => "toggle",
                     Action::Pause => "pause",
+                    Action::Capture => "capture",
                     Action::Quit => "quit",
                     Action::Availability => "availability",
                     Action::Reference => "reference",
@@ -149,6 +150,18 @@ pub fn attach(
                     ui.global::<ShellState>()
                         .set_notice("当前操作尚未结束，请稍后重试暂停或继续。".into());
                 }
+            }
+            "capture" => {
+                let message = match engine.capture_fullscreen_snapshot("manual-hotkey") {
+                    Ok(()) => "已截取前台游戏全屏与当前识别状态，保存至本地截图目录。",
+                    Err("capture-fullscreen-no-game") => {
+                        "仅在游戏或客户端处于前台时截取全屏画面（不会截取其他桌面窗口）。"
+                    }
+                    Err("capture-log-disabled") => "本地识别截图记录未开启。",
+                    Err("frontend-offline-operation") => "隔离验证不会截取屏幕。",
+                    Err(_) => "本次全屏截图未能保存，请稍后重试。",
+                };
+                ui.global::<crate::HostState>().set_notice(message.into());
             }
             "quit" => {
                 reveal(&ui, interactive);

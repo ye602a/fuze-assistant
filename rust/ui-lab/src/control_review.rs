@@ -480,6 +480,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
     a.click(ui, "检查数据更新", Some("host:data-update"));
     a.click(ui, "导出脱敏反馈", Some("diagnostic:export"));
     a.click(ui, "打开日志目录", Some("diagnostic:open-logs"));
+    a.click(ui, "打开截图目录", Some("diagnostic:open-captures"));
     a.click(ui, "GitHub 反馈", Some("diagnostic:open-issues"));
     a.click(ui, "配置令牌", Some("diagnostic:upload-configure"));
     a.click(ui, "对局自动上传脱敏诊断", Some("diagnostic:upload-toggle"));

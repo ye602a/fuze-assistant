@@ -1,6 +1,14 @@
 //! Local-only recognition evidence. Normal sessions enable it; offline sessions never do.
 use crate::Result;
-use fuze_capture::{native::CaptureFeed, target::GameWindow};
+use fuze_capture::{
+    native::CaptureFeed,
+    target::{ClientViewport, GameWindow},
+};
+use fuze_contract::{
+    selection_pixels::Evidence,
+    wire::{TitleKind, TitleRead},
+    CardSlots, Slot,
+};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,6 +24,115 @@ use std::{
 
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RECORDS: usize = 1200;
+const MAX_AUTOMATIC: usize = 30;
+pub(crate) const NO_GAME: &str = "capture-fullscreen-no-game";
+
+// Cooldowns belong to the logging session so restarting a failed OCR worker cannot
+// bypass them. Only the uninterrupted run of bad frames belongs to a selection.
+#[derive(Default)]
+pub(crate) struct AnomalyDetector {
+    pending: Option<(&'static str, Instant)>,
+    reset_at: Option<Instant>,
+    latest: Option<LastTitles>,
+    last: std::collections::HashMap<&'static str, Instant>,
+}
+struct LastTitles {
+    evidence: Option<Evidence>,
+    kind: TitleKind,
+    reads: CardSlots<TitleRead>,
+    slots: CardSlots<Slot>,
+}
+impl AnomalyDetector {
+    fn reset(&mut self) {
+        self.pending = None;
+        self.latest = None;
+        self.reset_at = Some(Instant::now());
+    }
+    fn trigger(&mut self, reason: &'static str, now: Instant) -> Option<&'static str> {
+        if self
+            .last
+            .get(reason)
+            .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(15))
+        {
+            return None;
+        }
+        self.last.insert(reason, now);
+        Some(reason)
+    }
+
+    pub(crate) fn failure(
+        &mut self,
+        error: Option<&str>,
+        fallback: Option<&str>,
+        now: Instant,
+    ) -> Option<&'static str> {
+        if error.is_some_and(|e| {
+            e.starts_with("worker-")
+                || matches!(e, "capture-frame" | "capture-bitmap" | "capture-atlas")
+        }) || fallback == Some("screen-black-frame")
+        {
+            return self.trigger("pipeline-error", now);
+        }
+        None
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        at: Instant,
+        evidence: Option<Evidence>,
+        kind: TitleKind,
+        reads: &CardSlots<TitleRead>,
+        slots: &CardSlots<Slot>,
+    ) -> Option<&'static str> {
+        // A newer pixel probe may already have seen the selection disappear.
+        if self.reset_at.is_some_and(|reset| at < reset) {
+            return None;
+        }
+        self.latest = Some(LastTitles {
+            evidence,
+            kind,
+            reads: *reads,
+            slots: slots.clone(),
+        });
+        let visible = evidence == Some(Evidence::Visible);
+        let mut known = 0;
+        let mut duplicate = false;
+        for (i, slot) in slots.iter().enumerate() {
+            if let Slot::Known { id, .. } = slot {
+                known += 1;
+                duplicate |= slots[..i]
+                    .iter()
+                    .any(|s| matches!(s, Slot::Known { id: other, .. } if other == id));
+            }
+        }
+        let shards = reads.iter().all(|r| *r == TitleRead::StatShard);
+        let persistent = if !visible || shards {
+            None
+        } else if matches!(kind, TitleKind::Candidate | TitleKind::SkillChoice)
+            && (1..slots.layout().count()).contains(&known)
+        {
+            Some("partial-persistent")
+        } else if kind == TitleKind::Unknown && known == 0 {
+            Some("visible-unreadable-persistent")
+        } else {
+            None
+        };
+        if self.pending.map(|(reason, _)| reason) != persistent {
+            self.pending = persistent.map(|reason| (reason, at));
+        }
+        if visible && reads.contains(&TitleRead::NoCatalog) {
+            return self.trigger("no-catalog-visible", at);
+        }
+        if duplicate {
+            return self.trigger("duplicate-slot-id", at);
+        }
+        let (reason, since) = self.pending?;
+        if at.duration_since(since) < Duration::from_millis(900) {
+            return None;
+        }
+        self.trigger(reason, at)
+    }
+}
 pub fn root() -> Result<PathBuf> {
     Ok(crate::preferences::path()?.with_file_name("recognition-captures"))
 }
@@ -31,6 +148,7 @@ pub struct Control(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     enabled: bool,
+    anomalies: AnomalyDetector,
     sender: Option<SyncSender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
     latest: Option<Arc<Sample>>,
@@ -43,10 +161,31 @@ struct Job {
     sample: Arc<Sample>,
     marked: bool,
 }
+impl Job {
+    fn fullscreen(
+        (v, bgra): (ClientViewport, Vec<u8>),
+        manual: bool,
+        reason: &'static str,
+        mut metadata: Value,
+    ) -> Self {
+        metadata["kind"] = json!("fullscreen");
+        metadata["manual"] = json!(manual);
+        metadata["reason"] = json!(reason);
+        metadata["viewport"] = json!([v.left, v.top, v.width, v.height]);
+        Self {
+            sample: Arc::new(Sample::new(metadata, Some(Pixels::Fullscreen(v, bgra)))),
+            marked: manual,
+        }
+    }
+}
 pub struct Sample {
     at: Instant,
     pub(crate) metadata: Value,
-    pixels: Option<image::RgbImage>,
+    pixels: Option<Pixels>,
+}
+enum Pixels {
+    Roi(image::RgbImage),
+    Fullscreen(ClientViewport, Vec<u8>),
 }
 impl Sample {
     /// Copies only the exact atlases already read by this feed. Never captures another frame.
@@ -75,18 +214,20 @@ impl Sample {
             });
             Some(image)
         })();
-        Self::new(metadata, pixels)
+        Self::new(metadata, pixels.map(Pixels::Roi))
     }
     pub fn without_image(mut metadata: Value) -> Self {
         metadata["frame"] = Value::Null;
         metadata["evidence"] = Value::Null;
         Self::new(metadata, None)
     }
-    fn new(mut metadata: Value, pixels: Option<image::RgbImage>) -> Self {
+    fn new(mut metadata: Value, pixels: Option<Pixels>) -> Self {
         metadata["schema"] = json!(1);
         metadata["capturedAtUnixMs"] = json!(timestamp());
         metadata["appVersion"] = json!(crate::build_identity::APP_VERSION.trim());
-        metadata["runtimeRevision"] = json!(crate::build_identity::current());
+        if !matches!(pixels, Some(Pixels::Fullscreen(..))) {
+            metadata["runtimeRevision"] = json!(crate::build_identity::current());
+        }
         metadata["hasImage"] = json!(pixels.is_some());
         Self {
             at: Instant::now(),
@@ -99,6 +240,21 @@ fn regions(regions: fuze_contract::CardSlots<fuze_contract::titles::Region>) -> 
     json!(regions.map(|r| [r.x, r.y, r.width, r.height]))
 }
 impl Control {
+    pub(crate) fn detect(
+        &self,
+        check: impl FnOnce(&mut AnomalyDetector) -> Option<&'static str>,
+    ) -> Option<&'static str> {
+        let mut s = self.0.lock().ok()?;
+        if !s.enabled {
+            return None;
+        }
+        check(&mut s.anomalies)
+    }
+    pub(crate) fn reset_pending(&self) {
+        if let Ok(mut s) = self.0.lock() {
+            s.anomalies.reset();
+        }
+    }
     pub(crate) fn start_session(&self, offline: bool, directory: impl FnOnce() -> Result<PathBuf>) {
         if !offline {
             if let Err(error) = directory().and_then(|path| self.enable_at(path)) {
@@ -117,6 +273,7 @@ impl Control {
         } else {
             let mut s = self.0.lock().map_err(|_| "capture-log-lock")?;
             s.enabled = false;
+            s.anomalies.reset();
             s.latest = None;
             s.signature = None;
             Ok(())
@@ -125,7 +282,7 @@ impl Control {
     fn enable_at(&self, directory: PathBuf) -> Result<()> {
         let mut s = self.0.lock().map_err(|_| "capture-log-lock")?;
         if s.sender.is_none() {
-            let (tx, rx) = mpsc::sync_channel::<Job>(2);
+            let (tx, rx) = mpsc::sync_channel::<Job>(4);
             let status = Arc::downgrade(&self.0);
             let worker = std::thread::Builder::new()
                 .name("fuze-local-captures".into())
@@ -222,6 +379,56 @@ impl Control {
             s.dropped += 1;
         }
     }
+    fn fullscreen(
+        &self,
+        root: &Path,
+        cached: Option<&GameWindow>,
+        manual: bool,
+        reason: &'static str,
+        metadata: Value,
+    ) -> Result<()> {
+        // An explicit hotkey may use an existing online writer while automatic
+        // sampling is off. It never starts a writer or re-enables automatic logging.
+        let allowed =
+            |s: &State| s.sender.is_some() && (s.enabled || (manual && s.error.is_none()));
+        if !self.0.lock().is_ok_and(|s| allowed(&s)) {
+            return Err("capture-log-disabled");
+        }
+        let pixels = fullscreen::capture(root, cached, manual)?;
+        let job = Job::fullscreen(pixels, manual, reason, metadata);
+        let mut s = self.0.lock().map_err(|_| "capture-log-lock")?;
+        if !allowed(&s) {
+            return Err("capture-log-disabled");
+        }
+        if s.sender
+            .as_ref()
+            .ok_or("capture-log-disabled")?
+            .try_send(job)
+            .is_err()
+        {
+            s.dropped += 1;
+            return Err("capture-log-busy");
+        }
+        Ok(())
+    }
+    pub(crate) fn manual_snapshot(
+        &self,
+        root: &Path,
+        reason: &'static str,
+        mut metadata: Value,
+    ) -> Result<()> {
+        {
+            let state = self.0.lock().map_err(|_| "capture-log-lock")?;
+            let latest = state.anomalies.latest.as_ref();
+            metadata["evidence"] = json!(latest.and_then(|r| r.evidence).map(|e| format!("{e:?}")));
+            metadata["titleKind"] = json!(latest.map(|r| r.kind));
+            metadata["slots"] = json!(latest.map(|r| &r.slots));
+            if let Some(r) = latest {
+                metadata["titleReads"] = json!(r.reads);
+            }
+        }
+        self.fullscreen(root, None, true, reason, metadata)
+    }
     pub fn mark_recent(&self) -> Result<()> {
         let s = self.0.lock().map_err(|_| "capture-log-lock")?;
         let sample = s
@@ -291,11 +498,21 @@ pub struct Probe {
 }
 impl Probe {
     pub fn configure(&mut self, control: Control, root: PathBuf) {
+        control.reset_pending();
+        self.target = None;
+        self.next_discovery = None;
         self.control = control;
         self.root = Some(root);
     }
     pub fn due(&self) -> bool {
         self.control.enabled() && self.next_sample.is_none_or(|at| Instant::now() >= at)
+    }
+    pub(crate) fn anomaly(&self, reason: &'static str, metadata: Value) {
+        if let Some(root) = &self.root {
+            let _ = self
+                .control
+                .fullscreen(root, self.target.as_ref(), false, reason, metadata);
+        }
     }
     pub fn begin(&mut self) -> bool {
         if !self.control.enabled() {
@@ -352,6 +569,280 @@ impl Probe {
     }
 }
 
+mod fullscreen {
+    use super::*;
+    use std::{
+        mem::{size_of, zeroed},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT, WAIT_TIMEOUT},
+        Graphics::Gdi::*,
+        System::Threading::*,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    };
+
+    struct Dpi(DPI_AWARENESS_CONTEXT);
+    impl Drop for Dpi {
+        fn drop(&mut self) {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+    struct Process(HANDLE);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    struct Surface {
+        screen: HDC,
+        dc: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
+    }
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.previous.is_null() && self.previous as isize != -1 {
+                    SelectObject(self.dc, self.previous);
+                }
+                if !self.bitmap.is_null() {
+                    DeleteObject(self.bitmap);
+                }
+                if !self.dc.is_null() {
+                    DeleteDC(self.dc);
+                }
+                ReleaseDC(null_mut(), self.screen);
+            }
+        }
+    }
+    pub(super) fn valid(v: &ClientViewport) -> bool {
+        v.foreground
+            && v.hwnd != 0
+            && (1..=3840).contains(&v.width)
+            && (1..=2160).contains(&v.height)
+            && v.left.checked_add(v.width as i32).is_some()
+            && v.top.checked_add(v.height as i32).is_some()
+    }
+
+    // A foreground game can still have an unrelated always-on-top window above it.
+    // Fail closed on overlap or an unstable Z order. FUZE's own overlay is expected.
+    fn unobscured(v: ClientViewport) -> bool {
+        unsafe {
+            let mut above = v.hwnd as HWND;
+            for _ in 0..256 {
+                above = GetWindow(above, GW_HWNDPREV);
+                if above.is_null() {
+                    return true;
+                }
+                if IsWindowVisible(above) == 0 || IsIconic(above) != 0 {
+                    continue;
+                }
+                let mut rect: RECT = zeroed();
+                if GetWindowRect(above, &mut rect) == 0 {
+                    return false;
+                }
+                if rect.left < v.left + v.width as i32
+                    && rect.right > v.left
+                    && rect.top < v.top + v.height as i32
+                    && rect.bottom > v.top
+                {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(above, &mut pid);
+                    if pid != std::process::id() {
+                        return false;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    pub(super) fn guarded_copy(
+        verified: impl Fn() -> bool,
+        copy: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if !verified() {
+            return Err(NO_GAME);
+        }
+        copy()?;
+        if !verified() {
+            return Err(NO_GAME);
+        }
+        Ok(())
+    }
+
+    fn capture_client_viewport(
+        hwnd: HWND,
+        viewport: impl Fn() -> Option<ClientViewport>,
+    ) -> Result<(ClientViewport, Vec<u8>)> {
+        let v = viewport()
+            .filter(valid)
+            .filter(|v| v.hwnd as HWND == hwnd)
+            .ok_or(NO_GAME)?;
+        unsafe {
+            let screen = GetDC(null_mut());
+            if screen.is_null() {
+                return Err("capture-fullscreen-dc");
+            }
+            let mut surface = Surface {
+                screen,
+                dc: CreateCompatibleDC(screen),
+                bitmap: null_mut(),
+                previous: null_mut(),
+            };
+            if surface.dc.is_null() {
+                return Err("capture-fullscreen-dc");
+            }
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: v.width as i32,
+                biHeight: -(v.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..zeroed()
+            };
+            let mut bits = null_mut();
+            surface.bitmap =
+                CreateDIBSection(surface.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if surface.bitmap.is_null() || bits.is_null() {
+                return Err("capture-fullscreen-bitmap");
+            }
+            surface.previous = SelectObject(surface.dc, surface.bitmap);
+            if surface.previous.is_null() || surface.previous as isize == -1 {
+                return Err("capture-fullscreen-select");
+            }
+            guarded_copy(
+                || unobscured(v) && viewport() == Some(v) && GetForegroundWindow() == hwnd,
+                || {
+                    let copied = BitBlt(
+                        surface.dc,
+                        0,
+                        0,
+                        v.width as i32,
+                        v.height as i32,
+                        screen,
+                        v.left,
+                        v.top,
+                        SRCCOPY,
+                    );
+                    let still_foreground = GetForegroundWindow() == hwnd;
+                    let flushed = GdiFlush();
+                    if !still_foreground {
+                        return Err(NO_GAME);
+                    }
+                    if copied == 0 || flushed == 0 {
+                        return Err("capture-fullscreen-bitmap");
+                    }
+                    Ok(())
+                },
+            )?;
+            // 32-bit DIB rows are DWORD aligned. Copy before the RAII guard releases the bitmap.
+            let bytes =
+                std::slice::from_raw_parts(bits.cast::<u8>(), (v.width * v.height * 4) as usize);
+            Ok((v, bytes.to_vec()))
+        }
+    }
+
+    fn ux_viewport(hwnd: HWND, pid: u32, process: &Process) -> Option<ClientViewport> {
+        unsafe {
+            let mut current = 0;
+            GetWindowThreadProcessId(hwnd, &mut current);
+            let mut rect: RECT = zeroed();
+            let mut origin = POINT { x: 0, y: 0 };
+            if current != pid
+                || WaitForSingleObject(process.0, 0) != WAIT_TIMEOUT
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || GetClientRect(hwnd, &mut rect) == 0
+                || ClientToScreen(hwnd, &mut origin) == 0
+            {
+                return None;
+            }
+            Some(ClientViewport {
+                hwnd: hwnd as isize,
+                left: origin.x,
+                top: origin.y,
+                width: rect.right.try_into().ok()?,
+                height: rect.bottom.try_into().ok()?,
+                foreground: GetForegroundWindow() == hwnd,
+            })
+        }
+    }
+    pub(super) fn ux_path(root: &Path, image: &Path) -> bool {
+        let ux = |p: &Path| {
+            p.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("LeagueClientUx.exe"))
+        };
+        ux(image)
+            && image.canonicalize().is_ok_and(|path| {
+                ux(&path) && root.canonicalize().is_ok_and(|base| path.starts_with(base))
+            })
+    }
+    pub(super) fn capture(
+        root: &Path,
+        cached: Option<&GameWindow>,
+        manual: bool,
+    ) -> Result<(ClientViewport, Vec<u8>)> {
+        let old =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if old.is_null() {
+            return Err("capture-fullscreen-dpi");
+        }
+        let _dpi = Dpi(old);
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return Err(NO_GAME);
+        }
+        let discovered;
+        let game = if let Some(game) = cached.filter(|w| w.valid()) {
+            Some(game)
+        } else {
+            discovered = fuze_capture::target::discover(root).ok().flatten();
+            discovered.as_ref()
+        };
+        if let Some(game) = game.filter(|w| w.foreground()) {
+            return capture_client_viewport(hwnd, || game.client_viewport());
+        }
+        if !manual {
+            return Err(NO_GAME);
+        }
+        unsafe {
+            let mut pid = 0;
+            if GetForegroundWindow() != hwnd
+                || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                || pid == 0
+            {
+                return Err(NO_GAME);
+            }
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                return Err(NO_GAME);
+            }
+            let process = Process(handle);
+            let mut buffer = vec![0u16; 32768];
+            let mut len = buffer.len() as u32;
+            if QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) == 0 {
+                return Err(NO_GAME);
+            }
+            let path = String::from_utf16(&buffer[..len as usize]).map_err(|_| NO_GAME)?;
+            if !ux_path(root, Path::new(&path)) {
+                return Err(NO_GAME);
+            }
+            capture_client_viewport(hwnd, || ux_viewport(hwnd, pid, &process))
+        }
+    }
+}
 struct Writer {
     directory: PathBuf,
     _lock: File,
@@ -389,18 +880,110 @@ impl Writer {
             session: timestamp(),
         })
     }
+    // Re-read completion markers on the writer thread. Never select files by prefix alone,
+    // or trust a path from JSON when deleting a pair.
+    fn prune_automatic(&mut self, incoming: u64) -> Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        let mut pairs = Vec::new();
+        for entry in fs::read_dir(&self.directory).map_err(|_| "capture-log-read")? {
+            let path = entry.map_err(|_| "capture-log-read")?.path();
+            let Some(stem) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("fullscreen-v1-"))
+                .and_then(|n| n.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let mut parts = stem.split('-');
+            let (Some(session), Some(pid), Some(sequence), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (Ok(session), Ok(pid), Ok(sequence)) = (
+                session.parse::<u128>(),
+                pid.parse::<u32>(),
+                sequence.parse::<u64>(),
+            ) else {
+                continue;
+            };
+            let image = path.with_extension("png");
+            let regular = |path: &Path| {
+                fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+            };
+            let (Some(json_file), Some(png_file)) = (regular(&path), regular(&image)) else {
+                continue;
+            };
+            if json_file.len() > 1024 * 1024 {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|_| "capture-log-read")?;
+            let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if meta["schema"] == 1
+                && meta["kind"] == "fullscreen"
+                && meta["manual"] == false
+                && meta["markedByPlayer"] == false
+                && meta["imageFile"].as_str() == image.file_name().and_then(|n| n.to_str())
+            {
+                pairs.push((
+                    (session, pid, sequence),
+                    path,
+                    image,
+                    json_file.len() + png_file.len(),
+                ));
+            }
+        }
+        pairs.sort_unstable_by_key(|p| p.0);
+        let remove = (pairs.len() + 1).saturating_sub(MAX_AUTOMATIC);
+        let freed = pairs.iter().take(remove).map(|p| p.3).sum();
+        if self.count.saturating_sub(remove) >= MAX_RECORDS
+            || self.bytes.saturating_sub(freed) + incoming > MAX_BYTES
+        {
+            return Err("capture-log-limit");
+        }
+        for (_, path, image, size) in pairs.into_iter().take(remove) {
+            fs::remove_file(image)
+                .and_then(|_| fs::remove_file(path))
+                .map_err(|_| "capture-log-prune")?;
+            self.count = self.count.saturating_sub(1);
+            self.bytes = self.bytes.saturating_sub(size);
+        }
+        Ok(())
+    }
     fn save(&mut self, job: &Job) -> Result<()> {
         let mut png = Cursor::new(Vec::new());
+        let fullscreen = matches!(job.sample.pixels, Some(Pixels::Fullscreen(..)));
         if let Some(pixels) = &job.sample.pixels {
+            let converted;
+            let pixels = match pixels {
+                Pixels::Roi(image) => image,
+                Pixels::Fullscreen(viewport, bgra) => {
+                    converted =
+                        image::RgbImage::from_fn(viewport.width, viewport.height, |x, y| {
+                            let i = ((y * viewport.width + x) * 4) as usize;
+                            image::Rgb([bgra[i + 2], bgra[i + 1], bgra[i]])
+                        });
+                    &converted
+                }
+            };
             pixels
                 .write_to(&mut png, image::ImageFormat::Png)
                 .map_err(|_| "capture-log-png")?;
         }
         let mut metadata = job.sample.metadata.clone();
+        if fullscreen {
+            metadata["runtimeRevision"] = json!(crate::build_identity::current());
+        }
         metadata["markedByPlayer"] = json!(job.marked);
+        let prefix = if fullscreen { "fullscreen" } else { "capture" };
         self.sequence += 1;
         let name = format!(
-            "capture-v1-{}-{}-{}",
+            "{prefix}-v1-{}-{}-{}",
             self.session,
             std::process::id(),
             self.sequence
@@ -412,6 +995,9 @@ impl Writer {
         };
         let json = serde_json::to_vec_pretty(&metadata).map_err(|_| "capture-log-json")?;
         let size = (json.len() + png.get_ref().len()) as u64;
+        if fullscreen && !job.marked {
+            self.prune_automatic(size)?;
+        }
         if self.count >= MAX_RECORDS || self.bytes + size > MAX_BYTES {
             return Err("capture-log-limit");
         }
@@ -439,6 +1025,308 @@ mod tests {
     use super::*;
     use fuze_capture::native::{DiagnosticPixels, FrameStatus};
     use fuze_contract::titles::Atlas;
+    fn known(id: u32) -> Slot {
+        Slot::Known {
+            id,
+            name: id.to_string(),
+            confidence: 1.0,
+        }
+    }
+
+    #[test]
+    fn immediate_anomalies_have_independent_fifteen_second_cooldowns() {
+        let mut d = AnomalyDetector::default();
+        let now = Instant::now();
+        let visible = Some(Evidence::Visible);
+        let reads = CardSlots::Three([
+            TitleRead::StatShard,
+            TitleRead::NoCatalog,
+            TitleRead::StatShard,
+        ]);
+        let blank = CardSlots::default();
+        let unknown = |d: &mut AnomalyDetector, ms, e| {
+            d.observe(
+                now + Duration::from_millis(ms),
+                e,
+                TitleKind::Unknown,
+                &reads,
+                &blank,
+            )
+        };
+        assert_eq!(unknown(&mut d, 0, Some(Evidence::Partial)), None);
+        assert_eq!(unknown(&mut d, 0, visible), Some("no-catalog-visible"));
+        let collision = CardSlots::Four([known(7), known(8), Slot::Unreadable, known(7)]);
+        let exact = CardSlots::Four([TitleRead::Exact; 4]);
+        for (ms, expected) in [(0, Some("duplicate-slot-id")), (1, None)] {
+            assert_eq!(
+                d.observe(
+                    now + Duration::from_millis(ms),
+                    visible,
+                    TitleKind::Candidate,
+                    &exact,
+                    &collision
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            d.failure(Some("worker-timeout"), None, now),
+            Some("pipeline-error")
+        );
+        assert_eq!(d.failure(Some("capture-bitmap"), None, now), None);
+        assert_eq!(unknown(&mut d, 14999, visible), None);
+        assert_eq!(unknown(&mut d, 15000, visible), Some("no-catalog-visible"));
+        assert_eq!(
+            d.failure(
+                None,
+                Some("screen-black-frame"),
+                now + Duration::from_secs(15)
+            ),
+            Some("pipeline-error")
+        );
+    }
+
+    #[test]
+    fn pipeline_errors_include_worker_recovery_and_black_fallback_only() {
+        for error in [
+            "worker-timeout",
+            "worker-result-expired",
+            "worker-recovered-use-next-frame",
+            "worker-inference-failed",
+            "capture-frame",
+            "capture-bitmap",
+        ] {
+            assert_eq!(
+                AnomalyDetector::default().failure(Some(error), None, Instant::now()),
+                Some("pipeline-error")
+            );
+        }
+        let mut d = AnomalyDetector::default();
+        assert_eq!(
+            d.failure(Some("overlay-reset"), Some("screen-start"), Instant::now()),
+            None
+        );
+        assert_eq!(
+            d.failure(None, Some("screen-black-frame"), Instant::now()),
+            Some("pipeline-error")
+        );
+    }
+
+    #[test]
+    fn persistent_requires_uninterrupted_matching_frames_after_hover_or_recovery() {
+        let now = Instant::now();
+        let visible = Some(Evidence::Visible);
+        let healthy = CardSlots::Four([known(1), known(2), known(3), known(4)]);
+        let partial = CardSlots::Four([known(1), known(2), known(3), Slot::Unreadable]);
+        let blank = fuze_contract::Layout::Four.empty_slots();
+        let reads = CardSlots::Four([TitleRead::Empty; 4]);
+        for (kind, slots, reason) in [
+            (TitleKind::Candidate, &partial, "partial-persistent"),
+            (TitleKind::SkillChoice, &partial, "partial-persistent"),
+            (TitleKind::Unknown, &blank, "visible-unreadable-persistent"),
+        ] {
+            let mut d = AnomalyDetector::default();
+            let at = |ms| now + Duration::from_millis(ms);
+            let bad = |d: &mut AnomalyDetector, ms| d.observe(at(ms), visible, kind, &reads, slots);
+            assert_eq!(bad(&mut d, 0), None);
+            assert_eq!(bad(&mut d, 899), None);
+            assert_eq!(
+                d.observe(at(900), visible, TitleKind::Candidate, &reads, &healthy),
+                None
+            );
+            assert_eq!(bad(&mut d, 901), None);
+            assert_eq!(
+                d.observe(at(1000), Some(Evidence::Absent), kind, &reads, slots),
+                None
+            );
+            assert_eq!(bad(&mut d, 2000), None);
+            assert_eq!(
+                d.observe(at(2200), visible, TitleKind::StatShard, &reads, &blank),
+                None
+            );
+            assert_eq!(bad(&mut d, 3000), None);
+            assert_eq!(bad(&mut d, 3900), Some(reason));
+            assert_eq!(bad(&mut d, 18899), None);
+            assert_eq!(bad(&mut d, 18900), Some(reason));
+        }
+    }
+
+    #[test]
+    fn shard_frames_never_start_the_unreadable_timer() {
+        let mut d = AnomalyDetector::default();
+        let now = Instant::now();
+        let shards = CardSlots::Three([TitleRead::StatShard; 3]);
+        for secs in [0, 1, 20] {
+            for kind in [TitleKind::StatShard, TitleKind::Unknown] {
+                assert_eq!(
+                    d.observe(
+                        now + Duration::from_secs(secs),
+                        Some(Evidence::Visible),
+                        kind,
+                        &shards,
+                        &CardSlots::default()
+                    ),
+                    None
+                );
+            }
+        }
+        assert!(d.pending.is_none());
+    }
+
+    fn viewport() -> ClientViewport {
+        ClientViewport {
+            hwnd: 1,
+            left: -1920,
+            top: 20,
+            width: 1,
+            height: 2,
+            foreground: true,
+        }
+    }
+
+    #[test]
+    fn foreground_loss_skips_copy_or_discards_the_copied_frame() {
+        use std::cell::Cell;
+        let foreground = Cell::new(false);
+        let verified = || foreground.get();
+        assert_eq!(
+            fullscreen::guarded_copy(verified, || panic!("no pixel access")),
+            Err(NO_GAME)
+        );
+        foreground.set(true);
+        assert_eq!(
+            fullscreen::guarded_copy(verified, || {
+                foreground.set(false);
+                Ok(())
+            }),
+            Err(NO_GAME)
+        );
+        foreground.set(true);
+        assert_eq!(fullscreen::guarded_copy(verified, || Ok(())), Ok(()));
+    }
+    #[test]
+    fn foreground_and_physical_viewport_bounds_are_mandatory() {
+        let mut v = viewport();
+        assert!(fullscreen::valid(&v));
+        v.foreground = false;
+        assert!(!fullscreen::valid(&v));
+        for (width, height) in [(0, 1), (1, 0), (3841, 1080), (1920, 2161)] {
+            assert!(!fullscreen::valid(&ClientViewport {
+                width,
+                height,
+                ..viewport()
+            }));
+        }
+        assert!(fullscreen::valid(&ClientViewport {
+            width: 3840,
+            height: 2160,
+            ..viewport()
+        }));
+        assert!(!fullscreen::valid(&ClientViewport {
+            hwnd: 0,
+            ..viewport()
+        }));
+    }
+
+    #[test]
+    fn manual_ux_requires_exact_name_under_canonical_connected_root() {
+        let dir = Directory::new();
+        let root = dir.0.join("client");
+        fs::create_dir_all(&root).unwrap();
+        let inside = root.join("LeagueClientUx.exe");
+        let outside = dir.0.join("LeagueClientUx.exe");
+        let lookalike = root.join("LeagueClientUx.exe.bak");
+        for path in [&inside, &outside, &lookalike] {
+            fs::write(path, b"fixture").unwrap();
+        }
+        assert!(fullscreen::ux_path(&root, &inside));
+        assert!(!fullscreen::ux_path(&root, &outside));
+        assert!(!fullscreen::ux_path(
+            &root,
+            &root.join("../LeagueClientUx.exe")
+        ));
+        assert!(!fullscreen::ux_path(&root, &lookalike));
+    }
+
+    #[test]
+    fn fullscreen_rolls_across_restarts_preserving_manual_roi_and_unrelated_files() {
+        let dir = Directory::new();
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.0.join("keep.txt"), b"keep").unwrap();
+        let other = dir.0.join("fullscreen-v1-1-2-3.json");
+        fs::write(&other, br#"{"manual":false}"#).unwrap();
+        fs::write(other.with_extension("png"), b"unrelated").unwrap();
+        let job = |index, manual| {
+            Job::fullscreen(
+                (viewport(), vec![1, 2, 3, 255, 4, 5, 6, 0]),
+                manual,
+                if manual { "hotkey" } else { "pipeline-error" },
+                json!({"index": index}),
+            )
+        };
+        let mut writer = Writer::open(dir.0.clone()).unwrap();
+        writer.session = 100;
+        writer.save(&job(0, true)).unwrap();
+        writer
+            .save(&Job {
+                sample: Arc::new(frame(&Feed::new())),
+                marked: false,
+            })
+            .unwrap();
+        for index in 1..=30 {
+            writer.save(&job(index, false)).unwrap();
+        }
+        drop(writer);
+        let mut writer = Writer::open(dir.0.clone()).unwrap();
+        for index in 31..=41 {
+            writer.save(&job(index, false)).unwrap();
+        }
+        let mut automatic = Vec::new();
+        let mut manual = 0;
+        let mut roi = 0;
+        let mut bytes = 0;
+        let mut pngs = 0;
+        for entry in fs::read_dir(&dir.0).unwrap() {
+            let entry = entry.unwrap();
+            bytes += entry.metadata().unwrap().len();
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "png") {
+                pngs += 1;
+            }
+            if !path.extension().is_some_and(|e| e == "json") || path == other {
+                continue;
+            }
+            let meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(path.with_extension("png").is_file());
+            if meta["kind"] != "fullscreen" {
+                roi += 1;
+                continue;
+            }
+            assert!(entry
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("fullscreen-v1-"));
+            assert_eq!(meta["schema"], 1);
+            assert_eq!(meta["viewport"], json!([-1920, 20, 1, 2]));
+            assert_eq!(meta["manual"], meta["markedByPlayer"]);
+            if meta["manual"] == true {
+                manual += 1;
+                assert_eq!(meta["reason"], "hotkey");
+                let image = image::open(path.with_extension("png")).unwrap().to_rgb8();
+                assert_eq!(image.as_raw(), &[3, 2, 1, 6, 5, 4]);
+            } else {
+                automatic.push(meta["index"].as_u64().unwrap());
+            }
+        }
+        automatic.sort_unstable();
+        assert_eq!(automatic, (12..=41).collect::<Vec<_>>());
+        assert_eq!((manual, roi, pngs), (1, 1, 33));
+        assert_eq!((writer.count, writer.bytes), (33, bytes));
+        assert_eq!(fs::read(dir.0.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(other.with_extension("png")).unwrap(), b"unrelated");
+        assert!(other.is_file());
+    }
     struct Feed {
         titles: Vec<u8>,
         buttons: Vec<u8>,

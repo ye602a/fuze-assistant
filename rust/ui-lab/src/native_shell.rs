@@ -13,12 +13,14 @@ use windows_sys::Win32::{
 
 const TRAY: u32 = WM_APP + 72;
 const HOTKEY: i32 = 0x4655;
+const CAPTURE_HOTKEY: i32 = 0x4656;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Open,
     Hide,
     Toggle,
     Pause,
+    Capture,
     Quit,
     Availability,
     Reference,
@@ -52,6 +54,7 @@ struct State {
     icon: HICON,
     registered: Cell<bool>,
     hotkey: Cell<bool>,
+    capture_hotkey: Cell<bool>,
     desired_hotkey: Cell<Option<bool>>,
     running: Cell<bool>,
     taskbar: u32,
@@ -137,6 +140,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             (s.emit)(Action::Pause);
             0
         }
+        WM_HOTKEY if w == CAPTURE_HOTKEY as usize && s.capture_hotkey.get() => {
+            (s.emit)(Action::Capture);
+            0
+        }
         TRAY if s.registered.get() => {
             match l as u32 {
                 WM_LBUTTONUP => {
@@ -219,6 +226,7 @@ impl Shell {
                 icon: if enabled { icon() } else { null_mut() },
                 registered: Cell::new(false),
                 hotkey: Cell::new(false),
+                capture_hotkey: Cell::new(false),
                 desired_hotkey: Cell::new(None),
                 running: Cell::new(false),
                 taskbar: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
@@ -247,6 +255,16 @@ impl Shell {
             }
             if enabled && !state.icon.is_null() {
                 state.registered.set(notify(hwnd, &state, NIM_ADD));
+            }
+            if enabled {
+                state.capture_hotkey.set(
+                    RegisterHotKey(
+                        hwnd,
+                        CAPTURE_HOTKEY,
+                        MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                        VK_F10 as u32,
+                    ) != 0,
+                );
             }
             Ok(Rc::new(Self { hwnd, state }))
         }
@@ -295,6 +313,9 @@ impl Drop for Shell {
             KillTimer(self.hwnd, 1);
             if self.state.hotkey.get() {
                 UnregisterHotKey(self.hwnd, HOTKEY);
+            }
+            if self.state.capture_hotkey.get() {
+                UnregisterHotKey(self.hwnd, CAPTURE_HOTKEY);
             }
             if self.tray_available() {
                 notify(self.hwnd, &self.state, NIM_DELETE);

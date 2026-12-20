@@ -99,6 +99,42 @@ impl Session {
         }
         self.shared.screenshots.mark_recent()
     }
+    /// Capture only the connected foreground game or League client. A successful
+    /// return means the local writer accepted the frame, not that disk I/O finished.
+    pub fn capture_fullscreen_snapshot(&self, reason: &'static str) -> Result<()> {
+        if self.offline {
+            return Err("frontend-offline-operation");
+        }
+        let root = self
+            .shared
+            .monitor
+            .lock()
+            .map_err(|_| "frontend-lock")?
+            .as_ref()
+            .and_then(MonitorControl::capture_root)
+            .ok_or(crate::recognition_log::NO_GAME)?;
+        let status = self.snapshot();
+        let snapshot = crate::runtime_log::Snapshot::from_status(&status);
+        let champion = status
+            .playing
+            .as_ref()
+            .or(status.selection.as_ref())
+            .and_then(|view| view.team.get(view.local_slot?))
+            .map(|hero| hero.id);
+        let pipeline = &status.pipeline;
+        let metadata = serde_json::json!({
+            "stage": "manual", "phase": snapshot.phase, "champion": champion,
+            "level": snapshot.level, "capture": pipeline.capture, "ocr": snapshot.ocr,
+            "titleReads": snapshot.title_reads, "recentSlots": pipeline.recent.as_deref(),
+            "overlayPrepared": snapshot.overlay_prepared, "displayVisible": snapshot.overlay_prepared,
+            "retained": pipeline.overlay.as_ref().is_some_and(|frame| frame.retained),
+            "error": pipeline.error, "source": pipeline.capture_source, "fallback": pipeline.capture_fallback,
+            "dataset": pipeline.dataset, "status": snapshot,
+        });
+        self.shared
+            .screenshots
+            .manual_snapshot(&root, reason, metadata)
+    }
     pub fn diagnostic_context(&self) -> (u64, bool) {
         self.shared
             .monitor
@@ -392,6 +428,23 @@ mod locale_tests {
             maintenance: AtomicBool::new(false),
             last_probe: Mutex::new(None),
         }
+    }
+
+    #[test]
+    fn fullscreen_requires_online_session_and_connected_monitor() {
+        let mut session = running_session();
+        let snapshot: fn(&Session, &'static str) -> Result<()> =
+            Session::capture_fullscreen_snapshot;
+        assert_eq!(
+            snapshot(&session, "hotkey"),
+            Err("capture-fullscreen-no-game")
+        );
+        session.offline = true;
+        assert_eq!(
+            snapshot(&session, "hotkey"),
+            Err("frontend-offline-operation")
+        );
+        assert!(!session.screenshot_status().0);
     }
 
     #[test]

@@ -14,6 +14,23 @@ use fuze_runtime::{
     session::{FrameKey, Phase, Session, Ticket},
 };
 use std::time::{Duration, Instant};
+#[derive(Clone, Copy, Default)]
+struct DiagnosticFrame {
+    key: Option<(u64, u64)>,
+    source: &'static str,
+    fallback: Option<&'static str>,
+    evidence: Option<fuze_contract::selection_pixels::Evidence>,
+}
+impl DiagnosticFrame {
+    fn from_feed(feed: &dyn CaptureFeed) -> Self {
+        Self {
+            key: Some(feed.key()),
+            source: feed.source(),
+            fallback: feed.fallback(),
+            evidence: feed.selection(),
+        }
+    }
+}
 struct InFlightOcr {
     ticket: Ticket,
     identity: Identity,
@@ -30,6 +47,9 @@ pub struct Pipeline {
     pub(crate) tencent: Option<crate::tencent_data::Pending>,
     pub(crate) diagnostics: crate::recognition_log::Probe,
     diagnostic_level: Option<u8>,
+    champion: u32,
+    phase: Phase,
+    ocr_frame: DiagnosticFrame,
     diagnostic_ocr: Option<serde_json::Value>,
     diagnostic_active: bool,
     pub title_reads: fuze_contract::CardSlots<fuze_contract::wire::TitleRead>,
@@ -231,6 +251,9 @@ impl Pipeline {
             tencent: None,
             diagnostics: Default::default(),
             diagnostic_level: None,
+            champion,
+            phase: Phase::Loading,
+            ocr_frame: Default::default(),
             diagnostic_ocr: None,
             diagnostic_active: false,
             title_reads: Default::default(),
@@ -277,6 +300,7 @@ impl Pipeline {
         }
     }
     fn reset_retention(&mut self) {
+        self.diagnostics.control.reset_pending();
         self.retention = Default::default();
         self.offer_confirmed_at = 0;
     }
@@ -369,6 +393,7 @@ impl Pipeline {
     }
     pub fn phase(&mut self, phase: Phase) -> Result<()> {
         if let Some(cleanup) = self.session.update_phase(phase)? {
+            self.phase = phase;
             self.discard_in_flight();
             self.reset_retention();
             self.screen_gate = Default::default();
@@ -461,7 +486,16 @@ impl Pipeline {
         Ok(())
     }
     pub fn recognize(&mut self, key: FrameKey, atlas: &Atlas<'_>) -> Result<Option<Delivery>> {
-        self.recognize_with_icons(key, atlas, None, None, 0)
+        self.ocr_frame = DiagnosticFrame {
+            key: Some((key.epoch, key.sequence)),
+            source: "atlas",
+            ..Default::default()
+        };
+        let result = self.recognize_with_icons(key, atlas, None, None, 0);
+        if let Err(error) = result {
+            self.check_failure(Some(error), self.ocr_frame);
+        }
+        result
     }
     fn recognize_with_icons(
         &mut self,
@@ -490,6 +524,7 @@ impl Pipeline {
         if self.diagnostic_active {
             self.diagnostic_ocr = Some(serde_json::json!({"attempted":true}));
         }
+        let identity = request.id;
         let reply = match self.worker.run(request, Duration::from_secs(3)) {
             Ok(reply) => reply,
             Err(error) => {
@@ -509,9 +544,34 @@ impl Pipeline {
             self.session.fail(ticket, self.now());
             return Ok(None);
         }
+        let job = InFlightOcr {
+            ticket,
+            identity,
+            layout: atlas.layout,
+            roi_bytes,
+            started,
+            captured,
+            evidence,
+            pick_visual: None,
+            discarded: false,
+        };
+        self.deliver(&job, reply)
+    }
+
+    // Both reply paths must inspect the original slots, including titles rejected by
+    // ScreenGate. Only a completed, current ticket can advance the persistence timer.
+    fn deliver(&mut self, job: &InFlightOcr, reply: Reply) -> Result<Option<Delivery>> {
+        let InFlightOcr {
+            ticket,
+            started,
+            captured,
+            evidence,
+            roi_bytes,
+            ..
+        } = *job;
         let Reply::Result {
-            mut slots,
-            mut title_kind,
+            slots,
+            title_kind: raw_kind,
             title_reads,
             ocr_ms,
             ..
@@ -520,21 +580,22 @@ impl Pipeline {
             self.session.fail(ticket, self.now());
             return Err("worker-result");
         };
-        if slots.layout() != atlas.layout || title_reads.layout() != atlas.layout {
+        if slots.layout() != job.layout || title_reads.layout() != job.layout {
             self.session.fail(ticket, self.now());
             return Err("worker-layout");
         }
-        let accepted = self.screen_gate.accept_titles(&slots, title_kind);
+        let accepted = self.screen_gate.accept_titles(&slots, raw_kind);
         if self.diagnostic_active {
             self.diagnostic_ocr = Some(serde_json::json!({
-                "attempted": true, "slots": slots, "titleKind": title_kind, "titleReads": title_reads,
+                "attempted": true, "slots": slots, "titleKind": raw_kind, "titleReads": title_reads,
                 "accepted": accepted, "ocrMs": ocr_ms,
             }));
         }
-        if !accepted {
-            slots.fill(fuze_contract::Slot::Unreadable);
-            title_kind = TitleKind::Unknown;
-        }
+        let (slots, rejected, title_kind) = if accepted {
+            (slots, None, raw_kind)
+        } else {
+            (job.layout.empty_slots(), Some(slots), TitleKind::Unknown)
+        };
         let selection = match title_kind {
             TitleKind::StatShard => Selection::StatShard,
             TitleKind::SkillChoice => Selection::SkillChoice,
@@ -578,7 +639,7 @@ impl Pipeline {
         )? {
             return Err("overlay-delivery");
         }
-        Ok(Some(Delivery {
+        let delivery = Delivery {
             title_kind,
             display_visible: display.visible,
             retained: display.retained,
@@ -586,7 +647,19 @@ impl Pipeline {
             roi_bytes,
             ocr_ms,
             total_ms: started.elapsed().as_secs_f64() * 1000.,
-        }))
+        };
+        let original = rejected.as_ref().unwrap_or(&delivery.snapshot.slots);
+        if let Some(reason) = self.diagnostics.control.detect(|detector| {
+            detector.observe(started, evidence, raw_kind, &title_reads, original)
+        }) {
+            let mut metadata = self.fullscreen_metadata(self.ocr_frame, None);
+            metadata["titleKind"] = serde_json::json!(raw_kind);
+            metadata["titleReads"] = serde_json::json!(title_reads);
+            metadata["slots"] = serde_json::json!(original);
+            metadata["ocr"] = serde_json::json!({"accepted": accepted, "ocrMs": ocr_ms, "totalMs": delivery.total_ms, "backend": self.worker.backend()});
+            self.diagnostics.anomaly(reason, metadata);
+        }
+        Ok(Some(delivery))
     }
     fn begin_async_recognize(
         &mut self,
@@ -667,73 +740,16 @@ impl Pipeline {
             self.session.discard(job.ticket);
             return Ok(None);
         }
-        let Reply::Result {
-            mut slots,
-            mut title_kind,
-            title_reads,
-            ocr_ms,
-            ..
-        } = reply
-        else {
-            self.session.fail(job.ticket, self.now());
-            return Err("worker-result");
-        };
-        if slots.layout() != job.layout || title_reads.layout() != job.layout {
-            self.session.fail(job.ticket, self.now());
-            return Err("worker-layout");
-        }
-        let accepted = self.screen_gate.accept_titles(&slots, title_kind);
-        if !accepted {
-            slots.fill(fuze_contract::Slot::Unreadable);
-            title_kind = TitleKind::Unknown;
-        }
-        let selection = match title_kind {
-            TitleKind::StatShard => Selection::StatShard,
-            TitleKind::SkillChoice => Selection::SkillChoice,
-            TitleKind::Candidate => Selection::Candidate,
-            TitleKind::Unknown => Selection::Unknown,
-        };
-        let now = self.now();
-        let Some(snapshot) = finish_session(&mut self.session, job.ticket, slots, selection, now)?
-        else {
+        let Some(delivery) = self.deliver(&job, reply)? else {
             return Ok(None);
         };
-        self.title_reads = title_reads;
-        let now = self.now();
-        let display =
-            self.apply_retention(&snapshot.slots, title_kind, job.evidence, job.captured, now);
-        let mut shown = snapshot.clone();
-        self.capture_state = if title_kind == TitleKind::StatShard {
-            "stat-shards"
-        } else if display.retained {
-            "retaining"
-        } else {
-            "receiving"
-        };
-        shown.slots = display.slots;
-        self.frames.publish(
-            shown.clone(),
-            display.visible,
-            display.retained,
-            self.retention
-                .deadline()
-                .map(|ms| self.epoch + Duration::from_millis(ms)),
-        );
-        if let Some(art) = self.art.as_mut() {
-            art.request(&shown.slots);
-            art.poll(&self.overlay);
-        }
-        if !self.overlay.update_retained(
-            shown,
-            self.retention
-                .deadline()
-                .map(|ms| self.epoch + Duration::from_millis(ms)),
-        )? {
-            return Err("overlay-delivery");
-        }
         if job.evidence == Some(fuze_contract::selection_pixels::Evidence::Visible) {
-            self.picks
-                .offer_visual(&snapshot.slots, title_kind, job.captured, job.pick_visual);
+            self.picks.offer_visual(
+                &delivery.snapshot.slots,
+                delivery.title_kind,
+                job.captured,
+                job.pick_visual,
+            );
         }
         if matches!(
             job.evidence,
@@ -741,26 +757,21 @@ impl Pipeline {
                 fuze_contract::selection_pixels::Evidence::Visible
                     | fuze_contract::selection_pixels::Evidence::Partial
             )
-        ) || title_kind == TitleKind::SkillChoice
+        ) || delivery.title_kind == TitleKind::SkillChoice
         {
             self.session.screen_visible(self.now());
         }
-        Ok(Some(Delivery {
-            title_kind,
-            display_visible: display.visible,
-            retained: display.retained,
-            snapshot,
-            roi_bytes: job.roi_bytes,
-            ocr_ms,
-            total_ms: job.started.elapsed().as_secs_f64() * 1000.,
-        }))
+        Ok(Some(delivery))
     }
     /// At most one capture/readback/inference. Caller sleeps until wake_at or control event.
     pub fn tick_wgc(&mut self) -> Result<Option<Delivery>> {
         if self.cancel_if_requested()? {
             return Ok(None);
         }
-        if let Some(delivery) = self.poll_in_flight()? {
+        let polled = self
+            .poll_in_flight()
+            .inspect_err(|error| self.check_failure(Some(error), self.ocr_frame))?;
+        if let Some(delivery) = polled {
             self.expire_retained()?;
             return Ok(Some(delivery));
         }
@@ -848,6 +859,9 @@ impl Pipeline {
                     sequence: capture.key().1,
                 };
                 let evidence = capture.selection();
+                if evidence == Some(fuze_contract::selection_pixels::Evidence::Absent) {
+                    self.diagnostics.control.reset_pending();
+                }
                 let black_absence = evidence
                     == Some(fuze_contract::selection_pixels::Evidence::Absent)
                     && !atlas.has_lit_pixel();
@@ -949,6 +963,11 @@ impl Pipeline {
                 } else {
                     None
                 };
+                // Later pixel probes can advance the feed while this OCR request is in flight.
+                self.ocr_frame = DiagnosticFrame {
+                    evidence,
+                    ..DiagnosticFrame::from_feed(&*capture)
+                };
                 if diagnostic_due {
                     let delivery =
                         self.recognize_with_icons(key, &atlas, icons, evidence, captured)?;
@@ -1038,6 +1057,12 @@ impl Pipeline {
                 Ok(None)
             }
         })();
+        if result.is_err() || capture.fallback() == Some("screen-black-frame") {
+            self.check_failure(
+                result.as_ref().err().copied(),
+                DiagnosticFrame::from_feed(&*capture),
+            );
+        }
         if let Some(at) = ready_at {
             // The first visible frame can move the gate into Selection while being processed.
             let (mode, interval, _) = self.scheduling();
@@ -1105,6 +1130,34 @@ impl Pipeline {
         }
         Ok(())
     }
+    fn check_failure(&self, error: Option<&'static str>, frame: DiagnosticFrame) {
+        if let Some(reason) = self
+            .diagnostics
+            .control
+            .detect(|d| d.failure(error, frame.fallback, Instant::now()))
+        {
+            self.diagnostics
+                .anomaly(reason, self.fullscreen_metadata(frame, error));
+        }
+    }
+    fn fullscreen_metadata(
+        &self,
+        frame: DiagnosticFrame,
+        error: Option<&str>,
+    ) -> serde_json::Value {
+        let overlay = self.frames.current();
+        serde_json::json!({
+            "stage": "pipeline", "frame": frame.key, "level": self.diagnostic_level,
+            "champion": self.champion, "phase": format!("{:?}", self.phase),
+            "dataset": self.dataset, "schedule": format!("{:?}", self.scheduling().0),
+            "capture": self.capture_state, "source": frame.source, "fallback": frame.fallback,
+            "evidence": frame.evidence.map(|e| format!("{e:?}")),
+            "titleKind": null, "titleReads": null, "slots": null,
+            "displayVisible": overlay.is_some(), "retained": overlay.is_some_and(|f| f.retained),
+            "error": error, "workerCause": self.worker.last_failure(), "backend": self.worker.backend(),
+            "pickedAugments": self.picks.owned().as_ref(), "pickTrackingError": self.picks.error,
+        })
+    }
     fn diagnostic_metadata(&self, stage: &str, capture: &dyn CaptureFeed) -> serde_json::Value {
         serde_json::json!({
             "stage": stage, "frame": [capture.key().0, capture.key().1],
@@ -1120,6 +1173,7 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        self.diagnostics.control.reset_pending();
         self.capture.take();
         let _ = self.worker.stop();
     }
