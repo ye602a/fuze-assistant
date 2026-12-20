@@ -106,7 +106,7 @@ jobs:
       - name: Fetch closed-source encrypted vision bundle (optional)
         env:
           FUZE_VISION_BUNDLE_URL: ${{ secrets.FUZE_VISION_BUNDLE_URL }}
-          FUZE_VISION_BUNDLE_TOKEN: ${{ secrets.FUZE_VISION_BUNDLE_TOKEN }}
+          FUZE_VISION_BUNDLE_TOKEN: ${{ secrets.FUZE_VISION_BUNDLE_TOKEN || github.token }}
           FUZE_MODEL_KEY_HEX: ${{ secrets.FUZE_MODEL_KEY_HEX }}
         shell: pwsh
         run: |
