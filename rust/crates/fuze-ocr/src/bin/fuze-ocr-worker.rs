@@ -52,6 +52,7 @@ fn run() -> fuze_ocr::Result<()> {
             .map(|p| p.join("vision"))
             .filter(|dir| dir.join("manifest.json").is_file())
             .and_then(|dir| fuze_ocr::icon_encoder::IconEncoder::load(&dir).ok())
+            .or_else(|| fuze_ocr::icon_encoder::IconEncoder::load_embedded().ok())
     } else {
         None
     };

@@ -309,6 +309,13 @@ fn message(error: &str) -> &'static str {
         }
         "update-release-changed" => "线上版本已更新，请重新检查更新。",
         "update-helper-missing" => "缺少更新程序，请重新下载完整安装包。",
+        "install-path"
+        | "install-entry"
+        | "install-index"
+        | "install-index-limit"
+        | "install-format" => {
+            "当前更新器不支持新版文件清单，请前往发布页下载最新安装包覆盖升级（保留全部个人设置）。"
+        }
         "install-build" => "无法读取当前版本信息，请重新安装 FUZE。",
         _ => "操作未完成，请稍后重试。",
     }

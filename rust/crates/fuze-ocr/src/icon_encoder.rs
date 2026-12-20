@@ -397,6 +397,66 @@ fn bundle_bytes(bundle_dir: &Path) -> Result<(ZeroizingBytes, IconGallery)> {
     bundle_bytes_with_key(bundle_dir, model_key::resolve_model_key())
 }
 
+fn bundle_bytes_from_embedded_with_key(
+    embedded: &model_key::EmbeddedVision,
+    raw_key: Option<[u8; 32]>,
+) -> Result<(ZeroizingBytes, IconGallery)> {
+    let key = raw_key.map(ZeroizingKey);
+    if embedded.manifest.len() > MAX_MANIFEST_BYTES {
+        return Err("invalid-icon-encoder-file-size".into());
+    }
+    let manifest: Manifest = serde_json::from_slice(embedded.manifest)?;
+    if manifest.schema != 1 || manifest.embed_dim != EMBED_DIM {
+        return Err("unsupported-icon-encoder-manifest".into());
+    }
+    let _enc_file = manifest
+        .export
+        .encrypted_file
+        .as_deref()
+        .ok_or("unsupported-icon-encoder-manifest")?;
+    let size = manifest
+        .export
+        .encrypted_bytes
+        .filter(|&n| n >= FZM_HEADER_LEN && n <= MAX_MODEL_BYTES + FZM_HEADER_LEN)
+        .ok_or("icon-encoder-model-size-mismatch")?;
+    if embedded.model.len() != size {
+        return Err("icon-encoder-model-size-mismatch".into());
+    }
+    verify_hash(embedded.model, manifest.export.encrypted_sha256.as_deref())?;
+    let key_ref = key.as_ref().ok_or("icon-encoder-key-unavailable")?;
+    let model = decrypt_fzm_with_key(embedded.model, FZM_AAD_ONNX, &key_ref.0)?;
+    if let Some(expected_plain_len) = manifest.export.fp32_bytes {
+        if model.as_slice().len() != expected_plain_len {
+            return Err("icon-encoder-model-size-mismatch".into());
+        }
+    }
+    verify_hash(model.as_slice(), manifest.export.fp32_sha256.as_deref())?;
+
+    let _enc_emb = manifest
+        .embeddings_encrypted_file
+        .as_deref()
+        .ok_or("unsupported-icon-encoder-manifest")?;
+    if embedded.embeddings.len() > MAX_GALLERY_BYTES + FZM_HEADER_LEN {
+        return Err("invalid-icon-encoder-file-size".into());
+    }
+    verify_hash(
+        embedded.embeddings,
+        manifest.embeddings_encrypted_sha256.as_deref(),
+    )?;
+    let embeddings = decrypt_fzm_with_key(embedded.embeddings, FZM_AAD_EMBS, &key_ref.0)?;
+    verify_hash(
+        embeddings.as_slice(),
+        manifest.icon_embeddings_sha256.as_deref(),
+    )?;
+
+    if embedded.unique_map.len() > MAX_GALLERY_BYTES {
+        return Err("invalid-icon-encoder-file-size".into());
+    }
+    verify_hash(embedded.unique_map, manifest.unique_map_sha256.as_deref())?;
+    let gallery = IconGallery::from_json(embeddings.as_slice(), Some(embedded.unique_map))?;
+    Ok((model, gallery))
+}
+
 fn bundle_bytes_with_key(
     bundle_dir: &Path,
     raw_key: Option<[u8; 32]>,
@@ -630,10 +690,7 @@ pub struct IconEncoder {
 }
 
 impl IconEncoder {
-    /// Load and verify an exported 4090 icon-encoder bundle directory containing
-    /// `manifest.json`, `icon_embeddings.json`, optional `unique_map.json`, and FP32 ONNX.
-    pub fn load(bundle_dir: &Path) -> Result<Self> {
-        let (model, gallery) = bundle_bytes(bundle_dir)?;
+    fn from_parts(model: ZeroizingBytes, gallery: IconGallery) -> Result<Self> {
         let session = Session::builder()?
             .with_intra_threads(2)?
             .with_inter_threads(1)?
@@ -645,6 +702,26 @@ impl IconEncoder {
         validate_output(&session.outputs)?;
 
         Ok(Self { session, gallery })
+    }
+
+    /// Load and verify an exported 4090 icon-encoder bundle directory containing
+    /// `manifest.json`, encrypted `.fzm` or plaintext artifacts, and optional `unique_map.json`.
+    pub fn load(bundle_dir: &Path) -> Result<Self> {
+        let (model, gallery) = bundle_bytes(bundle_dir)?;
+        Self::from_parts(model, gallery)
+    }
+
+    /// Load the compile-time embedded AES-256-GCM encrypted vision bundle purely in memory.
+    pub fn load_embedded() -> Result<Self> {
+        let embedded = model_key::embedded_vision().ok_or("icon-encoder-embedded-unavailable")?;
+        let (model, gallery) =
+            bundle_bytes_from_embedded_with_key(&embedded, model_key::resolve_model_key())?;
+        Self::from_parts(model, gallery)
+    }
+
+    /// Returns `true` when this binary includes a compile-time embedded encrypted vision bundle.
+    pub fn has_embedded() -> bool {
+        model_key::embedded_vision().is_some()
     }
 
     pub fn gallery(&self) -> &IconGallery {
@@ -980,5 +1057,24 @@ mod tests {
             avg_ms < 10.0,
             "expected fast CPU inference, got {avg_ms:.3} ms"
         );
+    }
+
+    #[test]
+    #[ignore = "requires FUZE_TEST_ORT_DLL + compile-time FUZE_MODEL_KEY_HEX & FUZE_VISION_BUNDLE_DIR"]
+    fn real_embedded_vision_bundle_loads_and_matches() {
+        assert!(
+            IconEncoder::has_embedded(),
+            "compile with FUZE_MODEL_KEY_HEX and FUZE_VISION_BUNDLE_DIR set"
+        );
+        let dll = std::env::var("FUZE_TEST_ORT_DLL").expect("FUZE_TEST_ORT_DLL");
+        let _ = ort::init_from(dll).with_name("fuze-embedded-test").commit();
+        let mut encoder = IconEncoder::load_embedded().unwrap();
+        assert!(encoder.gallery().len() >= 150);
+        let img = RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([(x * 4) as u8, (y * 4) as u8, 128])
+        });
+        let emb = encoder.encode_rgb(&img).unwrap();
+        let norm: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4);
     }
 }
