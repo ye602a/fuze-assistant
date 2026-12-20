@@ -3,8 +3,8 @@
 <p align="center"><img src="docs/assets/fuze-banner.png" alt="FUZE — Native ARAM Mayhem Companion" width="100%" /></p>
 
 <h1 align="center">FUZE</h1>
-<p align="center"><strong>Pick Smarter in Champ Select · Spot God-Roll Augments at a Glance</strong></p>
-<p align="center">League of Legends: ARAM Mayhem Companion · Rust Native · Windows x64 · Simplified Chinese UI · Open Source</p>
+<p align="center"><strong>Win Champ Select · Pick God-Roll Augments · Spot Enemy High-Rolls on Tab</strong></p>
+<p align="center">League of Legends: ARAM Mayhem Companion · Pure Rust Native · Windows x64 · Simplified Chinese UI · Zero Injection</p>
 <p align="center">
   <a href="https://github.com/ye602a/fuze-assistant/releases/latest"><strong>Download Latest</strong></a>　·　
   <a href="docs/PLAYER_GUIDE.md">Player Guide (中文)</a>　·　
@@ -12,82 +12,78 @@
   <a href="https://github.com/ye602a/fuze-assistant/issues">Report an Issue</a>
 </p>
 
-No bulky black windows, no browser bloat, and zero game injection. FUZE delivers native Hextech-styled overlays right where you need to decide — and gets out of the way the moment you click.
+No bulky windows, no browser bloat, and zero game injection. FUZE renders native Hextech overlays welded right onto League's own UI — appearing exactly when you decide and vanishing the moment you click.
+
+| Native UI Integration | Pure Rust Speed | Objective Stats Only | Strictly Non-Intrusive |
+| --- | --- | --- | --- |
+| Anchored to hero cards, augment cards & Tab rail | Zero Electron / browser overhead | Empirical Bayes (`n ≥ 500`), zero guesswork | No injection, no memory reads, 100% local |
 
 ---
 
-## In-Game Augment Crowns: Instant Clarity for 3- & 4-Card Offers
+## 1. In-Game Augment Crowns (3- & 4-Card Offers)
 
-When augment cards appear, FUZE floats transparent **Hextech crown banners** cleanly above each card without blocking clicks or reroll buttons, disappearing the moment you pick or close the screen.
+Transparent **Hextech crowns** float cleanly above every augment card without blocking clicks or reroll buttons, dismissing instantly once picked.
 
 ![FUZE native Direct2D in-game augment crown overlay](docs/assets/homepage/hextech-popup.png)
 
-| At-a-Glance Cue | How It Helps |
-| --- | --- |
-| **Breaking-Out S / A / B / C Diamond Tiers** | Per-champion win-rate grading with brushed-gold highlighting for the best pick and clear low-sample labels. |
-| **Signature God-Rolls & Synergy Routes** | Flags champion-defining augments and tracks observed combo chains with smooth reroll transitions. |
-| **Live 10-Player Matchup & Build Pivots** | Reads the enemy team composition (tanks, heavy healing, burst) and quest item cues into concise tips. |
-| **Reroll Value & Tooltip-Occlusion Immunity** | Estimates pool reroll EV, warns on mutually exclusive mechanics, and **stays rock-steady even when hovering a card pops up League's native detail tooltip over neighboring cards**. |
+- **Breaking-Out S / A / B / C Diamond Tiers**: Per-champion win rates and sample grading with gold best-pick highlights and honest low-sample tags.
+- **Signature God-Rolls & Combo Chains**: Flags champion-defining augments and tracks owned synergy paths with smooth reroll transitions.
+- **Live Matchup & Conflict Cues**: Reads the 10-player comp (heavy tanks, healing, burst) and quest build pivots while pinning mutually exclusive warnings.
+- **Tooltip-Occlusion Immunity**: Holds steady even when hovering a card pops League's native detail tooltip over adjacent cards; strictly isolated from Stat Anvils.
 
 ---
 
-## Champ Select: In-Place Choice Crowns, Top Bench Grab & Docked Wing
+## 2. Tab Scoreboard Enemy God-Roll Crown
 
-![FUZE in-place Champ Select Choice Crowns and unified Top Bench Winrate + Grab strip](docs/assets/homepage/champ-crown.png)
+Holding `Tab` automatically welds a low-profile **Hextech crown directly onto the enemy half of League's Tab scoreboard top gold border** whenever an opponent hits a statistically outrageous augment or combo.
 
-- **In-Place 2-/3-Pick Choice Crowns**: Anchored directly beneath League's hero cards with S/A/B/C tier, win rate, and lead delta. The side wing stays cleanly collapsed until you lock in, eliminating flicker while hovering cards.
-- **Unified Top Bench Win Rates + Instant Grab**: Zero-overlap win-rate micro-badges paired with chamfered **[抢]** buttons directly under bench portraits (with gold highlights for S-tier upgrades). Click to auto-grab; click again or press **F9** to stop.
-- **Magnetic Docked Wing + One-Click Item Sets**: Unfolds flush beside the League client once locked, showing core augments and ARAM Mayhem builds with one-click shop import while auto-tucking the main workbench.
+![FUZE Tab-rail docked enemy threat crown](docs/assets/homepage/tab-threat-crown.png)
 
----
-
-## Clean Native Hextech Workbench
-
-<p align="center"><img src="docs/assets/homepage/home.png" alt="FUZE native Slint workbench" width="880" /></p>
-
-- **All Key Signals on One Screen**: Client link, recognition engine, data patch, live synced cards, and quick toggles right on the home view.
-- **Built-In Background Updates**: Check and apply incremental updates inside Settings without manually re-downloading full installers.
+- **Docked to the Enemy Rail**: Red side docks to the left rail, Blue side to the right rail — clear of the center medallion, equalizer bars, and third-party meters; auto-retracts after 4.5s.
+- **Pure Objective Empirical Bayes (`n ≥ 500`)**: Flags high-confidence single god-rolls and 2-augment combos separately; shared-artwork augments degrade honestly to `"Suspected"` candidates.
+- **Zero Idle Cost**: Runs once per Tab hold (`≥ 150ms`) with release cooldown — zero captures and zero overhead during fights.
 
 ---
 
-## Quick Start
+## 3. Champ Select: In-Place Crowns, Bench `[抢]` & Docked Wing
+
+![FUZE in-place Champ Select Choice Crowns and Top Bench Grab strip](docs/assets/homepage/champ-crown.png)
+
+- **In-Place 2-/3-Pick Crowns**: Anchored directly beneath League's hero cards with tier, win rate, and delta; the side wing stays collapsed before lock-in to prevent hover flicker.
+- **Zero-Overlap Ally/Bench Win Rates + Instant Grab**: Clean badges under portraits with S-tier gold highlights and one-click auto-grab (`F9` to stop anytime).
+- **Magnetic Docked Wing + One-Click Item Sets**: Unfolds flush beside the client once locked with core augments and one-click shop build import.
+
+---
+
+## 4. Clean Workbench & Quick Start
+
+<p align="center"><img src="docs/assets/homepage/home.png" alt="FUZE native Slint workbench" width="820" /></p>
 
 Open the [latest release](https://github.com/ye602a/fuze-assistant/releases/latest):
 
 | Option | Steps |
 | --- | --- |
-| **Installer (Recommended)** | Download `FUZE-Setup-…-windows-x64.exe`, install, and launch via the FUZE shortcut. |
-| **Portable ZIP** | Download `FUZE-…-windows-x64.zip`, extract the full folder, and run `FUZE.exe`. |
-| **Existing FUZE** | Open Settings → Data & Updates to upgrade in-place and restart. |
+| **Installer (Recommended)** | Download `FUZE-Setup-…-windows-x64.exe`, install, and launch via shortcut. |
+| **Portable ZIP** | Download `FUZE-…-windows-x64.zip`, extract to its own folder, and run `FUZE.exe`. |
+| **In-App Updates** | Update incrementally inside Settings; the native Direct2D updater preserves downloads on retry and includes a built-in one-click **Close FUZE** helper if files are locked. |
 
-> **Notes**: Targets **Windows x64 with Simplified Chinese game text**. Required VC++ runtime DLLs are bundled in-app (no separate install needed). Binaries are currently unsigned; GitHub's `Source code` archives are source snapshots, not runnable builds.
+> **Notes**: Targets **Windows x64 with Simplified Chinese game text**. Required VC++ runtime DLLs are bundled in-app. Binaries are currently unsigned; GitHub's `Source code` archives are source snapshots, not runnable builds.
 
 ---
 
 ## Why FUZE · Technical Highlights
 
-Built from the ground up for speed, visual craft, and strict safety boundaries:
-
-- **100% Native Rust Architecture (Zero Electron / Zero Embedded Browser)**: Core service, recognition pipeline, Slint desktop workbench, and Direct2D / DirectWrite transparent overlays compile to lean native Windows binaries with minimal memory footprint and instant startup.
-- **Non-Intrusive Layered Overlays**: Pure click-through Win32 layered windows — **no DLL injection, no game memory reads, no client file tampering**, with native support for borderless fullscreen, multi-monitor setups (including negative coordinates), and Alt+Tab auto-hide.
-- **Async Non-Blocking Recognition Pipeline**: Fast pixel-gating for open/occlusion/close states decoupled from an isolated DirectML GPU-accelerated OCR worker process, guaranteeing rapid dismissal and zero stale-frame writebacks.
-- **Event-Driven LCU WebSocket Sync**: Topic-scoped incremental client subscriptions keep bench grabs and Champ Select crowns ready the instant you enter the lobby.
-- **Modern Concurrent Updater & Data Sync**: Built on WinHTTP connection pooling + HTTP/2 + file-level content-addressed delta reuse (6-way parallel delta fetch, automatic baseline space reclamation) and 8-way parallel champion data syncing.
+- **100% Native Rust**: Core service, recognition pipeline, Slint workbench, and Direct2D/DirectWrite overlays compile to lean native Windows binaries.
+- **Non-Intrusive Layered Rendering**: Click-through Win32 layered windows — **no DLL injection, no memory reads, no client file tampering**, with full borderless, multi-monitor (negative coords), and Alt+Tab auto-hide support.
+- **Async Vision & DirectML GPU OCR**: Fast pixel gating, isolated GPU-accelerated OCR worker, and hookless HUD-diff pick tracking for rapid dismissal and zero stale-frame bleed.
+- **Event-Driven LCU WebSocket Sync**: Topic-scoped client subscriptions keep Champ Select crowns and bench grabs instant from frame one.
+- **Concurrent Delta Updater & Diagnostics**: HTTP/2 pooled 6-way delta updates, 8-way parallel champion data sync, automatic anomaly snapshots, and `Ctrl+Shift+F10` on-demand capture.
 
 ---
 
 ## Data & Privacy
 
-- Core statistics come from [ARAMKit](https://aramkit.cn/), supplemented by Tencent 101 when available; champion-specific evidence takes priority and cross-champion routes are labeled separately.
-- Screen recognition runs **100% locally** with zero automatic uploads of accounts or gameplay captures. Redacted diagnostic reports are exported only when requested.
+- Core statistics come from [ARAMKit](https://aramkit.cn/), supplemented by Tencent 101 when available; champion-specific evidence always takes priority.
+- Recognition runs **100% locally** with zero automatic uploads of accounts or gameplay captures. Redacted diagnostic bundles are exported only when requested.
 
-See the [player guide (Chinese)](docs/PLAYER_GUIDE.md) and [acknowledgements](THANKS.md) for more details.
-
----
-
-<p align="center">
-  <a href="https://github.com/ye602a/fuze-assistant/releases/latest">Download FUZE</a> ·
-  <a href="docs/PLAYER_GUIDE.md">Player Guide (中文)</a> ·
-  <a href="THANKS.md">Acknowledgements</a> ·
-  <a href="https://github.com/ye602a/fuze-assistant/issues">Report an Issue</a>
-</p>
+See the [player guide (Chinese)](docs/PLAYER_GUIDE.md) and [acknowledgements](THANKS.md) for details.
