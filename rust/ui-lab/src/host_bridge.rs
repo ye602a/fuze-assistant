@@ -39,6 +39,7 @@ pub fn offline_config(root: &Path) -> Config {
         icon_downloads: false,
         level_gate: true,
         augment_overlay: false,
+        enemy_threat_alerts: false,
         worker: Default::default(),
         ort: Default::default(),
         model: Default::default(),
@@ -119,6 +120,12 @@ pub(crate) fn rows(p: &Preferences) -> ModelRc<PreferenceRow> {
             p.augment_overlay,
         ),
         (
+            "enemy_threat_alerts",
+            "敌方海克斯天胡警报",
+            "按住 Tab 看记分板时自动识别敌方高胜率天胡与组合，未按零开销。",
+            p.enemy_threat_alerts,
+        ),
+        (
             "augment_side_panel",
             "局内海克斯侧栏",
             "局内展示当前英雄符文池与敌方阵容感知。",
@@ -184,6 +191,7 @@ fn change(p: &mut Preferences, key: &str, value: bool) -> Result<(), &'static st
     let target = match key {
         "level_gate" => &mut p.level_gate,
         "augment_overlay" => &mut p.augment_overlay,
+        "enemy_threat_alerts" => &mut p.enemy_threat_alerts,
         "augment_side_panel" => &mut p.augment_side_panel,
         "champ_select" => &mut p.champ_select,
         "champ_topmost" => &mut p.champ_topmost,

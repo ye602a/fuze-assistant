@@ -102,6 +102,7 @@ pub struct Status {
     pub selection: Option<crate::champ_select::View>,
     pub playing: Option<crate::champ_select::View>,
     pub enemies: Arc<Vec<String>>,
+    pub enemy_threats: Arc<Vec<fuze_data::enemy_threats::EnemyThreatAlert>>,
 }
 impl Default for Status {
     fn default() -> Self {
@@ -129,6 +130,7 @@ impl Default for Status {
             selection: None,
             playing: None,
             enemies: Arc::default(),
+            enemy_threats: Arc::default(),
         }
     }
 }
@@ -248,6 +250,7 @@ struct StatusEvents {
     overlay: Option<Arc<crate::overlay_frame::Frame>>,
     selection: Option<crate::champ_select::View>,
     enemies: Arc<Vec<String>>,
+    enemy_threats: Arc<Vec<fuze_data::enemy_threats::EnemyThreatAlert>>,
 }
 
 impl StatusEvents {
@@ -266,6 +269,7 @@ impl StatusEvents {
         if !overlay_changed
             && !selection_changed
             && !enemies_changed
+            && self.enemy_threats == status.enemy_threats
             && self.connection == status.connection
         {
             return;
@@ -273,6 +277,7 @@ impl StatusEvents {
         self.connection = status.connection;
         self.overlay.clone_from(&status.pipeline.overlay);
         self.enemies.clone_from(&status.enemies);
+        self.enemy_threats.clone_from(&status.enemy_threats);
         if selection_changed {
             self.selection.clone_from(&status.selection);
         }
@@ -583,6 +588,7 @@ fn engine(
                     status.pipeline = controller.status();
                     status.selection = None;
                     status.enemies = controller.enemies();
+                    status.enemy_threats = controller.enemy_threats.clone();
                     status_events.published(status);
                 }
                 background.allow_activation();
@@ -653,6 +659,7 @@ fn engine(
                 status.selection = None;
                 status.playing = None;
                 status.enemies = controller.enemies();
+                status.enemy_threats = controller.enemy_threats.clone();
                 status_events.published(status);
             }
         } else if desired == EXPORT {
@@ -670,6 +677,7 @@ fn engine(
             };
             if let Ok(mut s) = shared.status.lock() {
                 s.enemies = controller.enemies();
+                s.enemy_threats = controller.enemy_threats.clone();
                 s.notice = Some(if result.is_ok() {
                     "匿名导出已保存到本机。"
                 } else {
@@ -697,6 +705,7 @@ fn engine(
             if let Ok(mut s) = shared.status.lock() {
                 s.mode = desired;
                 s.enemies = controller.enemies();
+                s.enemy_threats = controller.enemy_threats.clone();
             }
             let manual = (!preferences.manual_directory.is_empty())
                 .then(|| std::path::Path::new(&preferences.manual_directory));
@@ -845,6 +854,7 @@ fn engine(
                     preference_path.as_deref(),
                 )?;
                 preferences_valid = true;
+                controller.set_enemy_threat_alerts(config.enemy_threat_alerts);
                 if restart {
                     reconfigured = true;
                     controller.suspend();
@@ -887,6 +897,7 @@ fn engine(
                     s.history = history;
                 }
                 s.preferences = preferences.clone();
+                s.enemy_threats = controller.enemy_threats.clone();
                 s.ui_locale = match preferences.locale.as_str() {
                     "auto" => "zh-CN",
                     v => v,
@@ -983,6 +994,7 @@ fn engine(
                     s.verified_time = m.verified_age().map(crate::resources::clock_ago);
                     s.pipeline = controller.status();
                     s.enemies = controller.enemies();
+                    s.enemy_threats = controller.enemy_threats.clone();
                     s.selection = champions.selection();
                     champions.refresh_playing(&mut s.playing, m.playing_champion());
                     // Only change interface language after that locale's catalogue is ready.
@@ -1035,6 +1047,7 @@ fn engine(
         s.done = true;
         s.mode = EXIT;
         s.enemies = controller.enemies();
+        s.enemy_threats = controller.enemy_threats.clone();
     }
 }
 fn wide(s: &str) -> Vec<u16> {

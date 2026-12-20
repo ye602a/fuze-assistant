@@ -569,7 +569,7 @@ impl Probe {
     }
 }
 
-mod fullscreen {
+pub(crate) mod fullscreen {
     use super::*;
     use std::{
         mem::{size_of, zeroed},
@@ -599,6 +599,7 @@ mod fullscreen {
         }
     }
     struct Surface {
+        source: HWND,
         screen: HDC,
         dc: HDC,
         bitmap: HBITMAP,
@@ -616,7 +617,7 @@ mod fullscreen {
                 if !self.dc.is_null() {
                     DeleteDC(self.dc);
                 }
-                ReleaseDC(null_mut(), self.screen);
+                ReleaseDC(self.source, self.screen);
             }
         }
     }
@@ -678,6 +679,7 @@ mod fullscreen {
 
     fn capture_client_viewport(
         hwnd: HWND,
+        client_dc: bool,
         viewport: impl Fn() -> Option<ClientViewport>,
     ) -> Result<(ClientViewport, Vec<u8>)> {
         let v = viewport()
@@ -685,11 +687,13 @@ mod fullscreen {
             .filter(|v| v.hwnd as HWND == hwnd)
             .ok_or(NO_GAME)?;
         unsafe {
-            let screen = GetDC(null_mut());
+            let source = if client_dc { hwnd } else { null_mut() };
+            let screen = GetDC(source);
             if screen.is_null() {
                 return Err("capture-fullscreen-dc");
             }
             let mut surface = Surface {
+                source,
                 screen,
                 dc: CreateCompatibleDC(screen),
                 bitmap: null_mut(),
@@ -719,7 +723,12 @@ mod fullscreen {
                 return Err("capture-fullscreen-select");
             }
             guarded_copy(
-                || unobscured(v) && viewport() == Some(v) && GetForegroundWindow() == hwnd,
+                || {
+                    unobscured(v)
+                        && (!client_dc || foreground_game() == Some(v.hwnd))
+                        && viewport() == Some(v)
+                        && GetForegroundWindow() == hwnd
+                },
                 || {
                     let copied = BitBlt(
                         surface.dc,
@@ -728,8 +737,8 @@ mod fullscreen {
                         v.width as i32,
                         v.height as i32,
                         screen,
-                        v.left,
-                        v.top,
+                        if client_dc { 0 } else { v.left },
+                        if client_dc { 0 } else { v.top },
                         SRCCOPY,
                     );
                     let still_foreground = GetForegroundWindow() == hwnd;
@@ -808,7 +817,7 @@ mod fullscreen {
             discovered.as_ref()
         };
         if let Some(game) = game.filter(|w| w.foreground()) {
-            return capture_client_viewport(hwnd, || game.client_viewport());
+            return capture_client_viewport(hwnd, false, || game.client_viewport());
         }
         if !manual {
             return Err(NO_GAME);
@@ -839,8 +848,49 @@ mod fullscreen {
             if !ux_path(root, Path::new(&path)) {
                 return Err(NO_GAME);
             }
-            capture_client_viewport(hwnd, || ux_viewport(hwnd, pid, &process))
+            capture_client_viewport(hwnd, false, || ux_viewport(hwnd, pid, &process))
         }
+    }
+
+    // Tab has no desktop or LeagueClientUx fallback and never enters the log writer.
+    pub(crate) fn foreground_game() -> Option<isize> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let mut pid = 0;
+            if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == 0 {
+                return None;
+            }
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let process = Process(handle);
+            let mut buffer = [0u16; 1024];
+            let mut len = buffer.len() as u32;
+            if QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut len) == 0 {
+                return None;
+            }
+            let path = String::from_utf16(&buffer[..len as usize]).ok()?;
+            (Path::new(&path)
+                .file_name()?
+                .eq_ignore_ascii_case("League of Legends.exe")
+                && GetForegroundWindow() == hwnd)
+                .then_some(hwnd as isize)
+        }
+    }
+
+    pub(crate) fn capture_tab(game: &GameWindow) -> Result<(ClientViewport, Vec<u8>)> {
+        let old =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if old.is_null() {
+            return Err("capture-fullscreen-dpi");
+        }
+        let _dpi = Dpi(old);
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() || !game.foreground() {
+            return Err(NO_GAME);
+        }
+        capture_client_viewport(hwnd, true, || game.client_viewport())
     }
 }
 struct Writer {

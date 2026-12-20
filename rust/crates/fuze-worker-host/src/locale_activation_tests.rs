@@ -104,6 +104,7 @@ impl Fixture {
             icon_downloads: false,
             level_gate: true,
             augment_overlay: false,
+            enemy_threat_alerts: false,
             worker: Default::default(),
             ort: Default::default(),
             model: Default::default(),

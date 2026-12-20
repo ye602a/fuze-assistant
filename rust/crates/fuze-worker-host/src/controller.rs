@@ -578,6 +578,7 @@ pub struct Config {
     pub icon_downloads: bool,
     pub level_gate: bool,
     pub augment_overlay: bool,
+    pub enemy_threat_alerts: bool,
     pub roots: Vec<fuze_data::Root>,
     pub locale: Option<fuze_data::Locale>,
     pub worker: PathBuf,
@@ -719,6 +720,9 @@ pub struct PipelineStatus {
     pub level: Option<u8>,
 }
 pub struct Controller {
+    pub enemy_threats: Arc<Vec<fuze_data::enemy_threats::EnemyThreatAlert>>,
+    tab_scanner: crate::enemy_tab_scanner::Scanner,
+    threat_history: crate::enemy_tab_scanner::AlertHistory,
     pick_resume: Option<(Context, crate::augment_picks::Owned)>,
     pub(crate) screenshots: crate::recognition_log::Control,
     gate_context: Option<Context>,
@@ -769,10 +773,10 @@ impl Controller {
     pub(crate) fn enemies(&self) -> Arc<Vec<String>> {
         self.enemies.clone()
     }
-    fn update_enemies(&mut self, enemies: Vec<String>) {
+    fn update_enemies(&mut self, enemies: &[String]) {
         // A partial poll cannot shrink the known roster within this match.
         if enemies.len() >= self.enemies.len() && enemies != *self.enemies {
-            self.enemies = Arc::new(enemies);
+            self.enemies = Arc::new(enemies.to_vec());
         }
     }
     pub fn status(&self) -> PipelineStatus {
@@ -845,10 +849,12 @@ impl Controller {
     }
     pub(crate) fn reconfigure(&mut self, config: Config) {
         self.suspend();
+        let history = std::mem::take(&mut self.threat_history);
         let resume = self.gate_resume.take();
         let picks = self.pick_resume.take();
         let screenshots = self.screenshots.clone();
         *self = Self::new(config);
+        self.threat_history = history;
         self.screenshots = screenshots;
         self.gate_resume = resume;
         self.pick_resume = picks;
@@ -873,6 +879,9 @@ impl Controller {
             .unwrap_or_default()
     }
     pub fn idle_wait(&self) -> Duration {
+        if self.tab_scanner.holding() {
+            return Duration::from_millis(20);
+        }
         let now = self.epoch.elapsed().as_millis() as u64;
         if now < self.retry.next {
             Duration::from_millis((self.retry.next - now).clamp(20, 1000))
@@ -890,6 +899,9 @@ impl Controller {
     }
     pub fn new(config: Config) -> Self {
         Self {
+            enemy_threats: Arc::default(),
+            tab_scanner: Default::default(),
+            threat_history: Default::default(),
             pick_resume: None,
             screenshots: Default::default(),
             gate_context: None,
@@ -911,7 +923,21 @@ impl Controller {
             epoch: Instant::now(),
         }
     }
+    pub(crate) fn set_enemy_threat_alerts(&mut self, enabled: bool) {
+        self.config.enemy_threat_alerts = enabled;
+        if !enabled {
+            self.clear_threats();
+        }
+    }
+    fn clear_threats(&mut self) {
+        // Dropping both endpoints discards any in-flight result without joining the worker.
+        self.tab_scanner = Default::default();
+        if !self.enemy_threats.is_empty() {
+            self.enemy_threats = Arc::default();
+        }
+    }
     fn clear(&mut self) {
+        self.clear_threats();
         if let Some(reader) = &self.level_reader {
             reader.enable(false);
         }
@@ -967,6 +993,8 @@ impl Controller {
             self.retry = Retry::default();
         }
         if fresh && context.is_some_and(|c| c.phase != Phase::InProgress || !c.supported) {
+            self.clear_threats();
+            self.threat_history = Default::default();
             self.gate_resume = None;
             self.pick_resume = None;
         }
@@ -985,16 +1013,10 @@ impl Controller {
             }
             self.level_reader.as_ref().and_then(|reader| {
                 reader.enable(true);
-                reader.state()
+                reader.snapshot()
             })
         } else {
             None
-        };
-        let (level, dead) = if let Some((state, at)) = live {
-            self.update_enemies(state.enemies);
-            (Some((state.level, at)), state.dead)
-        } else {
-            (None, None)
         };
         let now = self.epoch.elapsed().as_millis() as u64;
         let locale = self.config.locale.or_else(|| {
@@ -1004,6 +1026,28 @@ impl Controller {
                 fuze_lcu::locale::Locale::EnUs => fuze_data::Locale::EnUs,
             })
         });
+        if review.is_none() && context.phase == Phase::InProgress && self.config.enemy_threat_alerts
+        {
+            let alerts = self.tab_scanner.tick(
+                &self.config,
+                monitor,
+                revision,
+                &root,
+                locale,
+                live.as_ref().map(|(state, _)| state.as_ref()),
+            );
+            self.threat_history.publish(
+                context.observed_game_id(),
+                alerts,
+                &mut self.enemy_threats,
+            );
+        }
+        let (level, dead) = if let Some((state, at)) = live {
+            self.update_enemies(&state.enemies);
+            (Some((state.level, at)), state.dead)
+        } else {
+            (None, None)
+        };
         if now < self.retry.next {
             return Ok(());
         }
@@ -1247,6 +1291,7 @@ mod tests {
             icon_downloads: false,
             level_gate: true,
             augment_overlay: false,
+            enemy_threat_alerts: false,
         };
         let context = |hero, game| {
             let flow = format!(
@@ -1261,10 +1306,10 @@ mod tests {
         gate.screen_closed();
         let closed = gate.closed_window().unwrap();
         let mut controller = Controller::new(config.clone());
-        controller.update_enemies(vec!["Sona".into(), "Soraka".into()]);
+        controller.update_enemies(&["Sona".into(), "Soraka".into()]);
         let enemies = controller.enemies();
-        controller.update_enemies(Vec::new());
-        controller.update_enemies(vec!["Soraka".into()]);
+        controller.update_enemies(&[]);
+        controller.update_enemies(&["Soraka".into()]);
         controller.clear_pipeline();
         assert!(Arc::ptr_eq(&enemies, &controller.enemies()));
         controller.last_error = Some("worker-recovered-use-next-frame");

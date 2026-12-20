@@ -16,6 +16,7 @@ pub mod current_augments;
 pub mod decision_evidence;
 pub mod detail_cache;
 pub mod enemy_comp;
+pub mod enemy_threats;
 pub mod item_sets;
 pub mod mechanism_reference;
 pub mod recognition;

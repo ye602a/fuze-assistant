@@ -467,6 +467,7 @@ pub struct Manager {
     pub champion: Option<Panel>,
     pub side: Option<Panel>,
     pub cards: Option<HostOverlay>,
+    threat_banner: Option<crate::direct::ThreatBannerOverlay>,
 }
 impl Manager {
     fn current_comp_advice(&self) -> Option<(String, bool)> {
@@ -478,6 +479,9 @@ impl Manager {
     pub fn placement(&mut self) -> Result<(), &'static str> {
         if self.cards.as_mut().is_some_and(|cards| !cards.placement()) {
             return Err("overlay-position-memory");
+        }
+        if let Some(banner) = self.threat_banner.as_mut() {
+            banner.tick();
         }
         let now = Instant::now();
         if self.docked_active && self.lock_gate.tick(now) && self.wing_manual_open.is_none() {
@@ -607,6 +611,7 @@ impl Manager {
             champion,
             side: None,
             cards: None,
+            threat_banner: None,
         }
     }
     fn panel(&mut self, side: bool) -> Result<&mut Panel, &'static str> {
@@ -894,6 +899,20 @@ impl Manager {
             panel.update(side, true, visible)?;
             panel.details.set_owned(&panel.ui, &status.pipeline.picked);
             panel.details.set_enemies(&panel.ui, &status.enemies);
+        }
+        let allow_threat_banner = active
+            && phase == Phase::InProgress
+            && status.preferences.enemy_threat_alerts
+            && self.visible;
+        if allow_threat_banner && !status.enemy_threats.is_empty() && self.threat_banner.is_none() {
+            self.threat_banner = crate::direct::ThreatBannerOverlay::new(self.offline).ok();
+        }
+        if let Some(banner) = self.threat_banner.as_mut() {
+            if !active || phase != Phase::InProgress {
+                banner.clear();
+            } else {
+                banner.sync(&status.enemy_threats, allow_threat_banner);
+            }
         }
         // Prewarm the Direct2D overlay during Loading so the first in-game augment
         // frame paints immediately without cold COM/D2D/DWrite/HWND creation latency.

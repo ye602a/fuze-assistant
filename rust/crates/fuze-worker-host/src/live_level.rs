@@ -9,7 +9,7 @@ struct State {
     generation: u64,
     active: bool,
     stop: bool,
-    sample: Option<(fuze_lcu::transport::LiveState, Instant)>,
+    sample: Option<(Arc<fuze_lcu::transport::LiveState>, Instant)>,
 }
 pub struct Reader {
     shared: Arc<(Mutex<State>, Condvar)>,
@@ -44,7 +44,7 @@ impl Reader {
                     let value = read().filter(|v| (1..=30).contains(&v.level));
                     let Ok(mut s) = lock.lock() else { return };
                     if s.active && s.generation == generation {
-                        s.sample = value.map(|v| (v, Instant::now()));
+                        s.sample = value.map(|v| (Arc::new(v), Instant::now()));
                     }
                     if s.stop {
                         return;
@@ -72,9 +72,13 @@ impl Reader {
         }
     }
     pub fn sample(&self) -> Option<(u8, Instant)> {
-        self.state().map(|(s, at)| (s.level, at))
+        self.snapshot().map(|(s, at)| (s.level, at))
     }
     pub fn state(&self) -> Option<(fuze_lcu::transport::LiveState, Instant)> {
+        self.snapshot().map(|(state, at)| ((*state).clone(), at))
+    }
+    // The controller may read the same sample many times between Live Client polls.
+    pub(crate) fn snapshot(&self) -> Option<(Arc<fuze_lcu::transport::LiveState>, Instant)> {
         self.shared
             .0
             .lock()
@@ -137,10 +141,10 @@ mod tests {
         reader.enable(false);
         assert!(reader.sample().is_none());
         reader.shared.0.lock().unwrap().sample = Some((
-            fuze_lcu::transport::LiveState {
+            Arc::new(fuze_lcu::transport::LiveState {
                 level: 7,
                 ..Default::default()
-            },
+            }),
             Instant::now() - Duration::from_secs(11),
         ));
         assert!(reader.sample().is_none());

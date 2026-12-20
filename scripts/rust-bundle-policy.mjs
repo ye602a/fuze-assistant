@@ -7,8 +7,8 @@ const portable = new Set(['Start-this-build.cmd','Start-this-build.ps1','Install
 
 const visionFiles = new Set([
  'resources/vision/manifest.json',
- 'resources/vision/augment_icon_encoder_fp32.onnx',
- 'resources/vision/icon_embeddings.json',
+ 'resources/vision/augment_icon_encoder.fzm',
+ 'resources/vision/icon_embeddings.fzm',
  'resources/vision/unique_map.json',
 ])
 

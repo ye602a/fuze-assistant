@@ -76,3 +76,8 @@ preferences-v*.json
 # Per-user automatic feedback outbox, never source or a release asset.
 github-feedback-v*.json
 github-feedback-v*.lock
+
+# Closed-source encrypted/plaintext vision models (never committed to public GitHub)
+/resources/vision/
+*.fzm
+

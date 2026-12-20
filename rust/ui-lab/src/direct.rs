@@ -4336,6 +4336,8 @@ impl HostOverlay {
     }
 }
 mod crown_draw;
+mod threat_banner;
+pub use threat_banner::ThreatBannerOverlay;
 mod review_suite;
 pub use review_suite::interactive;
 use review_suite::{

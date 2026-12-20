@@ -462,14 +462,28 @@ impl ReadOnlyClient {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Team {
+    Order,
+    Chaos,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnemyPlayer {
+    pub champion: String,
+    pub level: u8,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveState {
     pub level: u8,
     pub dead: Option<bool>,
     pub enemies: Vec<String>,
+    pub local_team: Option<Team>,
+    pub enemy_players: Vec<EnemyPlayer>,
 }
-/// Read-only Live Client Data. Identities are borrowed only to match the active
-/// player in-process. Level, death state and enemy champion names are retained.
+/// Read-only Live Client Data. Identities are used only for an exact local match.
+/// Only levels, local death state/team and enemy champion names leave the parser.
 pub fn active_player_state() -> Result<LiveState> {
     let mut active = live_probe(1)?;
     let level = parse_active_player_level(&active);
@@ -478,7 +492,7 @@ pub fn active_player_state() -> Result<LiveState> {
     } else {
         None
     };
-    let (dead, enemies) = players
+    let details = players
         .as_deref()
         .map(|p| parse_live_details(&active, p))
         .unwrap_or_default();
@@ -486,27 +500,29 @@ pub fn active_player_state() -> Result<LiveState> {
     if let Some(p) = &mut players {
         wipe(p);
     }
-    level.map(|level| LiveState {
-        level,
-        dead,
-        enemies,
-    })
+    level.map(|level| LiveState { level, ..details })
 }
 #[cfg(test)]
 fn parse_active_dead(active: &[u8], players: &[u8]) -> Option<bool> {
-    parse_live_details(active, players).0
+    parse_live_details(active, players).dead
 }
 
-fn parse_live_details(active: &[u8], players: &[u8]) -> (Option<bool>, Vec<String>) {
+fn parse_live_details(active: &[u8], players: &[u8]) -> LiveState {
     #[derive(serde::Deserialize)]
     struct Active<'a> {
-        #[serde(rename = "riotId", borrow)]
-        id: &'a str,
+        #[serde(rename = "riotId", default, borrow)]
+        id: Cow<'a, str>,
+        #[serde(rename = "summonerName", default, borrow)]
+        name: Cow<'a, str>,
     }
     #[derive(serde::Deserialize)]
     struct Player<'a> {
-        #[serde(rename = "riotId", borrow)]
-        id: &'a str,
+        #[serde(rename = "riotId", default, borrow)]
+        id: Cow<'a, str>,
+        #[serde(rename = "summonerName", default, borrow)]
+        name: Cow<'a, str>,
+        #[serde(default)]
+        level: serde_json::Value,
         #[serde(rename = "isDead")]
         dead: Option<bool>,
         #[serde(default, borrow)]
@@ -521,20 +537,34 @@ fn parse_live_details(active: &[u8], players: &[u8]) -> (Option<bool>, Vec<Strin
             return None;
         }
         let a: Active = serde_json::from_slice(active).ok()?;
-        if a.id.is_empty() {
+        if a.id.is_empty() && a.name.is_empty() {
             return None;
         }
         let players: Vec<Player> = serde_json::from_slice(players).ok()?;
         if players.len() > 64 {
             return None;
         }
-        let mut matches = players.iter().filter(|p| p.id == a.id);
+        let mut matches = players.iter().filter(|p| {
+            if a.id.is_empty() {
+                p.name == a.name
+            } else {
+                p.id == a.id
+            }
+        });
         let local = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        let mut enemies = Vec::new();
-        if matches!(local.team, "ORDER" | "CHAOS") {
+        let mut state = LiveState {
+            dead: local.dead,
+            local_team: match local.team {
+                "ORDER" => Some(Team::Order),
+                "CHAOS" => Some(Team::Chaos),
+                _ => None,
+            },
+            ..Default::default()
+        };
+        if state.local_team.is_some() {
             let mut seen = HashSet::new();
             for enemy in players
                 .iter()
@@ -549,14 +579,22 @@ fn parse_live_details(active: &[u8], players: &[u8]) -> (Option<bool>, Vec<Strin
                     continue;
                 };
                 if seen.insert(name.to_lowercase()) {
-                    enemies.push(name);
-                    if enemies.len() == 5 {
+                    state.enemies.push(name.clone());
+                    state.enemy_players.push(EnemyPlayer {
+                        champion: name,
+                        level: enemy
+                            .level
+                            .as_u64()
+                            .filter(|n| (1..=30).contains(n))
+                            .unwrap_or(0) as u8,
+                    });
+                    if state.enemies.len() == 5 {
                         break;
                     }
                 }
             }
         }
-        Some((local.dead, enemies))
+        Some(state)
     };
     parsed().unwrap_or_default()
 }
@@ -758,10 +796,11 @@ mod level_tests {
             {"riotId":"six#private","team":"ORDER","rawChampionName":"Zac"},
             {"riotId":"seven#private","team":"ORDER","rawChampionName":"Vladimir"}
         ])).unwrap();
-        let (dead, enemies) = parse_live_details(active, &players);
-        assert_eq!(dead, Some(true));
+        let state = parse_live_details(active, &players);
+        assert_eq!(state.dead, Some(true));
+        assert_eq!(state.local_team, Some(Team::Chaos));
         assert_eq!(
-            enemies,
+            state.enemies,
             [
                 "Soraka".into(),
                 "蒙多医生".into(),
@@ -779,7 +818,7 @@ mod level_tests {
             br##"[{"riotId":"LOCAL#one","team":"ORDER","isDead":false},{"riotId":"enemy#one","team":"CHAOS","rawChampionName":"Soraka"}]"##.as_slice(),
             br##"[{"riotId":"local#one","team":"ORDER","isDead":false},{"riotId":"local#one","team":"CHAOS","isDead":true},{"riotId":"enemy#one","team":"CHAOS","rawChampionName":"Soraka"}]"##,
         ] {
-            assert_eq!(parse_live_details(active, players), (None, vec![]));
+            assert_eq!(parse_live_details(active, players), LiveState::default());
         }
         for team in ["", "UNKNOWN"] {
             let players = serde_json::to_vec(&serde_json::json!([
@@ -787,13 +826,19 @@ mod level_tests {
                 {"riotId":"enemy#one","team":"CHAOS","rawChampionName":"Soraka"}
             ]))
             .unwrap();
-            assert_eq!(parse_live_details(active, &players), (Some(false), vec![]));
+            assert_eq!(
+                parse_live_details(active, &players),
+                LiveState {
+                    dead: Some(false),
+                    ..Default::default()
+                }
+            );
         }
     }
 
     #[test]
     fn identity_fields_never_become_enemy_names() {
-        let (dead, enemies) = parse_live_details(
+        let state = parse_live_details(
             br##"{"riotId":"local#secret","summonerName":"local-secret"}"##,
             br##"[
                 {"riotId":"local#secret","summonerName":"local-secret","team":"ORDER","isDead":false},
@@ -801,13 +846,50 @@ mod level_tests {
                 {"riotId":"second#secret","summonerName":"second-secret","team":"CHAOS","championName":"Soraka"}
             ]"##,
         );
-        assert_eq!(enemies, ["Soraka"]);
-        let state = LiveState {
-            level: 8,
-            dead,
-            enemies,
-        };
+        assert_eq!(state.enemies, ["Soraka"]);
         assert!(!format!("{state:?}").contains("secret"));
+    }
+    #[test]
+    fn fallback_is_unique_exact_and_never_overrides_riot_id() {
+        let players = br#"[
+            {"summonerName":"private","team":"ORDER","isDead":true},
+            {"team":"CHAOS","championName":"B","level":30},
+            {"team":"ORDER","championName":"Ally","level":4},
+            {"team":"CHAOS","championName":"b","level":8},
+            {"team":"CHAOS","championName":"A","level":1},
+            {"team":"CHAOS","championName":"C","level":31},
+            {"team":"CHAOS","championName":"D","level":-1},
+            {"team":"CHAOS","championName":"E","level":"7"},
+            {"team":"CHAOS","championName":"F","level":9}
+        ]"#;
+        for active in [
+            br#"{"riotId":"","summonerName":"private"}"#.as_slice(),
+            br#"{"summonerName":"private"}"#,
+            br#"{"summonerName":"priv\u0061te"}"#,
+        ] {
+            let state = parse_live_details(active, players);
+            assert_eq!(state.local_team, Some(Team::Order));
+            assert_eq!(state.dead, Some(true));
+            assert_eq!(state.enemies, ["B", "A", "C", "D", "E"]);
+            assert_eq!(
+                state
+                    .enemy_players
+                    .iter()
+                    .map(|p| (p.champion.as_str(), p.level))
+                    .collect::<Vec<_>>(),
+                [("B", 30), ("A", 1), ("C", 0), ("D", 0), ("E", 0)]
+            );
+            assert!(!format!("{state:?}").contains("private"));
+            let duplicate = br#"[{"summonerName":"private","team":"ORDER"},{"summonerName":"private","team":"CHAOS"}]"#;
+            assert_eq!(parse_live_details(active, duplicate), LiveState::default());
+        }
+        for active in [
+            br#"{"riotId":"other","summonerName":"private"}"#.as_slice(),
+            br#"{"summonerName":"Private"}"#,
+            br#"{}"#,
+        ] {
+            assert_eq!(parse_live_details(active, players), LiveState::default());
+        }
     }
     #[test]
     fn only_integer_level_survives_untrusted_response() {

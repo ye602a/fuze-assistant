@@ -43,7 +43,7 @@ const args=await prepare()
 await copy(args[1],'resources/inference.onnx')
 await copy(args[2],'resources/dictionary.json')
 if(process.env.FUZE_BUNDLE_VISION==='1') {
- const visionFiles=['manifest.json','augment_icon_encoder_fp32.onnx','icon_embeddings.json','unique_map.json']
+ const visionFiles=['manifest.json','augment_icon_encoder.fzm','icon_embeddings.fzm','unique_map.json']
  for(const vf of visionFiles) {
   const src=path.join(root,'resources/vision',vf)
   await stat(src)

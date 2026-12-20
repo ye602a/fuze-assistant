@@ -12,6 +12,7 @@ pub struct Preferences {
     pub automatic: bool,
     pub level_gate: bool,
     pub augment_overlay: bool,
+    pub enemy_threat_alerts: bool,
     pub augment_side_panel: bool,
     pub schema: u32,
     pub backend: String,
@@ -42,6 +43,7 @@ impl Default for Preferences {
             automatic: true,
             level_gate: true,
             augment_overlay: true,
+            enemy_threat_alerts: true,
             augment_side_panel: false,
             schema: 1,
             backend: "auto".into(),
@@ -107,6 +109,7 @@ impl Preferences {
     fn apply_values(&self, config: &mut Config) {
         config.level_gate = self.level_gate;
         config.augment_overlay = self.augment_overlay;
+        config.enemy_threat_alerts = self.enemy_threat_alerts;
         config.icon_downloads = self.icon_downloads;
         config.backend.clone_from(&self.backend);
         config.locale = self.selected_locale();
@@ -158,6 +161,9 @@ pub(crate) fn commit_change(
         candidate.apply_values(&mut next);
     } else if restart {
         candidate.apply(&mut next)?;
+    } else {
+        // A Tab-only change does not need a new OCR pipeline or LCU monitor.
+        next.enemy_threat_alerts = candidate.enemy_threat_alerts;
     }
     if let Some(path) = path {
         save(path, &candidate)?;
@@ -265,6 +271,7 @@ mod tests {
     fn older_preferences_receive_safe_defaults_and_reject_remote_fallback() {
         let mut p:Preferences=serde_json::from_str(r#"{"schema":1,"backend":"cpu","locale":"auto","champ_select":true,"champ_topmost":false,"close_to_tray":true}"#).unwrap();
         p.validate().unwrap();
+        assert!(p.enemy_threat_alerts);
         assert!(!p.auto_item_sets);
         assert!(serde_json::to_value(&p)
             .unwrap()
@@ -297,6 +304,23 @@ mod tests {
         assert!(p.validate().is_err());
         p.manual_directory = "../private".into();
         assert!(p.validate().is_err());
+    }
+    #[test]
+    fn threat_setting_round_trips_and_applies_without_restarting_ocr() {
+        let fixture = super::locale_tests::Fixture::new();
+        let mut config = fixture.config();
+        let mut current = Preferences::default();
+        current.apply(&mut config).unwrap();
+        assert!(config.enemy_threat_alerts);
+        let candidate: Preferences =
+            serde_json::from_str(r#"{"enemy_threat_alerts":false}"#).unwrap();
+        assert!(!commit_change(&mut current, &mut config, candidate, None).unwrap());
+        assert!(!config.enemy_threat_alerts);
+        assert_eq!(
+            serde_json::to_value(current).unwrap()["enemy_threat_alerts"],
+            false
+        );
+        assert!(serde_json::from_str::<Preferences>(r#"{"enemy_threats":true}"#).is_err());
     }
     #[test]
     fn manual_directory_saves_root_and_nested_layouts_without_process_access() {

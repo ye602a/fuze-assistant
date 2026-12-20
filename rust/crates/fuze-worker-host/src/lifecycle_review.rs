@@ -273,6 +273,7 @@ pub fn run(
         backend: args[7].clone(),
         locale: Some(fuze_data::Locale::ZhCn),
         augment_overlay: false,
+        enemy_threat_alerts: false,
         icon_downloads: false,
         level_gate: true,
     };

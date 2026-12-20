@@ -174,8 +174,8 @@ pub(crate) fn allowed(path: &str) -> bool {
         || matches!(
             path,
             "resources/vision/manifest.json"
-                | "resources/vision/augment_icon_encoder_fp32.onnx"
-                | "resources/vision/icon_embeddings.json"
+                | "resources/vision/augment_icon_encoder.fzm"
+                | "resources/vision/icon_embeddings.fzm"
                 | "resources/vision/unique_map.json"
         )
         || path.starts_with("resources/client-data/") && path.ends_with(".json")

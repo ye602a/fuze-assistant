@@ -76,6 +76,8 @@ pub mod data_update;
 #[cfg(windows)]
 pub mod desktop;
 #[cfg(windows)]
+pub mod enemy_tab_scanner;
+#[cfg(windows)]
 pub mod history_detail;
 pub mod i18n;
 #[cfg(windows)]

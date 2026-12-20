@@ -313,6 +313,7 @@ fn workbench(a: &mut Audit, ui: &Workbench) -> Result<()> {
         ("automatic", "自动识别强化符文"),
         ("level_gate", "按强化等级节省识别开销"),
         ("augment_overlay", "顶部三卡推荐"),
+        ("enemy_threat_alerts", "敌方海克斯天胡警报"),
         ("augment_side_panel", "局内海克斯侧栏"),
         ("champ_select", "选人英雄详情"),
         ("champ_topmost", "选人阶段窗口置顶"),

@@ -76,6 +76,7 @@ pub fn load(path: &Path) -> Result<Config> {
         icon_downloads: false,
         level_gate: true,
         augment_overlay: true,
+        enemy_threat_alerts: true,
         roots,
         locale,
         worker: resolve(input.worker),

@@ -19,6 +19,7 @@ component CoreOverlayCard inherits Panel {
         x: 20px; y: 48px; width: parent.width - 40px; height: self.preferred-height; spacing: 0px;
         for pref in HostState.preferences: VerticalLayout {
             if pref.key == "augment_overlay"
+                || pref.key == "enemy_threat_alerts"
                 || pref.key == "champ_select"
                 || pref.key == "champ_topmost"
                 || pref.key == "augment_side_panel"
