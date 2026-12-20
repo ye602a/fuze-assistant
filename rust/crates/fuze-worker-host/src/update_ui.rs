@@ -48,6 +48,7 @@ pub(crate) enum ButtonId {
     Close,
     Cancel,
     Retry,
+    CloseFuze,
     OpenFolder,
     OpenReleases,
     CopyDiag,
@@ -114,6 +115,8 @@ pub(crate) struct ErrorModel {
     pub committed_ok: bool,
     pub diag_summary: String,
     pub retry_label: String,
+    pub close_notice: Option<(String, bool)>,
+    pub close_busy: bool,
 }
 
 pub(crate) fn fallback_buttons(model: &UiModel) -> Vec<(RectF, String, bool)> {
@@ -135,9 +138,19 @@ pub(crate) fn fallback_buttons(model: &UiModel) -> Vec<(RectF, String, bool)> {
         if err.committed_ok {
             out.push((btn_retry(), "关闭窗口".into(), true));
         } else {
-            out.push((btn_open_folder(), "打开缓存目录".into(), false));
-            out.push((btn_open_releases(), "下载安装包".into(), false));
-            out.push((btn_err_close(), "关闭窗口".into(), false));
+            out.push((
+                btn_close_fuze(),
+                if err.close_busy {
+                    "关闭中…"
+                } else {
+                    "结束 FUZE"
+                }
+                .into(),
+                false,
+            ));
+            out.push((btn_open_folder(), "缓存目录".into(), false));
+            out.push((btn_open_releases(), "下载包".into(), false));
+            out.push((btn_err_close(), "关闭".into(), false));
             out.push((btn_retry(), err.retry_label.clone(), true));
         }
     } else if model.can_cancel {
@@ -162,6 +175,9 @@ pub(crate) fn hit_test(model: &UiModel, dip_x: f32, dip_y: f32) -> Option<Button
                 return Some(ButtonId::Close);
             }
             return None;
+        }
+        if !err.close_busy && btn_close_fuze().contains(dip_x, dip_y) {
+            return Some(ButtonId::CloseFuze);
         }
         if btn_open_folder().contains(dip_x, dip_y) {
             return Some(ButtonId::OpenFolder);
@@ -190,17 +206,20 @@ const fn btn_close() -> RectF {
 const fn btn_cancel() -> RectF {
     RectF::new(WIN_W - 130.0, 314.0, 110.0, 34.0)
 }
+const fn btn_close_fuze() -> RectF {
+    RectF::new(20.0, 314.0, 88.0, 34.0)
+}
 const fn btn_open_folder() -> RectF {
-    RectF::new(20.0, 314.0, 106.0, 34.0)
+    RectF::new(116.0, 314.0, 80.0, 34.0)
 }
 const fn btn_open_releases() -> RectF {
-    RectF::new(134.0, 314.0, 100.0, 34.0)
+    RectF::new(204.0, 314.0, 72.0, 34.0)
 }
 const fn btn_err_close() -> RectF {
-    RectF::new(286.0, 314.0, 78.0, 34.0)
+    RectF::new(284.0, 314.0, 60.0, 34.0)
 }
 const fn btn_retry() -> RectF {
-    RectF::new(374.0, 314.0, 146.0, 34.0)
+    RectF::new(354.0, 314.0, 166.0, 34.0)
 }
 const fn btn_copy_diag() -> RectF {
     RectF::new(426.0, 252.0, 68.0, 24.0)
@@ -887,8 +906,22 @@ unsafe fn paint_scene(
             draw_action_button(
                 rt,
                 fonts,
+                btn_close_fuze(),
+                if err.close_busy {
+                    "关闭中…"
+                } else {
+                    "结束 FUZE"
+                },
+                false,
+                !err.close_busy,
+                model.hover == Some(ButtonId::CloseFuze),
+                model.pressed == Some(ButtonId::CloseFuze),
+            )?;
+            draw_action_button(
+                rt,
+                fonts,
                 btn_open_folder(),
-                "打开缓存目录",
+                "缓存目录",
                 false,
                 true,
                 model.hover == Some(ButtonId::OpenFolder),
@@ -898,7 +931,7 @@ unsafe fn paint_scene(
                 rt,
                 fonts,
                 btn_open_releases(),
-                "下载安装包",
+                "下载包",
                 false,
                 true,
                 model.hover == Some(ButtonId::OpenReleases),
@@ -908,7 +941,7 @@ unsafe fn paint_scene(
                 rt,
                 fonts,
                 btn_err_close(),
-                "关闭窗口",
+                "关闭",
                 false,
                 true,
                 model.hover == Some(ButtonId::Close),
@@ -1155,9 +1188,26 @@ unsafe fn paint_error_card(
         0.95,
     )?;
 
-    // Cache preservation / committed banner
+    // Cache preservation / committed / close-FUZE status banner
     let banner = RectF::new(38.0, 202.0, 464.0, 36.0);
-    if err.committed_ok {
+    if let Some((notice, ok)) = &err.close_notice {
+        let bg = solid(rt, if *ok { GREEN_BG } else { AMBER_BG }, 1.0)?;
+        let br = solid(
+            rt,
+            if *ok { GREEN } else { GOLD_DIM },
+            if *ok { 0.55 } else { 0.85 },
+        )?;
+        rt.FillRoundedRectangle(&banner.rounded(3.0), &bg);
+        rt.DrawRoundedRectangle(&banner.rounded(3.0), &br, 1.0, None);
+        draw_text(
+            rt,
+            &fonts.small,
+            notice,
+            RectF::new(banner.x + 12.0, banner.y, banner.w - 24.0, banner.h),
+            if *ok { GREEN } else { GOLD_BRIGHT },
+            1.0,
+        )?;
+    } else if err.committed_ok {
         let bg = solid(rt, GREEN_BG, 1.0)?;
         let br = solid(rt, GREEN, 0.55)?;
         rt.FillRoundedRectangle(&banner.rounded(3.0), &bg);

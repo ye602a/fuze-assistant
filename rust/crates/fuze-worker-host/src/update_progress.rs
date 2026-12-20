@@ -32,6 +32,7 @@ static FILES: Mutex<(usize, usize, String, Vec<String>)> =
 static ROUTE: Mutex<String> = Mutex::new(String::new());
 static VERSIONS: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 static STAGED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static TARGET_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LAST_ERROR_MESSAGE: Mutex<String> = Mutex::new(String::new());
 
 const RELEASES_URL: &str = "https://github.com/ye602a/fuze-assistant/releases/latest";
@@ -82,6 +83,27 @@ pub fn set_staged_dir(path: Option<PathBuf>) {
     if let Ok(mut dir) = STAGED_DIR.lock() {
         *dir = path;
     }
+}
+pub fn set_target_dir(path: Option<PathBuf>) {
+    if let Ok(mut dir) = TARGET_DIR.lock() {
+        *dir = path;
+    }
+}
+fn resolve_target_dir() -> Option<PathBuf> {
+    TARGET_DIR
+        .lock()
+        .ok()
+        .and_then(|d| d.clone())
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            STAGED_DIR
+                .lock()
+                .ok()
+                .and_then(|d| d.clone())
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| crate::managed_install::root().ok().filter(|p| p.is_dir()))
 }
 
 static SIZE: AtomicU64 = AtomicU64::new(0);
@@ -382,6 +404,9 @@ struct WindowState {
     phys_w: u32,
     phys_h: u32,
     retry_clicked: bool,
+    close_fuze_clicked: bool,
+    close_worker:
+        Option<std::sync::mpsc::Receiver<crate::Result<crate::in_place_update::CloseReport>>>,
     copied_until: Option<Instant>,
     diag_full: String,
     tracking_mouse: bool,
@@ -659,6 +684,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         }
                         ButtonId::Retry => {
                             st.retry_clicked = true;
+                        }
+                        ButtonId::CloseFuze => {
+                            st.close_fuze_clicked = true;
                         }
                         ButtonId::CopyDiag => {
                             if copy_to_clipboard(hwnd, &st.diag_full) {
@@ -978,6 +1006,8 @@ fn build_error_model(
             committed_ok,
             diag_summary,
             retry_label,
+            close_notice: None,
+            close_busy: false,
         },
         full,
     )
@@ -1120,6 +1150,8 @@ fn run_window(work: fn() -> crate::Result<()>, background: bool) -> crate::Resul
             phys_w,
             phys_h,
             retry_clicked: false,
+            close_fuze_clicked: false,
+            close_worker: None,
             copied_until: None,
             diag_full: String::new(),
             tracking_mouse: false,
@@ -1165,6 +1197,81 @@ fn run_window(work: fn() -> crate::Result<()>, background: bool) -> crate::Resul
                 if Instant::now() >= until {
                     state.copied_until = None;
                     state.model.copied_flash = false;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+
+            // Handle active Close-FUZE button click on a non-blocking worker thread.
+            if state.close_fuze_clicked {
+                state.close_fuze_clicked = false;
+                if state.close_worker.is_none() {
+                    if let Some(dir) = resolve_target_dir() {
+                        if let Some(err) = state.model.error.as_mut() {
+                            err.close_busy = true;
+                            err.close_notice =
+                                Some(("正在安全关闭安装目录内的 FUZE 进程…".into(), false));
+                        }
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        state.close_worker = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::in_place_update::close_fuze_processes(&dir));
+                        });
+                        InvalidateRect(hwnd, null(), 0);
+                    } else if let Some(err) = state.model.error.as_mut() {
+                        err.close_notice =
+                            Some(("未定位到 FUZE 安装目录，无法自动关闭进程。".into(), false));
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+            }
+            if let Some(rx) = state.close_worker.as_ref() {
+                let done = match rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("close-fuze-worker"))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                };
+                if let Some(res) = done {
+                    state.close_worker = None;
+                    if let Some(err) = state.model.error.as_mut() {
+                        err.close_busy = false;
+                        err.close_notice = Some(match res {
+                            Ok(r) if r.closed() > 0 && r.failed == 0 => (
+                                format!(
+                                    "✓ 已关闭 {} 个 FUZE 进程（优雅退出 {} · 强制 {}），点击「{}」即可继续",
+                                    r.closed(),
+                                    r.closed_graceful,
+                                    r.closed_forced,
+                                    err.retry_label
+                                ),
+                                true,
+                            ),
+                            Ok(r) if r.closed() > 0 => (
+                                format!(
+                                    "⚠ 已关闭 {} 个 FUZE 进程，仍有 {} 个因权限未能关闭，请手动退出后重试",
+                                    r.closed(),
+                                    r.failed
+                                ),
+                                false,
+                            ),
+                            Ok(r) if r.failed > 0 => (
+                                format!(
+                                    "⚠ 检测到 {} 个 FUZE 进程权限受限未能关闭，请手动退出托盘图标或以管理员身份运行",
+                                    r.failed
+                                ),
+                                false,
+                            ),
+                            Ok(_) => (
+                                "ℹ 未检测到运行中的 FUZE 进程；如仍报占用，请检查杀毒软件是否锁定目录".into(),
+                                true,
+                            ),
+                            Err(_) => (
+                                "⚠ 扫描 FUZE 进程失败，请手动退出托盘中的 FUZE 后再重试".into(),
+                                false,
+                            ),
+                        });
+                    }
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
@@ -1606,6 +1713,11 @@ mod tests {
                 committed_ok: false,
                 diag_summary: "失败阶段：替换文件 · 代码：update-file-in-use · 已替换 0 / 3".into(),
                 retry_label: "立即重试安装".into(),
+                close_notice: Some((
+                    "✓ 已关闭 2 个 FUZE 进程（优雅退出 1 · 强制 1），点击「立即重试安装」即可继续".into(),
+                    true,
+                )),
+                close_busy: false,
             }),
             copied_flash: false,
             hover: Some(ButtonId::Retry),

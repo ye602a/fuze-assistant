@@ -211,6 +211,206 @@ fn wait_for_launcher(pid: u32, expected: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Summary of an explicit user-triggered FUZE process shutdown scoped to one install directory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloseReport {
+    pub found: usize,
+    pub closed_graceful: usize,
+    pub closed_forced: usize,
+    pub failed: usize,
+}
+impl CloseReport {
+    pub fn closed(&self) -> usize {
+        self.closed_graceful + self.closed_forced
+    }
+}
+
+/// Strict allowlist of FUZE runtime binaries eligible for updater-driven shutdown.
+/// Never includes `fuze-update.exe` or any unrelated third-party/game binary.
+pub fn is_fuze_process_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "fuze.exe" | "fuze-ui-lab.exe" | "fuze-rust-host.exe" | "fuze-ocr-worker.exe"
+    )
+}
+
+/// Returns true only when `exe_path` resolves inside `canonical_root` and names a FUZE runtime binary.
+pub fn path_in_install_dir(exe_path: &Path, canonical_root: &Path) -> bool {
+    let Some(name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_fuze_process_name(name) {
+        return false;
+    }
+    let Ok(resolved) = fs::canonicalize(exe_path) else {
+        return false;
+    };
+    resolved.starts_with(canonical_root)
+}
+
+/// Actively closes running FUZE runtime processes whose verified executable path resides inside
+/// `install_dir`. Posts `WM_CLOSE` first for clean tray/log shutdown, then forces any stragglers.
+pub fn close_fuze_processes(install_dir: &Path) -> Result<CloseReport> {
+    use windows_sys::Win32::{
+        Foundation::*,
+        System::{ProcessStatus::EnumProcesses, Threading::*},
+        UI::WindowsAndMessaging::*,
+    };
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let canonical_root = fs::canonicalize(install_dir).map_err(|_| "update-location")?;
+    let self_pid = std::process::id();
+
+    let mut pids = vec![0u32; 1024];
+    let mut returned = 0u32;
+    loop {
+        let cap_bytes = (pids.len() * std::mem::size_of::<u32>()) as u32;
+        if unsafe { EnumProcesses(pids.as_mut_ptr(), cap_bytes, &mut returned) } == 0 {
+            return Err("close-fuze-enumerate");
+        }
+        let count = returned as usize / std::mem::size_of::<u32>();
+        if count < pids.len() || pids.len() >= 16384 {
+            pids.truncate(count);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+
+    let mut targets: Vec<(u32, OwnedHandle, bool)> = Vec::new();
+    let mut report = CloseReport::default();
+
+    for pid in pids {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let (handle, can_terminate) = unsafe {
+            let full = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if !full.is_null() {
+                (full, true)
+            } else {
+                let ro = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                );
+                (ro, false)
+            }
+        };
+        if handle.is_null() {
+            continue;
+        }
+        let owned = OwnedHandle(handle);
+        let mut image = [0u16; 32768];
+        let mut size = image.len() as u32;
+        let ok =
+            unsafe { QueryFullProcessImageNameW(owned.0, 0, image.as_mut_ptr(), &mut size) != 0 };
+        if !ok || size == 0 {
+            continue;
+        }
+        let exe_path = PathBuf::from(String::from_utf16_lossy(&image[..size as usize]));
+        if !path_in_install_dir(&exe_path, &canonical_root) {
+            continue;
+        }
+        report.found += 1;
+        targets.push((pid, owned, can_terminate));
+    }
+
+    if targets.is_empty() {
+        return Ok(report);
+    }
+
+    // Phase 1: Graceful WM_CLOSE to top-level windows of matched PIDs so tray icon & logs flush cleanly.
+    let target_pids: std::collections::HashSet<u32> =
+        targets.iter().map(|(pid, _, _)| *pid).collect();
+    unsafe extern "system" fn send_close(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let pids = &*(lparam as *const std::collections::HashSet<u32>);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 && pids.contains(&pid) {
+            let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        1
+    }
+    unsafe {
+        EnumWindows(
+            Some(send_close),
+            &target_pids as *const std::collections::HashSet<u32> as LPARAM,
+        );
+    }
+
+    let graceful_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let mut alive = vec![true; targets.len()];
+    while std::time::Instant::now() < graceful_deadline {
+        let mut any_alive = false;
+        for (idx, (_, handle, _)) in targets.iter().enumerate() {
+            if !alive[idx] {
+                continue;
+            }
+            if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
+                alive[idx] = false;
+                report.closed_graceful += 1;
+            } else {
+                any_alive = true;
+            }
+        }
+        if !any_alive {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // Phase 2: Force-terminate any stragglers that ignored WM_CLOSE (e.g. headless worker or hung UI).
+    for (idx, (_, handle, can_terminate)) in targets.iter().enumerate() {
+        if !alive[idx] {
+            continue;
+        }
+        if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 {
+            alive[idx] = false;
+            report.closed_graceful += 1;
+            continue;
+        }
+        if !can_terminate {
+            report.failed += 1;
+            continue;
+        }
+        let terminated = unsafe {
+            TerminateProcess(handle.0, 0) != 0
+                && WaitForSingleObject(handle.0, 2000) == WAIT_OBJECT_0
+        };
+        if terminated {
+            alive[idx] = false;
+            report.closed_forced += 1;
+        } else {
+            report.failed += 1;
+        }
+    }
+
+    drop(targets);
+
+    // Wait briefly for Windows to release the single-instance mutex after closing processes.
+    if report.closed() > 0 {
+        let mutex_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while install::desktop_running() && std::time::Instant::now() < mutex_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    Ok(report)
+}
+
 const JOURNAL: &str = ".fuze-recovery.json";
 const JOURNAL_LIMIT: u64 = 1024 * 1024;
 static RECOVERY_DETAIL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1564,5 +1764,55 @@ mod tests {
         );
         assert_no_swap_files(&current);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn close_fuze_process_allowlist_and_install_dir_boundary_are_strict() {
+        let root = std::env::temp_dir().join(format!("fuze-close-scope-{}", std::process::id()));
+        let sibling =
+            std::env::temp_dir().join(format!("fuze-close-scope-{}-other", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sibling);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let canonical = fs::canonicalize(&root).unwrap();
+
+        for allowed in [
+            "FUZE.exe",
+            "fuze-ui-lab.exe",
+            "fuze-rust-host.exe",
+            "fuze-ocr-worker.exe",
+        ] {
+            assert!(is_fuze_process_name(allowed), "{allowed}");
+            let inside = root.join(allowed);
+            fs::write(&inside, b"stub").unwrap();
+            assert!(path_in_install_dir(&inside, &canonical), "{allowed} inside");
+
+            let outside = sibling.join(allowed);
+            fs::write(&outside, b"stub").unwrap();
+            assert!(
+                !path_in_install_dir(&outside, &canonical),
+                "{allowed} outside"
+            );
+        }
+        for rejected in [
+            "fuze-update.exe",
+            "League of Legends.exe",
+            "notepad.exe",
+            "FUZE.exe.bak",
+        ] {
+            assert!(!is_fuze_process_name(rejected), "{rejected}");
+            let inside = root.join(rejected);
+            fs::write(&inside, b"stub").unwrap();
+            assert!(
+                !path_in_install_dir(&inside, &canonical),
+                "{rejected} must be rejected"
+            );
+        }
+        let report = close_fuze_processes(&root).unwrap();
+        assert_eq!(report, CloseReport::default());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&sibling);
     }
 }

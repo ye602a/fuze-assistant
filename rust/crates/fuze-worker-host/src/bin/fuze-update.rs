@@ -59,9 +59,52 @@ fn run() -> Result<(), &'static str> {
     let action = args.first().map(String::as_str).unwrap_or("--launch");
     let update_worker = matches!(action, "--update-directory" | "--update-directory-private");
     let recovery_worker = action == "--recover-directory";
+    let close_fuze_action = action == "--close-fuze";
     let directory_worker = update_worker || recovery_worker;
-    if (directory_worker && args.len() != 2) || (!directory_worker && args.len() > 1) {
+    if (directory_worker && args.len() != 2)
+        || (close_fuze_action && args.len() > 2)
+        || (!directory_worker && !close_fuze_action && args.len() > 1)
+    {
         return Err("update-arguments");
+    }
+    if close_fuze_action {
+        let dir = if let Some(explicit) = args.get(1) {
+            std::path::PathBuf::from(explicit)
+        } else {
+            let adjacent = std::env::current_exe()
+                .map_err(|_| "update-location")?
+                .parent()
+                .ok_or("update-location")?
+                .to_path_buf();
+            install::application_directory(&adjacent)
+                .or_else(|_| install::root())
+                .unwrap_or(adjacent)
+        };
+        let report = update::close_fuze_processes(&dir)?;
+        if !confirmed {
+            let text = if report.closed() > 0 && report.failed == 0 {
+                format!(
+                    "已安全关闭 {} 个 FUZE 进程（优雅退出 {}，强制结束 {}）。",
+                    report.closed(),
+                    report.closed_graceful,
+                    report.closed_forced
+                )
+            } else if report.failed > 0 {
+                format!(
+                    "已关闭 {} 个 FUZE 进程，另有 {} 个进程权限受限未能关闭，请手动退出托盘中的 FUZE 或以管理员身份运行。",
+                    report.closed(),
+                    report.failed
+                )
+            } else {
+                "未发现正在运行的 FUZE 进程。".into()
+            };
+            message(&text, false);
+        }
+        return if report.failed > 0 {
+            Err("install-close-preview-first")
+        } else {
+            Ok(())
+        };
     }
     if matches!(action, "--update" | "--update-private") {
         return fuze_worker_host::in_place_update::handoff(action == "--update-private", confirmed);
@@ -208,6 +251,7 @@ fn run() -> Result<(), &'static str> {
     if !update_worker {
         return Err("update-arguments");
     }
+    fuze_worker_host::update_progress::set_target_dir(Some(root.clone()));
     #[derive(Clone)]
     struct VerifiedStage {
         revision: String,
@@ -764,10 +808,56 @@ fn main() {
             if let Some(guidance) = fuze_worker_host::runtime_prerequisites::guidance(error) {
                 message(guidance, false);
             } else if error == "install-close-preview-first" {
-                message(
-                    "FUZE 仍有进程正在运行，未能继续更新或启动。请退出托盘中的 FUZE 后重试。",
-                    false,
-                );
+                let target_dir = std::env::args()
+                    .nth(2)
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(std::path::PathBuf::from))
+                            .and_then(|p| {
+                                fuze_worker_host::managed_install::application_directory(&p)
+                                    .ok()
+                                    .or(Some(p))
+                            })
+                    });
+                if message(
+                    "FUZE 仍有进程正在运行，未能继续更新或启动。\n\n是否立即关闭安装目录内的 FUZE 进程？",
+                    true,
+                ) {
+                    if let Some(dir) = target_dir {
+                        match fuze_worker_host::in_place_update::close_fuze_processes(&dir) {
+                            Ok(r) if r.closed() > 0 && r.failed == 0 => {
+                                message(
+                                    &format!(
+                                        "已关闭 {} 个 FUZE 进程（优雅退出 {}，强制结束 {}）。请重新执行刚才的操作。",
+                                        r.closed(),
+                                        r.closed_graceful,
+                                        r.closed_forced
+                                    ),
+                                    false,
+                                );
+                            }
+                            Ok(r) if r.failed > 0 => {
+                                message(
+                                    &format!(
+                                        "已关闭 {} 个 FUZE 进程，仍有 {} 个权限受限未能关闭。请手动退出托盘中的 FUZE 后重试。",
+                                        r.closed(),
+                                        r.failed
+                                    ),
+                                    false,
+                                );
+                            }
+                            _ => {
+                                message(
+                                    "未找到可自动关闭的 FUZE 进程，请手动退出托盘中的 FUZE 后重试。",
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
             } else if let Some(detail) = fuze_worker_host::in_place_update::recovery_detail() {
                 message(
                     &format!("更新恢复未完成（{error}）。退出 FUZE 后重试。\n{detail}"),
