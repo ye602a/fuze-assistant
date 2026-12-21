@@ -326,6 +326,57 @@ impl Drop for StreamingHasher {
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+fn read_bounded(mut reader: impl std::io::Read, limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut limited = std::io::Read::take(&mut reader, limit as u64 + 1);
+    std::io::Read::read_to_end(&mut limited, &mut out).map_err(|_| "data-update-json")?;
+    if out.len() > limit {
+        return Err("update-size");
+    }
+    Ok(out)
+}
+/// Transparently decodes ARAMKit CDN compression (`br`, `zstd`, or fallback `gzip`) with a strict output cap.
+fn decode_content_encoding(raw: Vec<u8>, encoding: Option<&str>, limit: usize) -> Result<Vec<u8>> {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
+    let tokens: Vec<&str> = encoding
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity"))
+        .collect();
+    if tokens.len() > 3 {
+        return Err("data-update-json");
+    }
+    let mut current = raw;
+    if tokens.is_empty() {
+        if current.starts_with(&ZSTD_MAGIC) {
+            let decoder = ruzstd::decoding::StreamingDecoder::new(current.as_slice())
+                .map_err(|_| "data-update-json")?;
+            return read_bounded(decoder, limit);
+        }
+        return Ok(current);
+    }
+    for token in tokens.into_iter().rev() {
+        if token.eq_ignore_ascii_case("br") {
+            let decoder = brotli_decompressor::Decompressor::new(current.as_slice(), 4096);
+            current = read_bounded(decoder, limit)?;
+        } else if token.eq_ignore_ascii_case("zstd") {
+            let decoder = ruzstd::decoding::StreamingDecoder::new(current.as_slice())
+                .map_err(|_| "data-update-json")?;
+            current = read_bounded(decoder, limit)?;
+        } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
+            if current.starts_with(&GZIP_MAGIC) {
+                let decoder = flate2::read::GzDecoder::new(current.as_slice());
+                current = read_bounded(decoder, limit)?;
+            }
+        } else {
+            return Err("data-update-json");
+        }
+    }
+    Ok(current)
+}
+
 /// No remote-provided URL is accepted. Resources are constructed from validated version/path.
 pub fn aramkit_get(path: &str, limit: usize, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>> {
     if !(path.starts_with("/data/") || path.starts_with("/resources/"))
@@ -337,9 +388,24 @@ pub fn aramkit_get(path: &str, limit: usize, cancel: &dyn Fn() -> bool) -> Resul
     {
         return Err("update-url");
     }
-    retry_transient(cancel, 2, || {
-        get(fuze_data::aramkit::HOST, path, limit, None, None, cancel)
-    })
+    let (raw, encoding) = retry_transient(cancel, 2, || {
+        get_with_encoding(fuze_data::aramkit::HOST, path, limit, cancel)
+    })?;
+    decode_content_encoding(raw, encoding.as_deref(), limit)
+}
+fn get_with_encoding(
+    host: &str,
+    path: &str,
+    limit: usize,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(Vec<u8>, Option<String>)> {
+    let mut output = Vec::new();
+    let (redirect, encoding) =
+        transfer_with_encoding(host, path, limit, None, None, cancel, &mut output)?;
+    if redirect.is_some() {
+        return Err("update-unexpected-redirect");
+    }
+    Ok((output, encoding))
 }
 /// Callers select a fixed host and path through the private-channel policy, never LCU auth.
 pub(crate) fn get(
@@ -366,6 +432,19 @@ pub(crate) fn transfer(
     cancel: &dyn Fn() -> bool,
     output: &mut dyn std::io::Write,
 ) -> Result<Option<String>> {
+    let (redirect, _) =
+        transfer_with_encoding(host, path, limit, authorization, range, cancel, output)?;
+    Ok(redirect)
+}
+fn transfer_with_encoding(
+    host: &str,
+    path: &str,
+    limit: usize,
+    authorization: Option<&str>,
+    range: Option<(u64, u64, u64)>,
+    cancel: &dyn Fn() -> bool,
+    output: &mut dyn std::io::Write,
+) -> Result<(Option<String>, Option<String>)> {
     let started = Instant::now();
     let mut trace = TransferTrace {
         enabled: std::env::var_os("FUZE_UPDATE_VERIFY_TRACE").is_some(),
@@ -515,11 +594,14 @@ pub(crate) fn transfer(
             {
                 return Err("update-redirect");
             }
-            return Ok(Some(
-                String::from_utf16(&value[..length as usize / 2])
-                    .map_err(|_| "update-redirect")?
-                    .trim_end_matches('\0')
-                    .to_owned(),
+            return Ok((
+                Some(
+                    String::from_utf16(&value[..length as usize / 2])
+                        .map_err(|_| "update-redirect")?
+                        .trim_end_matches('\0')
+                        .to_owned(),
+                ),
+                None,
             ));
         }
         let mut remaining = [0u16; 16];
@@ -562,6 +644,29 @@ pub(crate) fn transfer(
                 return Err("update-range");
             }
         }
+        let mut content_encoding = None;
+        if range.is_none() {
+            let mut enc = [0u16; 64];
+            let mut enc_len = (enc.len() * 2) as u32;
+            if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_CONTENT_ENCODING,
+                null(),
+                enc.as_mut_ptr().cast(),
+                &mut enc_len,
+                null_mut(),
+            ) != 0
+                && (enc_len as usize) <= enc.len() * 2
+            {
+                let value = String::from_utf16_lossy(&enc[..enc_len as usize / 2])
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_ascii_lowercase();
+                if !value.is_empty() {
+                    content_encoding = Some(value);
+                }
+            }
+        }
         // Whole-response downloads use a fixed buffer directly. QueryDataAvailable
         // adds a call/internal copy and normally limits each read to at most 8 KiB.
         // Keep both wall budgets and WinHTTP receive timeouts; zero ReadData means EOF.
@@ -586,7 +691,7 @@ pub(crate) fn transfer(
             },
             &mut |bytes| trace.bytes = bytes,
         )?;
-        Ok(None)
+        Ok((None, content_encoding))
     }
 }
 
@@ -777,6 +882,54 @@ mod tests {
         assert_eq!(
             request_budget(48 * 1024 * 1024, false),
             Duration::from_secs(600)
+        );
+    }
+    #[test]
+    fn decodes_bounded_zstd_and_brotli_frames_and_passes_plain_json_through() {
+        // Plain JSON passes through untouched.
+        assert_eq!(
+            decode_content_encoding(b"{\"ok\":true}".to_vec(), None, 64).unwrap(),
+            b"{\"ok\":true}"
+        );
+        // Valid RFC 8878 single-block raw zstd frame encoding `{"ok":true}` (11 bytes).
+        let mut zstd_frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x0B, 0x59, 0x00, 0x00];
+        zstd_frame.extend_from_slice(b"{\"ok\":true}");
+        assert_eq!(
+            decode_content_encoding(zstd_frame.clone(), Some("zstd"), 64).unwrap(),
+            b"{\"ok\":true}"
+        );
+        assert_eq!(
+            decode_content_encoding(zstd_frame.clone(), None, 64).unwrap(),
+            b"{\"ok\":true}"
+        );
+        assert_eq!(
+            decode_content_encoding(zstd_frame, Some("zstd"), 10),
+            Err("update-size")
+        );
+        // Valid RFC 7932 uncompressed Brotli frame encoding `{"ok":true}` (11 bytes).
+        let mut br_frame = vec![0xA0, 0x00, 0x10];
+        br_frame.extend_from_slice(b"{\"ok\":true}");
+        br_frame.push(0x03);
+        assert_eq!(
+            decode_content_encoding(br_frame.clone(), Some("br"), 64).unwrap(),
+            b"{\"ok\":true}"
+        );
+        assert_eq!(
+            decode_content_encoding(br_frame, Some("br"), 10),
+            Err("update-size")
+        );
+        // Corrupt zstd / br streams and unsupported encodings fail cleanly as data-update-json.
+        assert_eq!(
+            decode_content_encoding(vec![0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF], Some("zstd"), 64),
+            Err("data-update-json")
+        );
+        assert_eq!(
+            decode_content_encoding(vec![0xFF, 0xFF, 0xFF], Some("br"), 64),
+            Err("data-update-json")
+        );
+        assert_eq!(
+            decode_content_encoding(b"{}".to_vec(), Some("lz4"), 64),
+            Err("data-update-json")
         );
     }
 }
