@@ -476,6 +476,21 @@ impl Manager {
         (!text.trim().is_empty()).then(|| (text, panel.ui.get_comp_warning()))
     }
 
+    pub fn threat_banner_active(&self) -> bool {
+        self.threat_banner
+            .as_ref()
+            .is_some_and(|banner| banner.is_active())
+    }
+
+    pub fn tick_threat_banner(&mut self) -> bool {
+        if let Some(banner) = self.threat_banner.as_mut() {
+            banner.tick();
+            banner.is_active()
+        } else {
+            false
+        }
+    }
+
     pub fn placement(&mut self) -> Result<(), &'static str> {
         if self.cards.as_mut().is_some_and(|cards| !cards.placement()) {
             return Err("overlay-position-memory");

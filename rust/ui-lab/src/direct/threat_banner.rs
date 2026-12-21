@@ -213,7 +213,8 @@ fn crown_anim(elapsed_ms: f32) -> (f32, f32, f32) {
     if elapsed_ms < BANNER_IN_MS {
         let t = (elapsed_ms / BANNER_IN_MS).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - t).powi(3);
-        (ease, (1.0 - ease) * 11.0, remaining)
+        // Start visible on frame 0 (0.18 alpha) so alerts never look missing before tick 2.
+        (0.18 + 0.82 * ease, (1.0 - ease) * 11.0, remaining)
     } else if elapsed_ms > BANNER_LIFE_MS - BANNER_OUT_MS {
         let t = ((elapsed_ms - (BANNER_LIFE_MS - BANNER_OUT_MS)) / BANNER_OUT_MS).clamp(0.0, 1.0);
         let ease = 1.0 - t * t;
@@ -752,6 +753,10 @@ impl ThreatBannerOverlay {
         })
     }
 
+    pub fn is_active(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.seen_keys.clear();
         self.active.clear();
@@ -1040,7 +1045,7 @@ mod tests {
     #[test]
     fn crown_anim_emerges_from_rail_holds_and_retracts() {
         let (a0, dy0, rem0) = crown_anim(0.0);
-        assert!(a0 < 0.01 && dy0 > 9.0 && (rem0 - 1.0).abs() < 1e-4);
+        assert!((a0 - 0.18).abs() < 1e-4 && dy0 > 9.0 && (rem0 - 1.0).abs() < 1e-4);
         let (a_mid, dy_mid, rem_mid) = crown_anim(2250.0);
         assert!((a_mid - 1.0).abs() < 1e-4 && dy_mid == 0.0);
         assert!((rem_mid - 0.5).abs() < 1e-4);

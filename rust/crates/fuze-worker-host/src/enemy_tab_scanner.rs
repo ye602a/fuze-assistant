@@ -21,8 +21,8 @@ use windows_sys::Win32::UI::{
     WindowsAndMessaging::GetForegroundWindow,
 };
 
-const HOLD: Duration = Duration::from_millis(150);
-const COOLDOWN: Duration = Duration::from_secs(15);
+const HOLD: Duration = Duration::from_millis(100);
+const COOLDOWN: Duration = Duration::from_secs(8);
 
 fn expected_count(level: u8) -> usize {
     match level {
@@ -116,19 +116,55 @@ fn scoreboard_visible(frame: &RgbImage) -> bool {
     if w < 320 || h < 180 {
         return false;
     }
-    // Require non-black dark interiors in both header and body. Allow text over a few probes.
-    [0.27, 0.32, 0.46].into_iter().all(|y| {
-        let dark = [0.42, 0.46, 0.48, 0.50, 0.52, 0.54, 0.58]
-            .into_iter()
-            .filter(|x| {
-                let pixel =
-                    frame.get_pixel(left + (*x * w as f64) as u32, top + (y * h as f64) as u32);
-                let [r, g, b] = pixel.0;
-                (5..=72).contains(&r.max(g).max(b))
-            })
-            .count();
-        dark >= 5
-    })
+    // 1. Petrol-slate Tab header strip (clear of center medallion, score text, items & portraits).
+    let header_xs = [0.24, 0.28, 0.32, 0.36, 0.40, 0.60, 0.64, 0.68, 0.72, 0.76];
+    let mut header_ok = 0usize;
+    for y in [0.255, 0.270] {
+        let py = top + (y * h as f64) as u32;
+        for x in header_xs {
+            let px = left + (x * w as f64) as u32;
+            let [r, g, b] = frame.get_pixel(px, py).0;
+            if (5..=72).contains(&r.max(g).max(b)) && b >= r {
+                header_ok += 1;
+            }
+        }
+    }
+    if header_ok < 14 {
+        return false;
+    }
+    // 2. Top antique-gold border rail (y ≈ 0.2195 ± 3px, flanking the center medallion & equalizer).
+    let rail_xs = [
+        0.22, 0.25, 0.28, 0.31, 0.34, 0.37, 0.63, 0.66, 0.69, 0.72, 0.75, 0.78,
+    ];
+    let rail_y = top as i32 + (0.2195 * h as f64) as i32;
+    let mut rail_ok = 0usize;
+    for x in rail_xs {
+        let px = left + (x * w as f64) as u32;
+        for dy in -3..=3 {
+            let py = rail_y + dy;
+            if py >= 0 && (py as u32) < frame.height() {
+                let [r, g, b] = frame.get_pixel(px, py as u32).0;
+                if r >= 95 && g >= 75 && u16::from(r) >= u16::from(b) + 15 {
+                    rail_ok += 1;
+                    break;
+                }
+            }
+        }
+    }
+    if rail_ok < 7 {
+        return false;
+    }
+    // 3. Center vertical seam between Blue and Red halves (x = 0.500, y = 0.31..0.60).
+    let seam_x = left + (0.500 * w as f64) as u32;
+    let seam_ok = [0.31, 0.36, 0.41, 0.46, 0.51, 0.56, 0.60]
+        .into_iter()
+        .filter(|y| {
+            let py = top + (*y * h as f64) as u32;
+            let [r, g, b] = frame.get_pixel(seam_x, py).0;
+            (4..=90).contains(&r.max(g).max(b))
+        })
+        .count();
+    seam_ok >= 5
 }
 
 fn occupied(icon: &RgbImage) -> bool {
@@ -284,7 +320,9 @@ impl Job {
             return None;
         }
         let (v, bgra) = crate::recognition_log::fullscreen::capture_tab(&game).ok()?;
-        if v.hwnd != self.hwnd || !self.current() {
+        // Do not discard an already-captured Tab screenshot if the player released Tab mid-capture;
+        // scoreboard_visible(&frame) verifies the captured pixels actually contain the Tab board.
+        if v.hwnd != self.hwnd || self.monitor.diagnostic_context() != (self.revision, true) {
             return None;
         }
         let mut frame = RgbImage::new(v.width, v.height);
@@ -377,6 +415,10 @@ impl Scanner {
             .is_some_and(|since| since.elapsed() < HOLD + Duration::from_millis(20))
             && !self.gate.fired_this_hold
             && self.gate.cooldown.is_none_or(|end| Instant::now() >= end)
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.holding() || self.worker.as_ref().is_some_and(|w| w.busy)
     }
 
     fn receive(&mut self) -> Vec<EnemyThreatAlert> {
@@ -515,20 +557,20 @@ mod tests {
         assert!(!tick(0, false, true, true, true));
         assert!(!tick(200, true, false, true, true));
         assert!(!tick(400, true, true, true, true));
-        assert!(!tick(549, true, true, true, true));
-        assert!(!tick(550, true, true, false, true));
+        assert!(!tick(499, true, true, true, true));
+        assert!(!tick(500, true, true, false, true));
         assert!(!tick(600, true, true, true, true));
-        assert!(tick(750, true, true, true, true));
-        assert!(!tick(800, true, true, false, true));
+        assert!(tick(700, true, true, true, true));
+        assert!(!tick(750, true, true, false, true));
         assert!(!tick(20000, true, true, true, true));
         assert!(!tick(21000, true, true, true, true));
         assert!(!tick(22000, true, true, true, false));
         assert!(!tick(23000, true, true, true, true));
-        assert!(!tick(36999, true, true, true, true));
-        assert!(tick(37000, true, true, true, true));
-        assert!(!tick(37001, true, false, true, false));
-        assert!(!tick(37002, true, true, true, true));
-        assert!(tick(37152, true, true, true, true));
+        assert!(!tick(29999, true, true, true, true));
+        assert!(tick(30000, true, true, true, true));
+        assert!(!tick(30001, true, false, true, false));
+        assert!(!tick(30002, true, true, true, true));
+        assert!(tick(30102, true, true, true, true));
     }
 
     #[test]
@@ -569,23 +611,95 @@ mod tests {
     }
 
     #[test]
-    fn anchors_reject_blank_and_bright_frames_and_missing_header() {
+    fn anchors_reject_blank_bright_and_missing_rail_or_header() {
         let mut frame = RgbImage::new(1280, 800);
+        let (left, top, w, h) = ui_viewport_16_9(1280, 800);
         assert!(!scoreboard_visible(&frame));
         frame.fill(255);
         assert!(!scoreboard_visible(&frame));
-        for y in 240..400 {
-            for x in 500..780 {
-                frame.put_pixel(x, y, Rgb([10, 20, 30]));
+        // Paint dark center seam only -> still rejected (missing header & top gold rail).
+        let seam_x = left + (0.500 * w as f64) as u32;
+        for y in (top + (0.29 * h as f64) as u32)..=(top + (0.62 * h as f64) as u32) {
+            frame.put_pixel(seam_x, y, Rgb([12, 24, 34]));
+        }
+        assert!(!scoreboard_visible(&frame));
+        // Paint petrol-slate Tab header -> still rejected (missing top gold border rail).
+        for y in (top + (0.245 * h as f64) as u32)..=(top + (0.285 * h as f64) as u32) {
+            for x in (left + (0.22 * w as f64) as u32)..=(left + (0.78 * w as f64) as u32) {
+                frame.put_pixel(x, y, Rgb([12, 34, 46]));
             }
         }
         assert!(!scoreboard_visible(&frame));
-        for y in 220..240 {
-            for x in 500..780 {
-                frame.put_pixel(x, y, Rgb([10, 20, 30]));
-            }
+        // Paint antique-gold top border rail -> now recognized as Tab scoreboard.
+        let rail_y = top + (0.2195 * h as f64) as u32;
+        for x in (left + (0.21 * w as f64) as u32)..=(left + (0.79 * w as f64) as u32) {
+            frame.put_pixel(x, rail_y, Rgb([185, 166, 120]));
         }
         assert!(scoreboard_visible(&frame));
+    }
+
+    #[test]
+    #[ignore = "requires FUZE_TEST_TAB_IMG + FUZE_TEST_ORT_DLL + FUZE_TEST_DATA_DIR + embedded vision"]
+    fn real_tab_screenshot_end_to_end_detects_enemy_threats() {
+        let img_path = std::env::var("FUZE_TEST_TAB_IMG").expect("FUZE_TEST_TAB_IMG");
+        let dll = std::env::var("FUZE_TEST_ORT_DLL").expect("FUZE_TEST_ORT_DLL");
+        let data_dir = std::env::var("FUZE_TEST_DATA_DIR").expect("FUZE_TEST_DATA_DIR");
+        let frame = image::open(&img_path).unwrap().to_rgb8();
+        assert!(
+            scoreboard_visible(&frame),
+            "scoreboard_visible must pass on real Tab screenshot"
+        );
+        let _ = ort::init_from(dll).with_name("fuze-tab-e2e").commit();
+        let mut encoder = IconEncoder::load_embedded().unwrap();
+        let roots = vec![fuze_data::Root {
+            path: PathBuf::from(&data_dir),
+            source: fuze_data::Source::Bundled,
+        }];
+        let prepared = fuze_data::prepare(&roots, Locale::ZhCn, fuze_data::Scope::Full).unwrap();
+        let catalog = EnemyThreatCatalog::from_prepared(&prepared);
+        let enemies = vec![
+            EnemyPlayer {
+                champion: "AurelionSol".into(),
+                level: 17,
+            },
+            EnemyPlayer {
+                champion: "Blitzcrank".into(),
+                level: 17,
+            },
+            EnemyPlayer {
+                champion: "Hwei".into(),
+                level: 16,
+            },
+            EnemyPlayer {
+                champion: "TahmKench".into(),
+                level: 16,
+            },
+            EnemyPlayer {
+                champion: "Caitlyn".into(),
+                level: 16,
+            },
+        ];
+        let mut cache = SlotCache::default();
+        let scan = cache.evaluate(&frame, Team::Chaos, &enemies, &catalog, |icon| {
+            encoder.match_rgb(icon, Default::default()).ok()
+        });
+        for alert in &scan.alerts {
+            eprintln!("E2E Threat Alert: {} | {}", alert.headline, alert.detail);
+        }
+        assert!(
+            scan.alerts
+                .iter()
+                .any(|a| a.champion_id == 51 && a.augment_ids.contains(&1134)),
+            "expected Caitlyn Draw Your Sword (1134) alert, got: {:?}",
+            scan.alerts
+        );
+        assert!(
+            scan.alerts
+                .iter()
+                .any(|a| a.champion_id == 223 && a.augment_ids.contains(&1041)),
+            "expected Tahm Kench Goliath (1041) alert, got: {:?}",
+            scan.alerts
+        );
     }
 
     #[test]

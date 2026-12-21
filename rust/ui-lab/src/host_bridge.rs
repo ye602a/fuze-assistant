@@ -21,11 +21,13 @@ pub struct Binding {
     pub session: Rc<Session>,
     pub records: Rc<crate::record_bridge::Binding>,
     _timer: slint::Timer,
+    _threat_timer: Rc<slint::Timer>,
     feedback: Rc<RefCell<crate::feedback_bridge::Binding>>,
 }
 impl Drop for Binding {
     fn drop(&mut self) {
         self._timer.stop();
+        self._threat_timer.stop();
         self.feedback.borrow_mut().finish();
     }
 }
@@ -524,6 +526,9 @@ pub fn attach_recovered(
     let mut bench = None;
     let mut auto_tucked = false;
     let mut last_phase = None::<fuze_runtime::session::Phase>;
+    let threat_timer = Rc::new(slint::Timer::default());
+    let threat_timer_ctl = threat_timer.clone();
+    let popup_for_threat = popup.clone();
     let reconcile = Rc::new(RefCell::new({
         let service = session.clone();
         move |ui: &Workbench| {
@@ -620,6 +625,19 @@ pub fn attach_recovered(
             let old = &previous;
             if let Err(error) = popup.borrow_mut().update(&next) {
                 notice(ui, Err(error));
+            }
+            if popup.borrow().threat_banner_active() && !threat_timer_ctl.running() {
+                let p = popup_for_threat.clone();
+                let t = threat_timer_ctl.clone();
+                threat_timer_ctl.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_millis(33),
+                    move || {
+                        if !p.borrow_mut().tick_threat_banner() {
+                            t.stop();
+                        }
+                    },
+                );
             }
             if old.as_ref().is_none_or(|s| {
                 s.preferences != next.preferences
@@ -921,6 +939,7 @@ pub fn attach_recovered(
         session,
         records,
         _timer: timer,
+        _threat_timer: threat_timer,
         feedback: feedback_lifetime,
     })
 }
