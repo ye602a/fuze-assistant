@@ -70,13 +70,14 @@ impl Evidence {
     }
 
     fn qualifies(self) -> bool {
-        self.samples >= 500
-            && ((self.rate >= 0.56 && meets_points(self.delta, 4.5))
-                || (self.rate >= 0.60 && meets_points(self.delta, 3.5)))
+        self.samples >= 300
+            && ((self.rate >= 0.55 && meets_points(self.delta, 3.5))
+                || (self.rate >= 0.585 && meets_points(self.delta, 2.5))
+                || (self.rate >= 0.525 && meets_points(self.delta, 5.0)))
     }
 
     fn strong(self) -> bool {
-        self.samples >= 300 && self.rate >= 0.53 && meets_points(self.delta, 2.0)
+        self.samples >= 200 && self.rate >= 0.52 && meets_points(self.delta, 1.8)
     }
 }
 
@@ -141,7 +142,7 @@ impl EnemyThreatCatalog {
                 let Some(baseline) = champion["stats"]["winRate"].as_f64() else {
                     continue;
                 };
-                for name in [&champion["alias"], &champion["name"]]
+                for name in [&champion["alias"], &champion["name"], &champion["title"]]
                     .into_iter()
                     .filter_map(Value::as_str)
                     .map(str::trim)
@@ -178,7 +179,7 @@ impl EnemyThreatCatalog {
                 };
                 hero.top
                     .sort_unstable_by(|a, b| score(b).total_cmp(&score(a)).then(a.cmp(b)));
-                hero.top.truncate(4);
+                hero.top.truncate(5);
                 for combo in rows(&row["aramkitReference"]["augmentCombinations"]) {
                     let Some(ids) = combination_routes::members(combo, &ordinary) else {
                         continue;
@@ -186,14 +187,15 @@ impl EnemyThreatCatalog {
                     let Some(stats) = Evidence::read(combo, "sampleCount", baseline) else {
                         continue;
                     };
-                    if stats.samples < 500 || stats.rate < 0.60 || !meets_points(stats.delta, 8.0) {
+                    if stats.samples < 200 || stats.rate < 0.575 || !meets_points(stats.delta, 6.0)
+                    {
                         continue;
                     }
                     // Require measured evidence for every member, including non-top singles.
                     if ids.iter().all(|id| {
                         !hero.disabled.contains(id)
                             && hero.cards.get(id).is_some_and(|single| {
-                                meets_points((stats.rate - single.rate) * 100.0, 2.5)
+                                meets_points((stats.rate - single.rate) * 100.0, 1.8)
                             })
                     }) {
                         hero.combos.push((ids, stats));
@@ -365,7 +367,7 @@ mod tests {
             documents: [
                 ("augments.json".into(),json!({"data":resources})),
                 ("champion-shards/a.json".into(),json!({"champions":{"1":{
-                    "champion":{"id":1,"name":"英雄","alias":"Hero","stats":{"winRate":baseline}},
+                    "champion":{"id":1,"name":"凯特琳","title":"皮城女警","alias":"Hero","stats":{"winRate":baseline}},
                     "augments":cards, "aramkitReference":{"augmentCombinations":combos}
                 }}}))
             ].into()
@@ -376,26 +378,31 @@ mod tests {
     fn rejects_low_absolute_rate_small_samples_and_raw_only_thresholds() {
         for (hero, games, wr) in [
             (0.38, 5000, 0.49),
-            (0.5, 499, 0.95),
-            (0.5, 500, 0.56),
-            (0.55, 500, 0.59),
-            (0.57, 500, 0.61),
+            (0.5, 299, 0.95),
+            (0.5, 500, 0.54),
+            (0.55, 500, 0.58),
+            (0.57, 500, 0.595),
         ] {
             assert!(catalog(hero, &[(1, games, wr)], json!([]))
                 .evaluate_slot(1, &[1], None)
                 .is_none());
         }
+        // Low-baseline hero hitting a massive +5.0% spike (>=52.5% shrunk) qualifies.
+        let low = catalog(0.46, &[(1, 500, 0.54)], json!([]));
+        assert!(low.evaluate_slot(1, &[1], None).is_some());
+
         let c = catalog(0.56, &[(1, 500, 0.61)], json!([]));
         let a = c.evaluate_slot(1, &[1], None).unwrap();
         assert!((a.win_rate - (305.0 + 56.0) / 600.0).abs() < 1e-10);
         assert!((a.delta_points - 100.0 * (a.win_rate - 0.56)).abs() < 1e-10);
         assert_eq!(a.confidence, ThreatConfidence::Confirmed);
         assert_eq!(c.champion_id("HERO"), Some(1));
-        assert_eq!(c.champion_id("英雄"), Some(1));
+        assert_eq!(c.champion_id("凯特琳"), Some(1));
+        assert_eq!(c.champion_id("皮城女警"), Some(1));
     }
 
     #[test]
-    fn top_four_are_sorted_by_adjusted_score_then_id() {
+    fn top_five_are_sorted_by_adjusted_score_then_id() {
         let c = catalog(
             0.5,
             &[
@@ -408,8 +415,8 @@ mod tests {
             ],
             json!([]),
         );
-        assert_eq!(c.heroes[&1].top, [6, 2, 3, 4]);
-        assert!(c.evaluate_slot(1, &[5], None).is_none());
+        assert_eq!(c.heroes[&1].top, [6, 2, 3, 4, 5]);
+        assert!(c.evaluate_slot(1, &[1], None).is_none());
     }
 
     #[test]
@@ -418,8 +425,8 @@ mod tests {
             0.50,
             &[
                 (1, 500, 0.62),
-                (2, 300, 0.55),
-                (3, 299, 0.65),
+                (2, 200, 0.55),
+                (3, 199, 0.65),
                 (4, 600, 0.51),
                 (5, 500, 0.54),
                 (7, 500, 0.50),
@@ -429,8 +436,8 @@ mod tests {
         let a = c.evaluate_slot(1, &[2, 1, 1, 7, 8], Some(1)).unwrap();
         assert_eq!(a.confidence, ThreatConfidence::SuspectedGroup);
         assert_eq!(a.augment_label, "疑似「卡1 / 卡2」");
-        assert_eq!(a.samples, 300);
-        assert!((a.win_rate - 0.5375).abs() < 1e-10 && (a.delta_points - 3.75).abs() < 1e-10);
+        assert_eq!(a.samples, 200);
+        assert!((a.win_rate - (110.0 + 50.0) / 300.0).abs() < 1e-10);
         assert!(c.evaluate_slot(1, &[1, 2, 5], None).is_some());
         for ids in [
             vec![],
@@ -456,10 +463,11 @@ mod tests {
 
     #[test]
     fn inclusive_combo_boundaries_after_shrinkage() {
-        let combo = json!([{"augmentIds":[1,2],"sampleCount":500,"winRate":0.616}]);
-        // Posterior rates 60% and 57.5%, exactly 8 and 2.5 points above the two baselines.
-        for (best, expected) in [(0.586, 1), (0.58601, 0)] {
-            let c = catalog(0.52, &[(1, 500, best), (2, 500, 0.53)], combo.clone());
+        let combo = json!([{"augmentIds":[1,2],"sampleCount":200,"winRate":0.605}]);
+        // Posterior combo rate: (121 + 51.5) / 300 = 0.575 exactly (+6.0% over 0.515 baseline).
+        // Need single shrunk <= 0.557 -> for n=500, (500*best + 51.5)/600 = 0.557 => best = 0.5654.
+        for (best, expected) in [(0.5654, 1), (0.5655, 0)] {
+            let c = catalog(0.515, &[(1, 500, best), (2, 500, 0.53)], combo.clone());
             assert_eq!(c.evaluate_combos(1, &[1, 2]).len(), expected);
         }
     }
@@ -467,8 +475,8 @@ mod tests {
     #[test]
     fn combo_needs_every_confirmation_and_lift_over_best_component() {
         let cards = [
-            (1, 500, 0.54),
-            (2, 500, 0.55),
+            (1, 500, 0.53),
+            (2, 500, 0.54),
             (3, 500, 0.65),
             (4, 500, 0.58),
             (8, 500, 0.52),
@@ -487,10 +495,10 @@ mod tests {
             vec![1, 2, 3, 4, 5],
         ]
         .into_iter()
-        .map(|ids| json!({"augmentIds":ids,"sampleCount":500,"winRate":0.66}))
+        .map(|ids| json!({"augmentIds":ids,"sampleCount":300,"winRate":0.66}))
         .collect();
-        combos.push(json!({"augmentIds":[1,4],"sampleCount":499,"winRate":0.9}));
-        combos.push(json!({"augmentIds":[2,4],"sampleCount":500,"winRate":0.61}));
+        combos.push(json!({"augmentIds":[1,4],"sampleCount":199,"winRate":0.9}));
+        combos.push(json!({"augmentIds":[2,4],"sampleCount":300,"winRate":0.59}));
         let c = catalog(0.5, &cards, json!(combos));
         assert!(c.evaluate_combos(1, &[1, 1]).is_empty());
         assert!(c.evaluate_slot(1, &[1], None).is_none());
@@ -499,11 +507,11 @@ mod tests {
         assert_eq!(alerts[0].augment_ids, [1, 2]);
         assert_eq!(alerts[0].kind, ThreatKind::Combo);
         assert_eq!(alerts[0].confidence, ThreatConfidence::Confirmed);
-        assert!((alerts[0].win_rate - 380.0 / 600.0).abs() < 1e-10);
+        assert!((alerts[0].win_rate - (198.0 + 50.0) / 400.0).abs() < 1e-10);
         let c = catalog(
             0.57,
             &cards,
-            json!([{"augmentIds":[1,2],"sampleCount":500,"winRate":0.65}]),
+            json!([{"augmentIds":[1,2],"sampleCount":300,"winRate":0.62}]),
         );
         assert!(c.evaluate_combos(1, &[1, 2]).is_empty());
     }

@@ -880,22 +880,31 @@ impl Controller {
             .unwrap_or_default()
     }
     pub fn idle_wait(&self) -> Duration {
-        if self.tab_scanner.holding() {
+        if self.tab_scanner.active() {
             return Duration::from_millis(20);
         }
+        let max_wait = if self.config.enemy_threat_alerts
+            && self
+                .gate_context
+                .is_some_and(|c| c.phase == Phase::InProgress)
+        {
+            80
+        } else {
+            1000
+        };
         let now = self.epoch.elapsed().as_millis() as u64;
         if now < self.retry.next {
-            Duration::from_millis((self.retry.next - now).clamp(20, 1000))
+            Duration::from_millis((self.retry.next - now).clamp(20, max_wait))
         } else if self.pipeline.is_none() {
-            Duration::from_millis(1000)
+            Duration::from_millis(max_wait)
         } else {
-            // Respect the OCR gate, while checking LCU phase/level changes at least once a second.
+            // Respect the OCR gate, while checking LCU phase/level/Tab changes promptly.
             let delay = self
                 .pipeline
                 .as_ref()
                 .and_then(|p| p.wake_at().map(|at| at.saturating_sub(p.now())))
-                .unwrap_or(1000);
-            Duration::from_millis(delay.clamp(20, 1000))
+                .unwrap_or(max_wait);
+            Duration::from_millis(delay.clamp(20, max_wait))
         }
     }
     pub fn new(config: Config) -> Self {
