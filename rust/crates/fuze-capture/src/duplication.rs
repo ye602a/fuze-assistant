@@ -297,6 +297,118 @@ impl DesktopStream {
     }
 }
 
+/// One-shot DXGI Desktop Duplication capture of a physical screen rectangle (BGRA, top-down).
+/// Used as an Exclusive-Fullscreen fallback when GDI Desktop DC returns a black frame.
+pub fn snapshot_viewport(left: i32, top: i32, width: u32, height: u32) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_FRAME_WIDTH || height > MAX_FRAME_HEIGHT {
+        return Err("snapshot-bounds".into());
+    }
+    let cx = left.saturating_add((width / 2) as i32);
+    let cy = top.saturating_add((height / 2) as i32);
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut chosen = None;
+        'outer: for a in 0..16 {
+            let adapter = match factory.EnumAdapters(a) {
+                Ok(adapter) => adapter,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(e.into()),
+            };
+            for o in 0..32 {
+                let output = match adapter.EnumOutputs(o) {
+                    Ok(output) => output,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(e.into()),
+                };
+                let desc = output.GetDesc()?;
+                if !desc.AttachedToDesktop.as_bool() || desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
+                {
+                    continue;
+                }
+                let r = desc.DesktopCoordinates;
+                if cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom {
+                    chosen = Some((adapter, output, desc));
+                    break 'outer;
+                }
+            }
+        }
+        let (adapter, output, desc) = chosen.ok_or("snapshot-output-missing")?;
+        let mon = desc.DesktopCoordinates;
+        let src_x = u32::try_from(left - mon.left).map_err(|_| "snapshot-crop")?;
+        let src_y = u32::try_from(top - mon.top).map_err(|_| "snapshot-crop")?;
+        let device = Device::on_adapter(&adapter)?;
+        let duplication = output
+            .cast::<IDXGIOutput1>()?
+            .DuplicateOutput(&device.device)?;
+        let (resource, _lease) = acquire_presented(Duration::from_millis(350), |wait_ms, info| {
+            let mut resource = None;
+            duplication.AcquireNextFrame(wait_ms, info, &mut resource)?;
+            Ok((resource, FrameLease(&duplication)))
+        })?
+        .ok_or("snapshot-no-frame")?;
+        let texture: ID3D11Texture2D = resource.ok_or("snapshot-missing")?.cast()?;
+        let mut tdesc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut tdesc);
+        if tdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || src_x.checked_add(width).is_none_or(|e| e > tdesc.Width)
+            || src_y.checked_add(height).is_none_or(|e| e > tdesc.Height)
+        {
+            return Err("snapshot-format-or-size".into());
+        }
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: tdesc.Format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging = None;
+        device
+            .device
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+        let staging = staging.ok_or("snapshot-staging")?;
+        let region = D3D11_BOX {
+            left: src_x,
+            top: src_y,
+            front: 0,
+            right: src_x + width,
+            bottom: src_y + height,
+            back: 1,
+        };
+        device
+            .context
+            .CopySubresourceRegion(&staging, 0, 0, 0, 0, &texture, 0, Some(&region));
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        device
+            .context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let row_bytes = (width as usize) * 4;
+        let mut out = vec![0u8; row_bytes * height as usize];
+        let pitch = mapped.RowPitch as usize;
+        if pitch < row_bytes {
+            device.context.Unmap(&staging, 0);
+            return Err("snapshot-pitch".into());
+        }
+        let src_ptr = mapped.pData.cast::<u8>();
+        for y in 0..height as usize {
+            std::ptr::copy_nonoverlapping(
+                src_ptr.add(y * pitch),
+                out.as_mut_ptr().add(y * row_bytes),
+                row_bytes,
+            );
+        }
+        device.context.Unmap(&staging, 0);
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

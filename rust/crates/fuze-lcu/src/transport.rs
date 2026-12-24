@@ -512,6 +512,8 @@ fn parse_live_details(active: &[u8], players: &[u8]) -> LiveState {
     struct Active<'a> {
         #[serde(rename = "riotId", default, borrow)]
         id: Cow<'a, str>,
+        #[serde(rename = "riotIdGameName", default, borrow)]
+        game_name: Cow<'a, str>,
         #[serde(rename = "summonerName", default, borrow)]
         name: Cow<'a, str>,
     }
@@ -519,6 +521,8 @@ fn parse_live_details(active: &[u8], players: &[u8]) -> LiveState {
     struct Player<'a> {
         #[serde(rename = "riotId", default, borrow)]
         id: Cow<'a, str>,
+        #[serde(rename = "riotIdGameName", default, borrow)]
+        game_name: Cow<'a, str>,
         #[serde(rename = "summonerName", default, borrow)]
         name: Cow<'a, str>,
         #[serde(default)]
@@ -533,28 +537,29 @@ fn parse_live_details(active: &[u8], players: &[u8]) -> LiveState {
         champion: Option<Cow<'a, str>>,
     }
     let parsed = || {
-        if active.len() > 65536 || players.len() > 256 * 1024 {
+        if active.len() > 256 * 1024 || players.len() > 256 * 1024 {
             return None;
         }
         let a: Active = serde_json::from_slice(active).ok()?;
-        if a.id.is_empty() && a.name.is_empty() {
+        if a.id.is_empty() && a.name.is_empty() && a.game_name.is_empty() {
             return None;
         }
         let players: Vec<Player> = serde_json::from_slice(players).ok()?;
         if players.len() > 64 {
             return None;
         }
-        let mut matches = players.iter().filter(|p| {
-            if a.id.is_empty() {
-                p.name == a.name
-            } else {
-                p.id == a.id
-            }
-        });
-        let local = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
+        let unique_match = |pred: &dyn Fn(&Player) -> bool| -> Option<&Player> {
+            let mut it = players.iter().filter(|p| pred(p));
+            let first = it.next()?;
+            it.next().is_none().then_some(first)
+        };
+        let local = if !a.id.is_empty() {
+            unique_match(&|p| p.id == a.id)
+        } else if !a.name.is_empty() {
+            unique_match(&|p| p.name == a.name)
+        } else {
+            unique_match(&|p| p.game_name == a.game_name)
+        }?;
         let mut state = LiveState {
             dead: local.dead,
             local_team: match local.team {

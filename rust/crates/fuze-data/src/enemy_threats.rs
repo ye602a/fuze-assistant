@@ -71,9 +71,10 @@ impl Evidence {
 
     fn qualifies(self) -> bool {
         self.samples >= 300
-            && ((self.rate >= 0.55 && meets_points(self.delta, 3.5))
-                || (self.rate >= 0.585 && meets_points(self.delta, 2.5))
-                || (self.rate >= 0.525 && meets_points(self.delta, 5.0)))
+            && ((self.rate >= 0.54 && meets_points(self.delta, 3.0))
+                || (self.rate >= 0.58 && meets_points(self.delta, 2.0))
+                || (self.rate >= 0.515 && meets_points(self.delta, 3.8))
+                || (self.rate >= 0.50 && meets_points(self.delta, 5.0)))
     }
 
     fn strong(self) -> bool {
@@ -379,17 +380,23 @@ mod tests {
         for (hero, games, wr) in [
             (0.38, 5000, 0.49),
             (0.5, 299, 0.95),
-            (0.5, 500, 0.54),
-            (0.55, 500, 0.58),
-            (0.57, 500, 0.595),
+            (0.5, 500, 0.53),
+            (0.55, 500, 0.575),
+            (0.58, 500, 0.598),
         ] {
             assert!(catalog(hero, &[(1, games, wr)], json!([]))
                 .evaluate_slot(1, &[1], None)
                 .is_none());
         }
-        // Low-baseline hero hitting a massive +5.0% spike (>=52.5% shrunk) qualifies.
-        let low = catalog(0.46, &[(1, 500, 0.54)], json!([]));
+        // Low-baseline hero hitting a massive +5.0% spike (>=50% shrunk) qualifies.
+        let low = catalog(0.45, &[(1, 500, 0.52)], json!([]));
         assert!(low.evaluate_slot(1, &[1], None).is_some());
+        // Lower-baseline hero (e.g. Jayce 48.2% -> 52.2% +4.0pp) qualifies via >=51.5% & +3.8pp.
+        let jayce = catalog(0.482, &[(1, 10000, 0.522)], json!([]));
+        assert!(jayce.evaluate_slot(1, &[1], None).is_some());
+        // High-baseline S-tier hero (e.g. Yasuo 59.3% -> 61.3% +2.0pp) qualifies via >=58% & +2.0pp.
+        let yasuo = catalog(0.593, &[(1, 10000, 0.614)], json!([]));
+        assert!(yasuo.evaluate_slot(1, &[1], None).is_some());
 
         let c = catalog(0.56, &[(1, 500, 0.61)], json!([]));
         let a = c.evaluate_slot(1, &[1], None).unwrap();
