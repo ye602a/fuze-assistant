@@ -879,18 +879,160 @@ pub(crate) mod fullscreen {
         }
     }
 
-    pub(crate) fn capture_tab(game: &GameWindow) -> Result<(ClientViewport, Vec<u8>)> {
+    fn hwnd_client_viewport(hwnd: HWND) -> Option<ClientViewport> {
+        unsafe {
+            if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return None;
+            }
+            let mut rect: RECT = zeroed();
+            let mut origin = POINT { x: 0, y: 0 };
+            if GetClientRect(hwnd, &mut rect) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+                return None;
+            }
+            let width = u32::try_from(rect.right - rect.left).ok()?;
+            let height = u32::try_from(rect.bottom - rect.top).ok()?;
+            if width < 640 || height < 480 {
+                return None;
+            }
+            Some(ClientViewport {
+                hwnd: hwnd as isize,
+                left: origin.x,
+                top: origin.y,
+                width,
+                height,
+                foreground: GetForegroundWindow() == hwnd,
+            })
+        }
+    }
+
+    pub(super) fn bgra_has_lit_pixel(bgra: &[u8], width: u32, height: u32) -> bool {
+        if width < 16 || height < 16 {
+            return false;
+        }
+        // Sample a grid across the central 60% where the Tab scoreboard sits.
+        let x0 = width / 5;
+        let x1 = width - x0;
+        let y0 = height / 5;
+        let y1 = height - y0;
+        let step_x = ((x1 - x0) / 24).max(1);
+        let step_y = ((y1 - y0) / 16).max(1);
+        let mut lit = 0usize;
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                let idx = ((y * width + x) as usize) * 4;
+                if let Some(px) = bgra.get(idx..idx + 3) {
+                    if px[0] > 8 || px[1] > 8 || px[2] > 8 {
+                        lit += 1;
+                        if lit >= 12 {
+                            return true;
+                        }
+                    }
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        false
+    }
+
+    /// Captures the verified foreground League of Legends client viewport for in-memory Tab scanning.
+    ///
+    /// Uses Desktop Screen DC (`GetDC(null)`) instead of `GetDC(hwnd)` so DX11 Flip-Model games
+    /// never produce black frames, and does NOT fail closed on unrelated topmost overlays (such as
+    /// WeGame's in-game overlay). Automatically falls back to one-shot DXGI Desktop Duplication if
+    /// Exclusive Fullscreen causes GDI to return an all-black buffer. Never writes to disk.
+    pub(crate) fn capture_tab_hwnd(expected_hwnd: isize) -> Result<(ClientViewport, Vec<u8>)> {
         let old =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if old.is_null() {
             return Err("capture-fullscreen-dpi");
         }
         let _dpi = Dpi(old);
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.is_null() || !game.foreground() {
+        let fg = foreground_game().ok_or(NO_GAME)?;
+        if fg != expected_hwnd {
             return Err(NO_GAME);
         }
-        capture_client_viewport(hwnd, true, || game.client_viewport())
+        let hwnd = expected_hwnd as HWND;
+        let v = hwnd_client_viewport(hwnd).filter(valid).ok_or(NO_GAME)?;
+        capture_viewport_compositor(hwnd, v)
+    }
+
+    fn capture_viewport_compositor(
+        hwnd: HWND,
+        v: ClientViewport,
+    ) -> Result<(ClientViewport, Vec<u8>)> {
+        let gdi = unsafe {
+            let screen = GetDC(null_mut());
+            if screen.is_null() {
+                return Err("capture-fullscreen-dc");
+            }
+            let mut surface = Surface {
+                source: null_mut(),
+                screen,
+                dc: CreateCompatibleDC(screen),
+                bitmap: null_mut(),
+                previous: null_mut(),
+            };
+            if surface.dc.is_null() {
+                return Err("capture-fullscreen-dc");
+            }
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: v.width as i32,
+                biHeight: -(v.height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..zeroed()
+            };
+            let mut bits = null_mut();
+            surface.bitmap =
+                CreateDIBSection(surface.dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if surface.bitmap.is_null() || bits.is_null() {
+                return Err("capture-fullscreen-bitmap");
+            }
+            surface.previous = SelectObject(surface.dc, surface.bitmap);
+            if surface.previous.is_null() || surface.previous as isize == -1 {
+                return Err("capture-fullscreen-select");
+            }
+            if GetForegroundWindow() != hwnd {
+                return Err(NO_GAME);
+            }
+            let copied = BitBlt(
+                surface.dc,
+                0,
+                0,
+                v.width as i32,
+                v.height as i32,
+                screen,
+                v.left,
+                v.top,
+                SRCCOPY,
+            );
+            let still_foreground = GetForegroundWindow() == hwnd;
+            let flushed = GdiFlush();
+            if !still_foreground {
+                return Err(NO_GAME);
+            }
+            if copied == 0 || flushed == 0 {
+                return Err("capture-fullscreen-bitmap");
+            }
+            std::slice::from_raw_parts(bits.cast::<u8>(), (v.width * v.height * 4) as usize)
+                .to_vec()
+        };
+        if bgra_has_lit_pixel(&gdi, v.width, v.height) {
+            return Ok((v, gdi));
+        }
+        // Exclusive Fullscreen DX11 can return an all-black buffer via GDI; fall back to DXGI.
+        let dxgi = fuze_capture::snapshot_viewport(v.left, v.top, v.width, v.height)
+            .map_err(|_| "capture-tab-dxgi")?;
+        if unsafe { GetForegroundWindow() != hwnd } {
+            return Err(NO_GAME);
+        }
+        Ok((v, dxgi))
     }
 }
 struct Writer {
@@ -1636,5 +1778,20 @@ mod tests {
         assert!(control.0.lock().unwrap().error.is_none());
         assert!(!Control::default().enabled());
         assert!(Writer::open(directory.0.clone()).is_ok());
+    }
+    #[test]
+    fn tab_black_frame_detector_triggers_dxgi_fallback_only_on_dark_buffers() {
+        let mut dark = vec![0u8; 640 * 480 * 4];
+        assert!(!fullscreen::bgra_has_lit_pixel(&dark, 640, 480));
+        // Paint bright pixels in the central scoreboard band.
+        for y in 150..300 {
+            for x in 200..440 {
+                let idx = (y * 640 + x) * 4;
+                dark[idx] = 80;
+                dark[idx + 1] = 120;
+                dark[idx + 2] = 160;
+            }
+        }
+        assert!(fullscreen::bgra_has_lit_pixel(&dark, 640, 480));
     }
 }

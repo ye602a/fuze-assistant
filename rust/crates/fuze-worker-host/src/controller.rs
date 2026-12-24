@@ -1044,7 +1044,6 @@ impl Controller {
                 &self.config,
                 monitor,
                 revision,
-                &root,
                 locale,
                 live.as_ref().map(|(state, _)| state.as_ref()),
             );

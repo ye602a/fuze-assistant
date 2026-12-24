@@ -9,7 +9,6 @@ use fuze_ocr::icon_encoder::{EncoderOutcome, IconEncoder};
 use image::{Rgb, RgbImage};
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, SyncSender},
         Arc,
@@ -23,6 +22,12 @@ use windows_sys::Win32::UI::{
 
 const HOLD: Duration = Duration::from_millis(100);
 const COOLDOWN: Duration = Duration::from_secs(8);
+const RETRY_COOLDOWN: Duration = Duration::from_millis(1500);
+const TAB_MATCH_CFG: fuze_ocr::icon_encoder::EncoderMatchConfig =
+    fuze_ocr::icon_encoder::EncoderMatchConfig {
+        min_cosine: 0.80,
+        min_margin: 0.12,
+    };
 
 fn expected_count(level: u8) -> usize {
     match level {
@@ -96,18 +101,18 @@ pub fn ui_viewport_16_9(width: u32, height: u32) -> (u32, u32, u32, u32) {
 
 fn slot_rect(view: (u32, u32, u32, u32), local: Team, row: usize, slot: usize) -> (u32, u32, u32) {
     let (left, top, w, h) = view;
-    // Pixel-verified 28x28 interior boxes on 2000x1125 Tab scoreboard (exact left/right mirror).
+    // Pixel-verified 36x36 boxes on 2560x1440 Tab scoreboard (both left and right wings).
     let xs = match local {
-        Team::Order => [0.8070, 0.8215, 0.8365],
-        Team::Chaos => [0.1495, 0.1645, 0.1790],
+        Team::Order => [0.8055, 0.8211, 0.8367],
+        Team::Chaos => [0.1492, 0.1641, 0.1789],
     };
-    let ys = [0.29511, 0.36533, 0.43556, 0.50578, 0.57600];
+    let ys = [0.29444, 0.36458, 0.43472, 0.50486, 0.57500];
     let x = xs[slot % 3] * w as f64;
-    let y = (ys[row] + (slot / 3) as f64 * 0.03022) * h as f64;
+    let y = (ys[row] + (slot / 3) as f64 * 0.02986) * h as f64;
     (
         left + x.round() as u32,
         top + y.round() as u32,
-        (0.02489 * h as f64).round() as u32,
+        (0.02500 * h as f64).round() as u32,
     )
 }
 
@@ -168,11 +173,21 @@ fn scoreboard_visible(frame: &RgbImage) -> bool {
 }
 
 fn occupied(icon: &RgbImage) -> bool {
-    icon.pixels()
-        .filter(|p| p.0.iter().any(|&v| v > 64))
-        .take(10)
-        .count()
-        == 10
+    let (w, h) = (icon.width(), icon.height());
+    let (x0, x1) = (w / 5, w.saturating_sub(w / 5).max(w / 5 + 1).min(w));
+    let (y0, y1) = (h / 5, h.saturating_sub(h / 5).max(h / 5 + 1).min(h));
+    let mut lit = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if icon.get_pixel(x, y).0.iter().any(|&v| v > 64) {
+                lit += 1;
+                if lit >= 10 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn luma_hash(icon: &RgbImage) -> u64 {
@@ -225,6 +240,7 @@ fn rarity(icon: &RgbImage) -> u8 {
 
 #[derive(Default)]
 struct ScanResult {
+    captured: bool,
     counts: HashMap<String, (usize, usize)>,
     alerts: Vec<EnemyThreatAlert>,
 }
@@ -244,7 +260,10 @@ impl SlotCache {
         catalog: &EnemyThreatCatalog,
         mut recognize: impl FnMut(&RgbImage) -> Option<EncoderOutcome>,
     ) -> ScanResult {
-        let mut result = ScanResult::default();
+        let mut result = ScanResult {
+            captured: true,
+            ..Default::default()
+        };
         let view = ui_viewport_16_9(frame.width(), frame.height());
         for (row, player) in players.iter().take(5).enumerate() {
             let Some(hero) = catalog.champion_id(&player.champion) else {
@@ -300,7 +319,6 @@ struct Job {
     hwnd: isize,
     team: Team,
     players: Vec<EnemyPlayer>,
-    root: PathBuf,
     locale: Locale,
 }
 
@@ -315,11 +333,7 @@ impl Job {
         if !self.current() {
             return None;
         }
-        let game = fuze_capture::target::discover(&self.root).ok()??;
-        if !self.current() || !game.foreground() {
-            return None;
-        }
-        let (v, bgra) = crate::recognition_log::fullscreen::capture_tab(&game).ok()?;
+        let (v, bgra) = crate::recognition_log::fullscreen::capture_tab_hwnd(self.hwnd).ok()?;
         // Do not discard an already-captured Tab screenshot if the player released Tab mid-capture;
         // scoreboard_visible(&frame) verifies the captured pixels actually contain the Tab board.
         if v.hwnd != self.hwnd || self.monitor.diagnostic_context() != (self.revision, true) {
@@ -383,7 +397,7 @@ impl Worker {
                         let encoder = encoder.as_mut()?;
                         Some(
                             cache.evaluate(&frame, job.team, &job.players, catalog, |icon| {
-                                encoder.match_rgb(icon, Default::default()).ok()
+                                encoder.match_rgb(icon, TAB_MATCH_CFG).ok()
                             }),
                         )
                     };
@@ -428,7 +442,14 @@ impl Scanner {
         match worker.rx.try_recv() {
             Ok(scan) => {
                 worker.busy = false;
-                self.gate.last_scan.extend(scan.counts);
+                if scan.captured {
+                    self.gate.last_scan.extend(scan.counts);
+                } else {
+                    // Capture or scoreboard check did not succeed; allow a quick retry instead
+                    // of locking the player out for the full 8-second post-scan cooldown.
+                    self.gate.fired_this_hold = false;
+                    self.gate.cooldown = Some(Instant::now() + RETRY_COOLDOWN);
+                }
                 scan.alerts
             }
             Err(mpsc::TryRecvError::Empty) => vec![],
@@ -444,7 +465,6 @@ impl Scanner {
         config: &Config,
         monitor: &Monitor,
         revision: u64,
-        root: &Path,
         locale: Option<Locale>,
         live: Option<&LiveState>,
     ) -> Vec<EnemyThreatAlert> {
@@ -492,7 +512,6 @@ impl Scanner {
                     hwnd,
                     team,
                     players: state.enemy_players.clone(),
-                    root: root.into(),
                     locale,
                 })
                 .is_ok();
@@ -532,6 +551,7 @@ mod tests {
     use super::*;
     use fuze_data::enemy_threats::{ThreatConfidence, ThreatKind};
     use serde_json::json;
+    use std::path::PathBuf;
 
     fn player(level: u8) -> EnemyPlayer {
         EnemyPlayer {
@@ -604,10 +624,16 @@ mod tests {
         assert_eq!(ui_viewport_16_9(1920, 1200), (0, 60, 1920, 1080));
         let view = ui_viewport_16_9(1920, 1080);
         assert_eq!(view, (0, 0, 1920, 1080));
-        assert_eq!(slot_rect(view, Team::Order, 0, 0), (1549, 319, 27));
-        assert_eq!(slot_rect(view, Team::Chaos, 0, 0), (287, 319, 27));
-        assert_eq!(slot_rect(view, Team::Chaos, 4, 5), (344, 655, 27));
-        assert_eq!(slot_rect(view, Team::Order, 4, 5), (1606, 655, 27));
+        assert_eq!(slot_rect(view, Team::Order, 0, 0), (1547, 318, 27));
+        assert_eq!(slot_rect(view, Team::Chaos, 0, 0), (286, 318, 27));
+        assert_eq!(slot_rect(view, Team::Chaos, 4, 5), (343, 653, 27));
+        assert_eq!(slot_rect(view, Team::Order, 4, 5), (1606, 653, 27));
+        let view_2k = ui_viewport_16_9(2560, 1440);
+        assert_eq!(slot_rect(view_2k, Team::Order, 0, 0), (2062, 424, 36));
+        assert_eq!(slot_rect(view_2k, Team::Order, 0, 1), (2102, 424, 36));
+        assert_eq!(slot_rect(view_2k, Team::Order, 0, 2), (2142, 424, 36));
+        assert_eq!(slot_rect(view_2k, Team::Chaos, 0, 0), (382, 424, 36));
+        assert_eq!(slot_rect(view_2k, Team::Chaos, 4, 5), (458, 871, 36));
     }
 
     #[test]
@@ -681,7 +707,7 @@ mod tests {
         ];
         let mut cache = SlotCache::default();
         let scan = cache.evaluate(&frame, Team::Chaos, &enemies, &catalog, |icon| {
-            encoder.match_rgb(icon, Default::default()).ok()
+            encoder.match_rgb(icon, TAB_MATCH_CFG).ok()
         });
         for alert in &scan.alerts {
             eprintln!("E2E Threat Alert: {} | {}", alert.headline, alert.detail);
@@ -703,14 +729,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_capture_uses_short_retry_backoff_instead_of_full_cooldown() {
+        let mut scanner = Scanner::default();
+        let (tx, _jobs) = mpsc::sync_channel(1);
+        let (results, rx) = mpsc::sync_channel(1);
+        scanner.worker = Some(Worker { tx, rx, busy: true });
+        scanner.gate.fired_this_hold = true;
+        results.try_send(ScanResult::default()).unwrap();
+        assert!(scanner.receive().is_empty());
+        assert!(!scanner.gate.fired_this_hold);
+        let remaining = scanner
+            .gate
+            .cooldown
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        assert!(remaining <= RETRY_COOLDOWN);
+    }
+
+    #[test]
     fn luma_and_empty_thresholds_and_circular_hue() {
-        let mut icon = RgbImage::from_pixel(8, 8, Rgb([64, 64, 64]));
+        let mut icon = RgbImage::from_pixel(10, 10, Rgb([64, 64, 64]));
         let initial = luma_hash(&icon);
-        for p in icon.pixels_mut().take(9) {
-            *p = Rgb([65, 65, 65]);
+        // Bright pixels only on the outer frame border (x=0 or y=0) do not mark an empty slot occupied.
+        for x in 0..10 {
+            icon.put_pixel(x, 0, Rgb([200, 200, 200]));
+            icon.put_pixel(x, 9, Rgb([200, 200, 200]));
         }
         assert!(!occupied(&icon));
-        icon.put_pixel(1, 1, Rgb([65, 65, 65]));
+        let mut lit = 0;
+        for y in 2..8 {
+            for x in 2..8 {
+                if lit < 9 {
+                    icon.put_pixel(x, y, Rgb([65, 65, 65]));
+                    lit += 1;
+                }
+            }
+        }
+        assert!(!occupied(&icon));
+        icon.put_pixel(5, 5, Rgb([65, 65, 65]));
         assert!(occupied(&icon));
         assert_ne!(initial, luma_hash(&icon));
         assert_eq!(rarity(&icon), 0);
@@ -831,7 +887,6 @@ mod tests {
             hwnd: 0,
             team: Team::Order,
             players: vec![player(7)],
-            root: PathBuf::new(),
             locale: Locale::ZhCn,
         };
         assert!(!job.current());
