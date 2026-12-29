@@ -6,6 +6,7 @@ use crate::{
     selection_frame::CaptureRegions,
 };
 use fuze_contract::titles::Atlas;
+use std::sync::{Arc, Mutex, Weak};
 use windows::Win32::Foundation::RECT;
 
 fn bounds(rect: RECT) -> (i32, i32, i32, i32) {
@@ -104,8 +105,66 @@ fn match_output(
     }
 }
 
-pub struct DesktopStream {
+// DXGI permits one duplication per process/output. Serialize acquisition, ReleaseFrame
+// and all immediate-context operations, including the Tab readback, on that output.
+struct Output {
     duplication: IDXGIOutputDuplication,
+    device: Device,
+}
+type SharedOutput = Mutex<Output>;
+static OUTPUTS: Mutex<Vec<(isize, Weak<SharedOutput>)>> = Mutex::new(Vec::new());
+
+fn share_output<T>(
+    outputs: &mut Vec<(isize, Weak<T>)>,
+    id: isize,
+    create: impl FnOnce() -> Result<T>,
+) -> Result<Arc<T>> {
+    if let Some(shared) = outputs
+        .iter()
+        .filter(|(key, _)| *key == id)
+        .find_map(|(_, weak)| weak.upgrade())
+    {
+        return Ok(shared);
+    }
+    let shared = Arc::new(create()?);
+    outputs.push((id, Arc::downgrade(&shared)));
+    Ok(shared)
+}
+
+struct OutputHandle(Option<Arc<SharedOutput>>);
+impl OutputHandle {
+    fn open(adapter: &IDXGIAdapter, output: &IDXGIOutput, desc: &DXGI_OUTPUT_DESC) -> Result<Self> {
+        let id = desc.Monitor.0 as isize;
+        let mut outputs = OUTPUTS.lock().map_err(|_| "output-registry")?;
+        let shared = share_output(&mut outputs, id, || {
+            let device = Device::on_adapter(adapter)?;
+            let duplication = unsafe {
+                output
+                    .cast::<IDXGIOutput1>()?
+                    .DuplicateOutput(&device.device)?
+            };
+            Ok(Mutex::new(Output {
+                duplication,
+                device,
+            }))
+        })?;
+        Ok(Self(Some(shared)))
+    }
+    fn shared(&self) -> &SharedOutput {
+        self.0.as_deref().expect("live output handle")
+    }
+}
+impl Drop for OutputHandle {
+    fn drop(&mut self) {
+        // Do not race the last COM Release with another DuplicateOutput.
+        let mut outputs = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.0.take());
+        outputs.retain(|(_, weak)| weak.strong_count() != 0);
+    }
+}
+
+pub struct DesktopStream {
+    output: OutputHandle,
     reader: SelectionReader,
     pick_reader: RoiReader,
     pick_regions: Option<[Region; 2]>,
@@ -201,16 +260,18 @@ impl DesktopStream {
         let (left, top, right, bottom) = bounds(desc.DesktopCoordinates);
         let size = ((right - left) as u32, (bottom - top) as u32);
         let regions = CaptureRegions::new(size)?;
-        let device = Device::on_adapter(adapter)?;
-        let duplication = unsafe {
-            output
-                .cast::<IDXGIOutput1>()?
-                .DuplicateOutput(&device.device)?
+        let output = OutputHandle::open(adapter, output, desc)?;
+        let (reader, pick_reader) = {
+            let guard = output.shared().lock().map_err(|_| "output-lock")?;
+            (
+                SelectionReader::new(&guard.device),
+                RoiReader::new(&guard.device),
+            )
         };
         Ok(Self {
-            duplication,
-            reader: SelectionReader::new(&device),
-            pick_reader: RoiReader::new(&device),
+            output,
+            reader,
+            pick_reader,
             pick_regions: None,
             regions,
             size,
@@ -238,7 +299,12 @@ impl DesktopStream {
                 }
             }
         }
-        let duplication = &self.duplication;
+        let guard = match self.output.shared().try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(FrameStatus::Busy),
+            Err(_) => return Err("output-lock".into()),
+        };
+        let duplication = &guard.duplication;
         let (resource, _lease) = match acquire_presented(timeout, |wait_ms, info| {
             let mut resource = None;
             unsafe { duplication.AcquireNextFrame(wait_ms, info, &mut resource)? };
@@ -336,14 +402,16 @@ pub fn snapshot_viewport(left: i32, top: i32, width: u32, height: u32) -> Result
         let mon = desc.DesktopCoordinates;
         let src_x = u32::try_from(left - mon.left).map_err(|_| "snapshot-crop")?;
         let src_y = u32::try_from(top - mon.top).map_err(|_| "snapshot-crop")?;
-        let device = Device::on_adapter(&adapter)?;
-        let duplication = output
-            .cast::<IDXGIOutput1>()?
-            .DuplicateOutput(&device.device)?;
+        let handle = OutputHandle::open(&adapter, &output, &desc)?;
+        let guard = handle.shared().lock().map_err(|_| "output-lock")?;
+        let Output {
+            device,
+            duplication,
+        } = &*guard;
         let (resource, _lease) = acquire_presented(Duration::from_millis(350), |wait_ms, info| {
             let mut resource = None;
             duplication.AcquireNextFrame(wait_ms, info, &mut resource)?;
-            Ok((resource, FrameLease(&duplication)))
+            Ok((resource, FrameLease(duplication)))
         })?
         .ok_or("snapshot-no-frame")?;
         let texture: ID3D11Texture2D = resource.ok_or("snapshot-missing")?.cast()?;
@@ -412,6 +480,23 @@ pub fn snapshot_viewport(left: i32, top: i32, width: u32, height: u32) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_and_stream_share_one_output_until_last_release() {
+        let mut outputs = Vec::new();
+        let stream = share_output(&mut outputs, 1, || Ok(1)).unwrap();
+        let tab = share_output(&mut outputs, 1, || panic!("duplicate output")).unwrap();
+        assert!(Arc::ptr_eq(&stream, &tab));
+        let other = share_output(&mut outputs, 2, || Ok(2)).unwrap();
+        assert!(!Arc::ptr_eq(&stream, &other));
+        drop(stream);
+        assert!(Arc::ptr_eq(
+            &tab,
+            &share_output(&mut outputs, 1, || panic!()).unwrap()
+        ));
+        drop(tab);
+        assert_eq!(*share_output(&mut outputs, 1, || Ok(3)).unwrap(), 3);
+    }
 
     #[test]
     fn pointer_only_lease_is_released_before_retry_and_presented_lease_is_kept() {

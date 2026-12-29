@@ -699,6 +699,10 @@ impl Retry {
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct PipelineStatus {
+    // Local routing only. Never serialize the handle or match identity.
+    pub threat_hwnd: Option<isize>,
+    pub threat_game: Option<u64>,
+    pub threat_diagnostics: crate::enemy_tab_scanner::Diagnostics,
     pub pick_diagnostics: Option<crate::augment_picks::Diagnostics>,
     pub picked: crate::augment_picks::Owned,
     pub title_reads: fuze_contract::CardSlots<fuze_contract::wire::TitleRead>,
@@ -782,6 +786,9 @@ impl Controller {
     }
     pub fn status(&self) -> PipelineStatus {
         PipelineStatus {
+            threat_hwnd: self.tab_scanner.verified_hwnd,
+            threat_game: self.gate_context.and_then(|c| c.observed_game_id()),
+            threat_diagnostics: self.tab_scanner.diagnostics,
             pick_diagnostics: self.pipeline.as_ref().map(|p| p.picks.diagnostics()),
             picked: self
                 .pipeline
@@ -850,12 +857,10 @@ impl Controller {
     }
     pub(crate) fn reconfigure(&mut self, config: Config) {
         self.suspend();
-        let history = std::mem::take(&mut self.threat_history);
         let resume = self.gate_resume.take();
         let picks = self.pick_resume.take();
         let screenshots = self.screenshots.clone();
         *self = Self::new(config);
-        self.threat_history = history;
         self.screenshots = screenshots;
         self.gate_resume = resume;
         self.pick_resume = picks;
@@ -943,6 +948,7 @@ impl Controller {
     fn clear_threats(&mut self) {
         // Dropping both endpoints discards any in-flight result without joining the worker.
         self.tab_scanner = Default::default();
+        self.threat_history = Default::default();
         if !self.enemy_threats.is_empty() {
             self.enemy_threats = Arc::default();
         }
@@ -1006,7 +1012,6 @@ impl Controller {
         }
         if fresh && context.is_some_and(|c| c.phase != Phase::InProgress || !c.supported) {
             self.clear_threats();
-            self.threat_history = Default::default();
             self.gate_resume = None;
             self.pick_resume = None;
         }

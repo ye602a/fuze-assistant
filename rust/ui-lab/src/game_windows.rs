@@ -476,6 +476,15 @@ impl Manager {
         (!text.trim().is_empty()).then(|| (text, panel.ui.get_comp_warning()))
     }
 
+    pub fn threat_diagnostics(&self, status: &mut Status) {
+        if let Some(banner) = &self.threat_banner {
+            banner.diagnostics(
+                status.pipeline.threat_game,
+                &mut status.pipeline.threat_diagnostics,
+            );
+        }
+    }
+
     pub fn threat_banner_active(&self) -> bool {
         self.threat_banner
             .as_ref()
@@ -920,6 +929,7 @@ impl Manager {
             && status.preferences.enemy_threat_alerts
             && self.visible;
         if allow_threat_banner && !status.enemy_threats.is_empty() && self.threat_banner.is_none() {
+            // Isolate ThreatBanner creation so a transient overlay error never blocks the primary augment crown.
             self.threat_banner = crate::direct::ThreatBannerOverlay::new(self.offline).ok();
         }
         if let Some(banner) = self.threat_banner.as_mut() {
@@ -930,6 +940,8 @@ impl Manager {
                     &status.enemy_threats,
                     status.local_team,
                     allow_threat_banner,
+                    status.pipeline.threat_hwnd,
+                    status.pipeline.threat_game,
                 );
             }
         }

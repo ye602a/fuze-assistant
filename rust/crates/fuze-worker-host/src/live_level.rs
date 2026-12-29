@@ -9,7 +9,23 @@ struct State {
     generation: u64,
     active: bool,
     stop: bool,
+    missed: bool,
     sample: Option<(Arc<fuze_lcu::transport::LiveState>, Instant)>,
+}
+impl State {
+    fn accept(&mut self, value: Option<fuze_lcu::transport::LiveState>) {
+        // Keep the original timestamp on one missed poll, never extend the TTL.
+        let missed = value.is_none()
+            || (value.as_ref().is_some_and(|v| v.local_team.is_none())
+                && self
+                    .sample
+                    .as_ref()
+                    .is_some_and(|(v, _)| v.local_team.is_some()));
+        if !missed || self.missed {
+            self.sample = value.map(|v| (Arc::new(v), Instant::now()));
+        }
+        self.missed = missed;
+    }
 }
 pub struct Reader {
     shared: Arc<(Mutex<State>, Condvar)>,
@@ -44,7 +60,7 @@ impl Reader {
                     let value = read().filter(|v| (1..=30).contains(&v.level));
                     let Ok(mut s) = lock.lock() else { return };
                     if s.active && s.generation == generation {
-                        s.sample = value.map(|v| (Arc::new(v), Instant::now()));
+                        s.accept(value);
                     }
                     if s.stop {
                         return;
@@ -64,6 +80,7 @@ impl Reader {
     pub fn enable(&self, active: bool) {
         if let Ok(mut s) = self.shared.0.lock() {
             if s.active != active {
+                s.missed = false;
                 s.active = active;
                 s.generation = s.generation.wrapping_add(1);
                 s.sample = None;
@@ -101,6 +118,16 @@ impl Drop for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_miss_does_not_refresh_or_erase_the_sample() {
+        let mut s = State::default();
+        s.accept(Some(Default::default()));
+        let at = s.sample.as_ref().unwrap().1;
+        s.accept(None);
+        assert_eq!(s.sample.as_ref().unwrap().1, at);
+        s.accept(None);
+        assert!(s.sample.is_none());
+    }
     #[test]
     fn reset_rejects_inflight_old_level_and_stale_samples() {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();

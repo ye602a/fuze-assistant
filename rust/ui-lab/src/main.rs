@@ -146,6 +146,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(error.into());
             }
         }
+        Some("--check-enemy-threats")
+            if args.len() == 1 || (args.len() == 2 && args[1] == "--required") =>
+        {
+            let coverage = fuze_worker_host::enemy_tab_scanner::check_bundle(args.len() == 2)
+                .map_err(|e| format!("enemy-check-{e:?}"))?;
+            let result = match coverage {
+                Some((heroes, singles, combos)) => serde_json::json!({
+                    "ready": true, "heroes": heroes, "singles": singles,
+                    "combos": combos, "game_access": false
+                }),
+                None => serde_json::json!({"skipped": true, "game_access": false}),
+            };
+            println!("{result}");
+        }
         Some("--check-launch") if args.len() == 2 => {
             let dir = std::path::Path::new(&args[1]);
             let app_dir = fuze_worker_host::managed_install::application_directory(dir)?;

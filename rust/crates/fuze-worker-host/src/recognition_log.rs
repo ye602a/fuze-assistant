@@ -905,6 +905,7 @@ pub(crate) mod fullscreen {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn bgra_has_lit_pixel(bgra: &[u8], width: u32, height: u32) -> bool {
         if width < 16 || height < 16 {
             return false;
@@ -937,13 +938,13 @@ pub(crate) mod fullscreen {
         false
     }
 
-    /// Captures the verified foreground League of Legends client viewport for in-memory Tab scanning.
-    ///
-    /// Uses Desktop Screen DC (`GetDC(null)`) instead of `GetDC(hwnd)` so DX11 Flip-Model games
-    /// never produce black frames, and does NOT fail closed on unrelated topmost overlays (such as
-    /// WeGame's in-game overlay). Automatically falls back to one-shot DXGI Desktop Duplication if
-    /// Exclusive Fullscreen causes GDI to return an all-black buffer. Never writes to disk.
-    pub(crate) fn capture_tab_hwnd(expected_hwnd: isize) -> Result<(ClientViewport, Vec<u8>)> {
+    // Tab only. Both sources require the same foreground identity, viewport and session.
+    pub(crate) fn capture_tab_hwnd<T>(
+        expected_hwnd: isize,
+        tab_active: impl Fn() -> bool,
+        session_active: impl Fn() -> bool,
+        mut validate: impl FnMut(ClientViewport, Vec<u8>) -> Option<T>,
+    ) -> Result<(T, bool)> {
         let old =
             unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if old.is_null() {
@@ -956,13 +957,101 @@ pub(crate) mod fullscreen {
         }
         let hwnd = expected_hwnd as HWND;
         let v = hwnd_client_viewport(hwnd).filter(valid).ok_or(NO_GAME)?;
-        capture_viewport_compositor(hwnd, v)
+        let viewport_ok = || {
+            session_active()
+                && foreground_game() == Some(expected_hwnd)
+                && hwnd_client_viewport(hwnd).is_some_and(|now| {
+                    now.foreground
+                        && (now.left, now.top, now.width, now.height)
+                            == (v.left, v.top, v.width, v.height)
+                })
+        };
+        tab_sources(
+            || capture_viewport_compositor(hwnd, v),
+            || {
+                fuze_capture::snapshot_viewport(v.left, v.top, v.width, v.height)
+                    .map_err(|_| "capture-tab-dxgi")
+            },
+            || tab_active() && viewport_ok(),
+            viewport_ok,
+            |pixels| validate(v, pixels),
+        )
     }
 
-    fn capture_viewport_compositor(
-        hwnd: HWND,
-        v: ClientViewport,
-    ) -> Result<(ClientViewport, Vec<u8>)> {
+    fn tab_sources<T>(
+        gdi: impl FnOnce() -> Result<Vec<u8>>,
+        dxgi: impl FnOnce() -> Result<Vec<u8>>,
+        before_capture: impl Fn() -> bool,
+        after_capture: impl Fn() -> bool,
+        mut validate: impl FnMut(Vec<u8>) -> Option<T>,
+    ) -> Result<(T, bool)> {
+        if !before_capture() {
+            return Err(NO_GAME);
+        }
+        if let Ok(pixels) = gdi() {
+            if after_capture() {
+                if let Some(frame) = validate(pixels) {
+                    return Ok((frame, false));
+                }
+            }
+        }
+        if !before_capture() {
+            return Err(NO_GAME);
+        }
+        let pixels = dxgi()?;
+        if !after_capture() {
+            return Err(NO_GAME);
+        }
+        validate(pixels)
+            .map(|frame| (frame, true))
+            .ok_or("capture-tab-board")
+    }
+
+    #[test]
+    fn semantic_fallback_retries_errors_and_lit_non_boards_only_while_current() {
+        for gdi in [Err("gdi"), Ok(vec![255])] {
+            assert_eq!(
+                tab_sources(
+                    || gdi,
+                    || Ok(vec![1]),
+                    || true,
+                    || true,
+                    |p| (p == [1]).then_some(1)
+                ),
+                Ok((1, true))
+            );
+        }
+        assert!(tab_sources(
+            || Ok(vec![0]),
+            || Ok(vec![0]),
+            || true,
+            || true,
+            |_| None::<()>
+        )
+        .is_err());
+        assert!(tab_sources(|| panic!(), || panic!(), || false, || true, |_| Some(())).is_err());
+        assert_eq!(
+            tab_sources(|| Ok(vec![1]), || panic!(), || true, || true, |_| Some(())),
+            Ok(((), false))
+        );
+        // Releasing Tab mid-DXGI capture keeps a valid foreground frame as long as session holds.
+        let tab_held = std::cell::Cell::new(true);
+        assert_eq!(
+            tab_sources(
+                || Err("gdi"),
+                || {
+                    tab_held.set(false);
+                    Ok(vec![1])
+                },
+                || tab_held.get(),
+                || true,
+                |p| (p == [1]).then_some(1)
+            ),
+            Ok((1, true))
+        );
+    }
+
+    fn capture_viewport_compositor(hwnd: HWND, v: ClientViewport) -> Result<Vec<u8>> {
         let gdi = unsafe {
             let screen = GetDC(null_mut());
             if screen.is_null() {
@@ -1023,16 +1112,7 @@ pub(crate) mod fullscreen {
             std::slice::from_raw_parts(bits.cast::<u8>(), (v.width * v.height * 4) as usize)
                 .to_vec()
         };
-        if bgra_has_lit_pixel(&gdi, v.width, v.height) {
-            return Ok((v, gdi));
-        }
-        // Exclusive Fullscreen DX11 can return an all-black buffer via GDI; fall back to DXGI.
-        let dxgi = fuze_capture::snapshot_viewport(v.left, v.top, v.width, v.height)
-            .map_err(|_| "capture-tab-dxgi")?;
-        if unsafe { GetForegroundWindow() != hwnd } {
-            return Err(NO_GAME);
-        }
-        Ok((v, dxgi))
+        Ok(gdi)
     }
 }
 struct Writer {

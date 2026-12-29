@@ -7,7 +7,7 @@
 use super::*;
 use fuze_data::enemy_threats::{EnemyThreatAlert, ThreatConfidence, ThreatKind};
 use fuze_lcu::transport::Team;
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 const CROWN_W: f32 = 382.0;
 const CROWN_PAD_X: f32 = 8.0;
@@ -56,6 +56,83 @@ fn pt(x: f32, y: f32) -> windows_numerics::Vector2 {
 struct ActiveAlert {
     alert: EnemyThreatAlert,
     shown_at: Instant,
+}
+
+const MAX_PENDING: usize = 18;
+const PENDING_LIFE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct AlertQueue {
+    // Controller snapshots are cumulative. Intake is separate from successful display.
+    received: usize,
+    seen_keys: HashSet<String>,
+    pending: Vec<(EnemyThreatAlert, Instant)>,
+    active: Vec<ActiveAlert>,
+    expired: u32,
+}
+impl AlertQueue {
+    fn enqueue(&mut self, alerts: &[EnemyThreatAlert], now: Instant) {
+        if alerts.len() < self.received {
+            self.received = 0;
+        }
+        for alert in &alerts[self.received..] {
+            if !self.seen_keys.contains(&alert.key)
+                && !self.pending.iter().any(|(p, _)| p.key == alert.key)
+            {
+                self.pending.push((alert.clone(), now));
+            }
+        }
+        self.received = alerts.len();
+        self.pending.sort_by(|(a, _), (b, _)| {
+            (a.confidence == ThreatConfidence::SuspectedGroup)
+                .cmp(&(b.confidence == ThreatConfidence::SuspectedGroup))
+                .then_with(|| b.delta_points.total_cmp(&a.delta_points))
+                .then_with(|| b.win_rate.total_cmp(&a.win_rate))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        self.expired += self.pending.len().saturating_sub(MAX_PENDING) as u32;
+        self.pending.truncate(MAX_PENDING);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        let before = self.pending.len();
+        self.pending
+            .retain(|(_, at)| now.duration_since(*at) < PENDING_LIFE);
+        self.expired += (before - self.pending.len()) as u32;
+        self.active
+            .retain(|a| now.duration_since(a.shown_at).as_secs_f32() * 1000.0 < BANNER_LIFE_MS);
+    }
+    fn frame(&self, now: Instant) -> Vec<(EnemyThreatAlert, f32)> {
+        self.active
+            .iter()
+            .map(|a| {
+                (
+                    a.alert.clone(),
+                    now.duration_since(a.shown_at).as_secs_f32() * 1000.0,
+                )
+            })
+            .chain(self.pending.iter().map(|(alert, _)| (alert.clone(), 0.0)))
+            .take(CROWN_MAX_VISIBLE)
+            .collect()
+    }
+    fn presented(&mut self, now: Instant) {
+        let n = (CROWN_MAX_VISIBLE - self.active.len()).min(self.pending.len());
+        for (alert, _) in self.pending.drain(..n) {
+            self.seen_keys.insert(alert.key.clone());
+            self.active.push(ActiveAlert {
+                alert,
+                shown_at: now,
+            });
+        }
+    }
+}
+
+fn physical_pixels() -> Result<ThreadDpi> {
+    let old = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if old.0.is_null() {
+        return Err(windows::core::Error::from_win32());
+    }
+    Ok(ThreadDpi(old))
 }
 
 struct CrownFormats {
@@ -689,12 +766,15 @@ pub struct ThreatBannerOverlay {
     layered: Option<BannerLayered>,
     visible: bool,
     local_team: Option<Team>,
-    seen_keys: HashSet<String>,
-    active: Vec<ActiveAlert>,
+    game_hwnd: Option<isize>,
+    game: Option<u64>,
+    queue: AlertQueue,
+    display_errors: u32,
 }
 
 impl ThreatBannerOverlay {
     pub fn new(offline: bool) -> Result<Self> {
+        let _dpi = physical_pixels()?;
         let _com = Com::new()?;
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
@@ -748,20 +828,35 @@ impl ThreatBannerOverlay {
             layered: None,
             visible: false,
             local_team: None,
-            seen_keys: HashSet::new(),
-            active: Vec::new(),
+            game_hwnd: None,
+            game: None,
+            queue: Default::default(),
+            display_errors: 0,
         })
     }
 
     pub fn is_active(&self) -> bool {
-        !self.active.is_empty()
+        !self.queue.active.is_empty() || !self.queue.pending.is_empty()
     }
 
     pub fn clear(&mut self) {
-        self.seen_keys.clear();
-        self.active.clear();
-        self.local_team = None;
+        self.queue.pending.clear();
+        self.queue.active.clear();
+        self.queue.received = 0;
+        self.game_hwnd = None;
         self.hide();
+    }
+
+    pub fn diagnostics(
+        &self,
+        game: Option<u64>,
+        d: &mut fuze_worker_host::enemy_tab_scanner::Diagnostics,
+    ) {
+        if self.game == game {
+            d.shown = self.queue.seen_keys.len() as u32;
+            d.expired = self.queue.expired;
+            d.display_errors = self.display_errors;
+        }
     }
 
     pub fn sync(
@@ -769,62 +864,49 @@ impl ThreatBannerOverlay {
         alerts: &[EnemyThreatAlert],
         local_team: Option<Team>,
         allow_show: bool,
+        game_hwnd: Option<isize>,
+        game: Option<u64>,
     ) {
-        self.local_team = local_team;
-        if alerts.is_empty() {
-            if !self.seen_keys.is_empty() || !self.active.is_empty() {
-                self.seen_keys.clear();
-                self.active.clear();
-                self.hide();
-            }
+        if self.game != game {
+            self.clear();
+            self.queue = Default::default();
+            self.display_errors = 0;
+            self.game = game;
+        }
+        if !allow_show || alerts.is_empty() {
+            self.clear();
             return;
         }
-        let now = Instant::now();
-        for alert in alerts {
-            if self.seen_keys.insert(alert.key.clone()) && allow_show {
-                self.active.push(ActiveAlert {
-                    alert: alert.clone(),
-                    shown_at: now,
-                });
-                if self.active.len() > CROWN_MAX_VISIBLE {
-                    self.active.remove(0);
-                }
-            }
-        }
-        if !allow_show {
-            self.active.clear();
-            self.hide();
-        } else {
-            self.tick();
-        }
+        self.local_team = local_team;
+        self.game_hwnd = game_hwnd;
+        self.queue.enqueue(alerts, Instant::now());
+        self.tick();
     }
 
     pub fn tick(&mut self) {
-        if self.active.is_empty() {
-            if self.visible {
-                self.hide();
-            }
-            return;
-        }
         let now = Instant::now();
-        self.active
-            .retain(|t| now.duration_since(t.shown_at).as_secs_f32() * 1000.0 < BANNER_LIFE_MS);
-        if self.active.is_empty() {
+        self.queue.expire(now);
+        if !self.is_active() {
             self.hide();
             return;
         }
+        if self.present(now).is_err() {
+            self.display_errors += 1;
+            self.layered = None;
+            self.hide();
+        }
+    }
+
+    fn present(&mut self, now: Instant) -> Result<()> {
+        let _dpi = physical_pixels()?;
         unsafe {
-            let (rect_area, fg_ok) = match active_game_viewport() {
-                Some((r, ok)) => (r, ok),
-                None => {
-                    self.hide();
-                    return;
-                }
-            };
-            if !fg_ok {
+            let Some((rect_area, true)) = self
+                .game_hwnd
+                .and_then(|hwnd| game_viewport(HWND(hwnd as *mut _)))
+            else {
                 self.hide();
-                return;
-            }
+                return Ok(());
+            };
             let (px, py, pw, ph) = docked_window_rect(rect_area, self.local_team);
 
             let need_new = self
@@ -832,36 +914,19 @@ impl ThreatBannerOverlay {
                 .as_ref()
                 .is_none_or(|b| b.width != pw || b.height != ph);
             if need_new {
-                self.layered = BannerLayered::new(&self.factory, pw, ph).ok();
+                self.layered = Some(BannerLayered::new(&self.factory, pw, ph)?);
             }
-            let Some(buf) = self.layered.as_mut() else {
-                return;
-            };
+            let buf = self.layered.as_mut().expect("initialized banner surface");
             let rc = RECT {
                 left: 0,
                 top: 0,
                 right: pw as i32,
                 bottom: ph as i32,
             };
-            if buf.dc_target.BindDC(buf.dib.mem_dc, &rc).is_err() {
-                return;
-            }
-            let Ok(target): Result<ID2D1RenderTarget> = buf.dc_target.cast() else {
-                return;
-            };
-            let items: Vec<_> = self
-                .active
-                .iter()
-                .map(|t| {
-                    (
-                        t.alert.clone(),
-                        now.duration_since(t.shown_at).as_secs_f32() * 1000.0,
-                    )
-                })
-                .collect();
-            if paint_crown(&self.factory, &target, &buf.brush, &self.formats, &items).is_err() {
-                return;
-            }
+            buf.dc_target.BindDC(buf.dib.mem_dc, &rc)?;
+            let target: ID2D1RenderTarget = buf.dc_target.cast()?;
+            let items = self.queue.frame(now);
+            paint_crown(&self.factory, &target, &buf.brush, &self.formats, &items)?;
             let dst_pt = POINT { x: px, y: py };
             let src_pt = POINT { x: 0, y: 0 };
             let size = SIZE {
@@ -874,7 +939,7 @@ impl ThreatBannerOverlay {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            UpdateLayeredWindow(
                 self.hwnd,
                 None,
                 Some(&dst_pt),
@@ -884,29 +949,19 @@ impl ThreatBannerOverlay {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
-            if !self.visible {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                self.visible = true;
-            } else {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+            )?;
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )?;
+            self.visible = true;
+            self.queue.presented(Instant::now());
+            Ok(())
         }
     }
 
@@ -1060,6 +1115,45 @@ impl Drop for ThreatBannerOverlay {
 mod tests {
     use super::*;
 
+    #[test]
+    fn queue_waits_for_presentation_prioritizes_and_drains_overflow() {
+        let now = Instant::now();
+        let mut q = AlertQueue::default();
+        let alerts: Vec<_> = (0..5)
+            .map(|n| EnemyThreatAlert {
+                key: n.to_string(),
+                champion_id: 1,
+                champion_name: String::new(),
+                kind: ThreatKind::Single,
+                confidence: ThreatConfidence::Confirmed,
+                rarity: 1,
+                augment_ids: vec![n],
+                augment_label: String::new(),
+                win_rate: 0.6,
+                delta_points: n as f64,
+                samples: 500,
+                headline: String::new(),
+                detail: String::new(),
+            })
+            .collect();
+        q.enqueue(&alerts, now);
+        q.enqueue(&alerts, now);
+        let later = now + Duration::from_secs(6);
+        q.expire(later);
+        assert_eq!(q.pending.len(), 5);
+        assert!(q.seen_keys.is_empty());
+        assert_eq!(q.frame(later)[0].0.key, "4");
+        q.presented(later);
+        assert_eq!(q.seen_keys.len(), 3);
+        assert_eq!(q.active[0].shown_at, later);
+        q.expire(later + Duration::from_secs(5));
+        assert_eq!(q.frame(later + Duration::from_secs(5)).len(), 2);
+        q.expire(now + PENDING_LIFE);
+        q.enqueue(&alerts, now + PENDING_LIFE);
+        assert_eq!(q.expired, 2);
+        assert!(q.pending.is_empty());
+        assert_eq!(q.seen_keys.len(), 3);
+    }
     #[test]
     fn crown_anim_emerges_from_rail_holds_and_retracts() {
         let (a0, dy0, rem0) = crown_anim(0.0);

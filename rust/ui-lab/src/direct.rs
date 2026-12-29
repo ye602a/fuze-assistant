@@ -2376,7 +2376,10 @@ unsafe fn repaint_ptr(pointer: *mut Native, hwnd: HWND) {
 }
 /// Inspect the live League of Legends game window's physical client rect and foreground eligibility.
 unsafe fn active_game_viewport() -> Option<(RECT, bool)> {
-    let game_hwnd = FindWindowW(w!("RiotWindowClass"), None).ok()?;
+    game_viewport(FindWindowW(w!("RiotWindowClass"), None).ok()?)
+}
+
+unsafe fn game_viewport(game_hwnd: HWND) -> Option<(RECT, bool)> {
     if game_hwnd.0.is_null() || !IsWindow(Some(game_hwnd)).as_bool() {
         return None;
     }
