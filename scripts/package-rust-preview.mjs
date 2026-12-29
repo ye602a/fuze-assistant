@@ -94,6 +94,12 @@ if(child.status!==0||!result?.bundle_ready||result.game_access!==false||!result.
 if(frontend==='slint') {
  const launchCheck=spawnSync(path.join(dir,'FUZE.exe'),['--check-launch',dir],{cwd:path.dirname(dir),env:process.env,windowsHide:true,timeout:30000,encoding:'utf8',maxBuffer:65536})
  if(launchCheck.status!==0)throw new Error('Relocated launch preflight failed: '+(launchCheck.stderr||launchCheck.stdout||'').trim())
+ const required=Boolean(process.env.FUZE_VISION_BUNDLE_DIR?.trim()) || process.env.FUZE_BUNDLE_VISION==='1'
+ const check=spawnSync(path.join(dir,'FUZE.exe'),['--check-enemy-threats',...(required?['--required']:[])],{cwd:path.dirname(dir),env:process.env,windowsHide:true,timeout:60000,encoding:'utf8',maxBuffer:65536})
+ let threats;try{threats=JSON.parse(check.stdout?.trim())}catch{}
+ const ready=threats?.ready===true && ['heroes','singles','combos'].every(k=>Number.isSafeInteger(threats[k]) && threats[k]>0)
+ if(check.status!==0 || threats?.game_access!==false || !(ready || (!required && threats.skipped===true)))throw new Error('Relocated enemy threat check failed')
+ result.enemy_threats=threats
  const smoke=spawnSync(path.join(dir,'FUZE.exe'),['--desktop-smoke',path.join(dir,'preview.json')],{cwd:path.dirname(dir),env:process.env,windowsHide:true,timeout:60000,encoding:'utf8',maxBuffer:65536})
  if(smoke.status!==0)throw new Error('Relocated Slint smoke failed')
 }

@@ -536,6 +536,7 @@ pub fn attach_recovered(
             let engine_busy = service.busy();
             let history_busy = service.history_busy();
             let mut next = service.snapshot();
+            popup.borrow().threat_diagnostics(&mut next);
             // Last completed UI delivery, sampled by diagnostics.
             next.combo_diagnostics = if next.mode == 1
                 && matches!(

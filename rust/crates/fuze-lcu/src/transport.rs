@@ -3,7 +3,6 @@
 use super::{basic, parse_phase, status, wipe, Credentials, Endpoint, Error, Result};
 use fuze_runtime::session::Phase;
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::HashSet,
     ffi::c_void,
@@ -470,6 +469,8 @@ pub enum Team {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EnemyPlayer {
+    pub row: usize,
+    pub localized: Option<String>,
     pub champion: String,
     pub level: u8,
 }
@@ -508,61 +509,63 @@ fn parse_active_dead(active: &[u8], players: &[u8]) -> Option<bool> {
 }
 
 fn parse_live_details(active: &[u8], players: &[u8]) -> LiveState {
-    #[derive(serde::Deserialize)]
-    struct Active<'a> {
-        #[serde(rename = "riotId", default, borrow)]
-        id: Cow<'a, str>,
-        #[serde(rename = "riotIdGameName", default, borrow)]
-        game_name: Cow<'a, str>,
-        #[serde(rename = "summonerName", default, borrow)]
-        name: Cow<'a, str>,
+    use serde_json::Value;
+    fn field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+        v.get(key)?.as_str().filter(|s| !s.is_empty())
     }
-    #[derive(serde::Deserialize)]
-    struct Player<'a> {
-        #[serde(rename = "riotId", default, borrow)]
-        id: Cow<'a, str>,
-        #[serde(rename = "riotIdGameName", default, borrow)]
-        game_name: Cow<'a, str>,
-        #[serde(rename = "summonerName", default, borrow)]
-        name: Cow<'a, str>,
-        #[serde(default)]
-        level: serde_json::Value,
-        #[serde(rename = "isDead")]
-        dead: Option<bool>,
-        #[serde(default, borrow)]
-        team: &'a str,
-        #[serde(rename = "rawChampionName", borrow)]
-        raw_champion: Option<Cow<'a, str>>,
-        #[serde(rename = "championName", borrow)]
-        champion: Option<Cow<'a, str>>,
+    fn local_player<'a>(active: &Value, players: &'a [Value]) -> Option<&'a Value> {
+        for key in ["riotId", "summonerName", "riotIdGameName"] {
+            let Some(value) = field(active, key) else {
+                continue;
+            };
+            let mut matches = players.iter().filter(|p| field(p, key) == Some(value));
+            let Some(found) = matches.next() else {
+                continue;
+            };
+            if matches.next().is_some() {
+                return None;
+            }
+            // Only missing higher-priority fields permit fallback. A malformed
+            // or contradictory ID must never be overridden by a matching name.
+            for higher in ["riotId", "summonerName"] {
+                if higher == key {
+                    break;
+                }
+                if let Some(expected) = field(active, higher) {
+                    // Untagged legacy IDs cannot corroborate a different name.
+                    if higher == "riotId" && !expected.contains('#') && expected != value {
+                        return None;
+                    }
+                    if let Some(actual) = found.get(higher) {
+                        if !actual.is_null() && actual != "" && actual != expected {
+                            return None;
+                        }
+                    }
+                }
+            }
+            return Some(found);
+        }
+        None
     }
     let parsed = || {
         if active.len() > 256 * 1024 || players.len() > 256 * 1024 {
             return None;
         }
-        let a: Active = serde_json::from_slice(active).ok()?;
-        if a.id.is_empty() && a.name.is_empty() && a.game_name.is_empty() {
+        let a: Value = serde_json::from_slice(active).ok()?;
+        if a.get("riotId")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
             return None;
         }
-        let players: Vec<Player> = serde_json::from_slice(players).ok()?;
+        let players: Vec<Value> = serde_json::from_slice(players).ok()?;
         if players.len() > 64 {
             return None;
         }
-        let unique_match = |pred: &dyn Fn(&Player) -> bool| -> Option<&Player> {
-            let mut it = players.iter().filter(|p| pred(p));
-            let first = it.next()?;
-            it.next().is_none().then_some(first)
-        };
-        let local = if !a.id.is_empty() {
-            unique_match(&|p| p.id == a.id)
-        } else if !a.name.is_empty() {
-            unique_match(&|p| p.name == a.name)
-        } else {
-            unique_match(&|p| p.game_name == a.game_name)
-        }?;
+        let local = local_player(&a, &players)?;
+        let local_team = field(local, "team").unwrap_or_default();
         let mut state = LiveState {
-            dead: local.dead,
-            local_team: match local.team {
+            dead: local["isDead"].as_bool(),
+            local_team: match local_team {
                 "ORDER" => Some(Team::Order),
                 "CHAOS" => Some(Team::Chaos),
                 _ => None,
@@ -571,24 +574,30 @@ fn parse_live_details(active: &[u8], players: &[u8]) -> LiveState {
         };
         if state.local_team.is_some() {
             let mut seen = HashSet::new();
-            for enemy in players
+            let opposing = if local_team == "ORDER" {
+                "CHAOS"
+            } else {
+                "ORDER"
+            };
+            for (row, enemy) in players
                 .iter()
-                .filter(|p| !p.team.is_empty() && p.team != local.team)
+                .filter(|p| field(p, "team") == Some(opposing))
+                .enumerate()
             {
-                let Some(name) = enemy
-                    .raw_champion
-                    .as_deref()
+                let localized = field(enemy, "championName").and_then(clean_champion_name);
+                let Some(name) = field(enemy, "rawChampionName")
                     .and_then(clean_champion_name)
-                    .or_else(|| enemy.champion.as_deref().and_then(clean_champion_name))
+                    .or_else(|| localized.clone())
                 else {
                     continue;
                 };
                 if seen.insert(name.to_lowercase()) {
                     state.enemies.push(name.clone());
                     state.enemy_players.push(EnemyPlayer {
+                        row,
+                        localized,
                         champion: name,
-                        level: enemy
-                            .level
+                        level: enemy["level"]
                             .as_u64()
                             .filter(|n| (1..=30).contains(n))
                             .unwrap_or(0) as u8,
@@ -853,6 +862,24 @@ mod level_tests {
         );
         assert_eq!(state.enemies, ["Soraka"]);
         assert!(!format!("{state:?}").contains("secret"));
+    }
+    #[test]
+    fn missing_id_allows_unique_fallback_without_compacting_bad_rows() {
+        let a = br##"{"riotId":"me#001","summonerName":"me"}"##;
+        let p = br#"[{"summonerName":"me","team":"ORDER"},{"team":"CHAOS","championName":4},{"team":"CHAOS","rawChampionName":"Alt","championName":"Hero","isDead":"bad"}]"#;
+        let state = parse_live_details(a, p);
+        assert_eq!(state.local_team, Some(Team::Order));
+        let enemy = &state.enemy_players[0];
+        assert_eq!(
+            (
+                enemy.row,
+                enemy.champion.as_str(),
+                enemy.localized.as_deref()
+            ),
+            (1, "Alt", Some("Hero"))
+        );
+        let conflict = br#"[{"riotId":"different","summonerName":"me","team":"ORDER"}]"#;
+        assert_eq!(parse_live_details(a, conflict), LiveState::default());
     }
     #[test]
     fn fallback_is_unique_exact_and_never_overrides_riot_id() {

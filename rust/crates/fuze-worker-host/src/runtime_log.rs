@@ -205,6 +205,8 @@ codes!(Gate {
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threats: Option<crate::enemy_tab_scanner::Diagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picks: Option<crate::augment_picks::Diagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combos: Option<crate::augment_combos::Diagnostics>,
@@ -355,6 +357,8 @@ impl Snapshot {
             })
             .unwrap_or(Gate::Unknown);
         Self {
+            threats: (s.pipeline.threat_diagnostics != Default::default())
+                .then_some(s.pipeline.threat_diagnostics),
             process_cpu_percent: s
                 .resources
                 .cpu
@@ -435,6 +439,8 @@ impl Snapshot {
             other.capture_fallback,
         ) && self.picks == other.picks
             && self.combos == other.combos
+            && self.threats.and_then(|t| t.last_failure)
+                == other.threats.and_then(|t| t.last_failure)
             && self.level == other.level
             && (
                 self.stream,
@@ -895,6 +901,30 @@ mod tests {
             state: Snapshot::from_status(&status),
             dropped: 0,
         }
+    }
+    #[test]
+    fn threat_metrics_exclude_window_identity_and_reject_free_text() {
+        let mut status = Status::default();
+        status.pipeline.threat_hwnd = Some(987654);
+        status.pipeline.threat_game = Some(654321);
+        let before = Snapshot::from_status(&status);
+        let old = serde_json::to_value(&before).unwrap();
+        assert!(old.get("threats").is_none());
+        assert_eq!(serde_json::from_value::<Snapshot>(old).unwrap(), before);
+        status.pipeline.threat_diagnostics.jobs = 2;
+        status.pipeline.threat_diagnostics.last_failure =
+            Some(crate::enemy_tab_scanner::Failure::Scoreboard);
+        let after = Snapshot::from_status(&status);
+        assert!(!before.same_state(&after));
+        let mut json = serde_json::to_value(&after).unwrap();
+        assert_eq!(json["threats"]["last_failure"], "scoreboard");
+        assert!(!json.to_string().contains("987654") && !json.to_string().contains("654321"));
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(json.clone()).unwrap(),
+            after
+        );
+        json["threats"]["last_failure"] = serde_json::json!("private-string");
+        assert!(serde_json::from_value::<Snapshot>(json).is_err());
     }
     #[test]
     fn worker_causes_are_allowlisted_and_old_reports_still_load() {

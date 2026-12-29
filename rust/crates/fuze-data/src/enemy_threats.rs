@@ -94,6 +94,7 @@ struct Hero {
 #[derive(Default)]
 pub struct EnemyThreatCatalog {
     augments: HashMap<u32, Augment>,
+    disabled: HashSet<u32>,
     champions: HashMap<String, u32>,
     heroes: HashMap<u32, Hero>,
 }
@@ -112,8 +113,12 @@ impl EnemyThreatCatalog {
         let Some(resources) = data.document("augments.json") else {
             return result;
         };
-        for row in rows(&resources["data"]).filter(|r| r["enabled"] != false) {
+        for row in rows(&resources["data"]) {
             let Some(id) = id(row) else { continue };
+            if row["enabled"] == false {
+                result.disabled.insert(id);
+                continue;
+            }
             let Some(rarity) = row["rarity"].as_u64().and_then(|n| u8::try_from(n).ok()) else {
                 continue;
             };
@@ -211,6 +216,15 @@ impl EnemyThreatCatalog {
         result
     }
 
+    /// Heroes with a baseline, eligible singles, eligible combinations.
+    pub fn coverage(&self) -> (usize, usize, usize) {
+        (
+            self.heroes.len(),
+            self.heroes.values().map(|h| h.top.len()).sum(),
+            self.heroes.values().map(|h| h.combos.len()).sum(),
+        )
+    }
+
     pub fn champion_id(&self, name: &str) -> Option<u32> {
         self.champions.get(&name.trim().to_lowercase()).copied()
     }
@@ -219,6 +233,13 @@ impl EnemyThreatCatalog {
         let Some(hero) = self.heroes.get(&champion_id) else {
             return vec![];
         };
+        // An absent gallery member is not evidence against that member.
+        if ids
+            .iter()
+            .any(|id| !self.augments.contains_key(id) && !self.disabled.contains(id))
+        {
+            return vec![];
+        }
         let mut filtered: Vec<_> = ids
             .iter()
             .copied()
@@ -233,6 +254,10 @@ impl EnemyThreatCatalog {
         filtered.sort_unstable();
         filtered.dedup();
         filtered
+    }
+
+    pub fn has_candidate(&self, champion_id: u32, ids: &[u32], rarity: Option<u8>) -> bool {
+        !self.candidates(champion_id, ids, rarity).is_empty()
     }
 
     /// Unique artwork/rarity matches count for combos even without a single-card alert.
@@ -458,6 +483,8 @@ mod tests {
             assert!(c.evaluate_slot(1, &ids, None).is_none());
         }
         assert_eq!(c.confirmed_id(1, &[1, 2], Some(1)), None);
+        assert_eq!(c.confirmed_id(1, &[1, 999], Some(1)), None);
+        assert_eq!(c.coverage(), (1, 1, 0));
         assert_eq!(c.confirmed_id(1, &[1, 7, 8], Some(1)), Some(1));
         assert!(c.evaluate_slot(1, &[1], Some(2)).is_none());
         assert_eq!(
