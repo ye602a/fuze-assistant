@@ -74,13 +74,28 @@ impl Credentials {
             secret: secret.as_bytes().to_vec(),
         })
     }
+    pub(crate) fn rebind_pid(mut self, pid: u32) -> Result<Self> {
+        if pid == 0 {
+            return Err(Error::AuthInput);
+        }
+        self.pid = pid;
+        Ok(self)
+    }
     /// Inputs must come from the process-first discovery adapter, not a renderer or remote config.
     pub fn from_process_args(pid: u32, image_name: &str, args: &[String]) -> Result<Self> {
+        Self::from_process_args_with_app_pid(pid, image_name, args).map(|(c, _)| c)
+    }
+    pub(crate) fn from_process_args_with_app_pid(
+        pid: u32,
+        image_name: &str,
+        args: &[String],
+    ) -> Result<(Self, Option<u32>)> {
         if !image_name.eq_ignore_ascii_case("LeagueClientUx.exe") || args.len() > 256 {
             return Err(Error::AuthInput);
         }
         let mut port = None;
         let mut secret = None;
+        let mut app_pid = None;
         for arg in args {
             if arg.len() > 32768 {
                 return Err(Error::AuthInput);
@@ -97,12 +112,23 @@ impl Credentials {
                 }
                 secret = Some(value);
             }
+            if let Some(value) = arg.strip_prefix("--app-pid=") {
+                if app_pid.is_some() {
+                    return Err(Error::AuthInput);
+                }
+                let parsed = value.parse::<u32>().map_err(|_| Error::AuthInput)?;
+                if parsed == 0 {
+                    return Err(Error::AuthInput);
+                }
+                app_pid = Some(parsed);
+            }
         }
-        Self::new(
+        let credentials = Self::new(
             pid,
             port.ok_or(Error::AuthInput)?,
             secret.ok_or(Error::AuthInput)?,
-        )
+        )?;
+        Ok((credentials, app_pid))
     }
     /// Advanced fallback only. Caller must verify this PID is the currently observed client.
     pub fn from_lockfile(text: &str, observed_pid: u32) -> Result<Self> {
@@ -252,6 +278,27 @@ mod tests {
         let mut duplicate = args;
         duplicate.push("--app-port=9999".into());
         assert!(Credentials::from_process_args(12, "LeagueClientUx.exe", &duplicate).is_err());
+        let with_host = vec![
+            "--app-port=12345".into(),
+            "--remoting-auth-token=fixture".into(),
+            "--app-pid=99".into(),
+        ];
+        let (c, app_pid) =
+            Credentials::from_process_args_with_app_pid(12, "LeagueClientUx.exe", &with_host)
+                .unwrap();
+        assert_eq!(app_pid, Some(99));
+        let rebound = c.rebind_pid(99).unwrap();
+        assert!(rebound.belongs_to(99));
+        assert!(!rebound.belongs_to(12));
+        assert!(rebound.rebind_pid(0).is_err());
+        let mut dup_app_pid = with_host;
+        dup_app_pid.push("--app-pid=100".into());
+        assert!(Credentials::from_process_args_with_app_pid(
+            12,
+            "LeagueClientUx.exe",
+            &dup_app_pid
+        )
+        .is_err());
         assert_eq!(basic(b"test"), b"cmlvdDp0ZXN0");
     }
     #[test]

@@ -22,7 +22,11 @@ impl Drop for Args {
         }
     }
 }
+#[cfg(test)]
 pub(crate) fn parse(pid: u32, text: &str) -> Result<Credentials> {
+    parse_with_app_pid(pid, text).map(|(c, _)| c)
+}
+pub(crate) fn parse_with_app_pid(pid: u32, text: &str) -> Result<(Credentials, Option<u32>)> {
     if text.len() > 32768 {
         return Err(Error::AuthInput);
     }
@@ -61,10 +65,10 @@ pub(crate) fn parse(pid: u32, text: &str) -> Result<Credentials> {
     if count > 256 {
         return Err(Error::AuthInput);
     }
-    Credentials::from_process_args(pid, "LeagueClientUx.exe", &args.0)
+    Credentials::from_process_args_with_app_pid(pid, "LeagueClientUx.exe", &args.0)
 }
-pub fn credentials(pid: u32) -> Result<Credentials> {
-    let run = || -> windows::core::Result<Result<Credentials>> {
+pub(crate) fn credentials_with_app_pid(pid: u32) -> Result<(Credentials, Option<u32>)> {
+    let run = || -> windows::core::Result<Result<(Credentials, Option<u32>)>> {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
             let _apartment = Apartment;
@@ -108,7 +112,7 @@ pub fn credentials(pid: u32) -> Result<Credentials> {
             let parsed = if value.Anonymous.Anonymous.vt == VT_BSTR {
                 let bstr = &value.Anonymous.Anonymous.Anonymous.bstrVal;
                 let mut text = bstr.to_string();
-                let parsed = parse(pid, &text);
+                let parsed = parse_with_app_pid(pid, &text);
                 crate::wipe(text.as_bytes_mut());
                 for i in 0..bstr.len() {
                     std::ptr::write_volatile(bstr.as_ptr().add(i) as *mut u16, 0);

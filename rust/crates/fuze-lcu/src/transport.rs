@@ -259,6 +259,15 @@ impl ReadOnlyClient {
         result
     }
     pub fn context(&self, current_pid: u32) -> Result<crate::context::Context> {
+        match self.context_once(current_pid) {
+            // Two sequential reads (/gameflow-phase then /session) can race a phase
+            // transition (e.g. ChampSelect -> GameStart -> InProgress). Retry once
+            // immediately instead of dropping the session and flashing LCU-PHASE.
+            Err(Error::InvalidPhase) => self.context_once(current_pid),
+            other => other,
+        }
+    }
+    fn context_once(&self, current_pid: u32) -> Result<crate::context::Context> {
         let phase = self.phase(current_pid)?;
         if !matches!(
             phase,

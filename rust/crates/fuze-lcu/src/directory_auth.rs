@@ -31,6 +31,7 @@ pub(crate) struct Observation {
 }
 pub(crate) struct Found {
     pub observation: Observation,
+    pub ux_pid: Option<u32>,
     pub credentials: Credentials,
     pub root: PathBuf,
 }
@@ -38,6 +39,21 @@ struct Secret(Vec<u8>);
 impl Drop for Secret {
     fn drop(&mut self) {
         crate::wipe(&mut self.0);
+    }
+}
+
+fn select_host_client<'a>(
+    app_pid: Option<u32>,
+    matches: &[&'a Observation],
+) -> Option<&'a Observation> {
+    let mut clients = matches.iter().copied().filter(|p| p.kind == Kind::Client);
+    let client = clients.next()?;
+    if clients.next().is_some() {
+        return None;
+    }
+    match app_pid {
+        Some(pid) => (client.pid == pid).then_some(client),
+        None => Some(client),
     }
 }
 
@@ -96,6 +112,7 @@ pub(crate) fn discover(root: &Path, observed: &[Observation]) -> Result<Option<F
             if let Ok(credentials) = Credentials::from_lockfile(text, p.pid) {
                 return Ok(Some(Found {
                     observation: (*p).clone(),
+                    ux_pid: None,
                     credentials,
                     root: p.root.clone().unwrap_or_else(|| roots[0].clone()),
                 }));
@@ -103,12 +120,46 @@ pub(crate) fn discover(root: &Path, observed: &[Observation]) -> Result<Option<F
         }
     }
     for p in matches.iter().filter(|p| p.kind == Kind::Ux) {
-        if let Ok(credentials) = crate::client_log::credentials(root, p.pid, p.started) {
-            return Ok(Some(Found {
-                observation: (*p).clone(),
-                credentials,
-                root: p.root.clone().unwrap_or_else(|| roots[0].clone()),
-            }));
+        if let Ok((credentials, app_pid)) =
+            crate::client_log::credentials_with_app_pid(root, p.pid, p.started)
+        {
+            // LCU is served by LeagueClient.exe, not LeagueClientUx.exe. Bind to the
+            // host process when observed so "Close client during game" keeps LCU alive.
+            if let Some(host) = select_host_client(app_pid, &matches) {
+                if let Ok(rebound) = credentials.rebind_pid(host.pid) {
+                    return Ok(Some(Found {
+                        observation: host.clone(),
+                        ux_pid: Some(p.pid),
+                        credentials: rebound,
+                        root: host
+                            .root
+                            .clone()
+                            .or_else(|| p.root.clone())
+                            .unwrap_or_else(|| roots[0].clone()),
+                    }));
+                }
+            } else {
+                return Ok(Some(Found {
+                    observation: (*p).clone(),
+                    ux_pid: Some(p.pid),
+                    credentials,
+                    root: p.root.clone().unwrap_or_else(|| roots[0].clone()),
+                }));
+            }
+        }
+    }
+    if !matches.iter().any(|p| p.kind == Kind::Ux) {
+        for p in matches.iter().filter(|p| p.kind == Kind::Client) {
+            if let Ok(credentials) =
+                crate::client_log::credentials_for_client(root, p.pid, p.started)
+            {
+                return Ok(Some(Found {
+                    observation: (*p).clone(),
+                    ux_pid: None,
+                    credentials,
+                    root: p.root.clone().unwrap_or_else(|| roots[0].clone()),
+                }));
+            }
         }
     }
     if matches.is_empty() {
@@ -190,8 +241,11 @@ mod tests {
     fn denied_metadata_and_no_lockfile_still_reads_tencent_startup_logs() {
         for log in [
             "LeagueClient/date_24_LeagueClientUx.log",
+            "LeagueClient/Logs/LeagueClient Logs/date_24_LeagueClientUx.log",
+            "LeagueClient/Logs/date_24_LeagueClientUx.log",
             "Logs/LeagueClient Logs/date_24_LeagueClientUx.log",
             "Logs/date_24_LeagueClientUx.log",
+            "Game/Logs/LeagueClient Logs/date_24_LeagueClientUx.log",
             "date_24_LeagueClientUx.log",
         ] {
             let f = Fixture::new();
@@ -202,7 +256,42 @@ mod tests {
             );
             let result = fallback(&f.0, &[process(Kind::Ux, 24)]).unwrap().unwrap();
             assert!(result.credentials.belongs_to(24));
+            assert_eq!(result.ux_pid, Some(24));
         }
+    }
+    #[test]
+    fn ux_log_binds_to_live_client_host_and_recovers_after_ux_closes_in_game() {
+        let f = Fixture::new();
+        f.write("LeagueClient/LeagueClient.exe", "");
+        f.write("LeagueClient/LeagueClientUx.exe", "");
+        f.write(
+            "Logs/LeagueClient Logs/date_24_LeagueClientUx.log",
+            "Command line arguments: --app-pid=12 --app-port=58124 --remoting-auth-token=fixture",
+        );
+        // When both LeagueClient.exe and LeagueClientUx.exe are alive without a lockfile,
+        // bind the connection to LeagueClient.exe (PID 12) while keeping ux_pid=24.
+        let mut ux = process(Kind::Ux, 24);
+        ux.parent = 12;
+        let bound = fallback(&f.0, &[process(Kind::Client, 12), ux])
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.observation.kind, Kind::Client);
+        assert_eq!(bound.observation.pid, 12);
+        assert_eq!(bound.ux_pid, Some(24));
+        assert!(bound.credentials.belongs_to(12));
+
+        // After "Close client during game" exits LeagueClientUx.exe, recover via
+        // LeagueClient.exe (PID 12) using the session UX log with matching --app-pid=12.
+        let recovered = fallback(&f.0, &[process(Kind::Client, 12)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.observation.kind, Kind::Client);
+        assert_eq!(recovered.observation.pid, 12);
+        assert_eq!(recovered.ux_pid, None);
+        assert!(recovered.credentials.belongs_to(12));
+
+        // A different client PID must NOT adopt PID 12's log.
+        assert!(fallback(&f.0, &[process(Kind::Client, 13)]).is_err());
     }
     #[test]
     fn child_directory_can_use_parent_lockfile() {

@@ -26,6 +26,7 @@ impl Drop for Secret {
 struct Candidate {
     process: Watch,
     pid: u32,
+    ux_pid: Option<u32>,
     credentials: Credentials,
     root: PathBuf,
 }
@@ -114,7 +115,13 @@ fn discover_sources() -> Result<Option<Candidate>> {
         Ok(Some(c)) => Ok(Some(c)),
         Err(Error::AmbiguousClient) => Err(Error::AmbiguousClient),
         previous => match discover_command() {
-            Ok(None) => previous,
+            Ok(Some(c)) => Ok(Some(c)),
+            Err(Error::AmbiguousClient) => Err(Error::AmbiguousClient),
+            Ok(None) => match discover_client_log() {
+                Ok(Some(c)) => Ok(Some(c)),
+                Err(Error::AmbiguousClient) => Err(Error::AmbiguousClient),
+                _ => previous,
+            },
             other => other,
         },
     }
@@ -134,6 +141,7 @@ fn discover(manual: Option<&std::path::Path>) -> Result<Option<Candidate>> {
         Ok(Some(Candidate {
             process,
             pid,
+            ux_pid: found.ux_pid,
             credentials: found.credentials,
             root: found.root,
         }))
@@ -175,6 +183,80 @@ fn process_image_path(process: HANDLE) -> Option<PathBuf> {
     }
 }
 
+fn same_directory(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
+fn lockfile_paths(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut paths = vec![root.join("lockfile")];
+    if root
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("LeagueClient"))
+    {
+        if let Some(parent) = root.parent() {
+            paths.push(parent.join("lockfile"));
+        }
+    }
+    paths
+}
+
+fn try_open_client_pid(pid: u32, expected_root: &std::path::Path) -> Option<(Watch, u32)> {
+    if pid == 0 {
+        return None;
+    }
+    let (watch, handle) = Watch::open_for_query(pid)?;
+    if !watch.alive() {
+        return None;
+    }
+    let image = process_image_path(handle)?;
+    if !image
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("LeagueClient.exe"))
+    {
+        return None;
+    }
+    let parent = image.parent()?;
+    same_directory(parent, expected_root).then_some((watch, pid))
+}
+
+/// Resolve the live `LeagueClient.exe` host that actually owns the LCU port so
+/// closing `LeagueClientUx.exe` ("Close client during game") does not drop LCU.
+fn open_client_host(
+    expected_root: &std::path::Path,
+    app_pid: Option<u32>,
+    ux_parent_pid: u32,
+) -> Result<Option<(Watch, u32)>> {
+    if let Some(pid) = app_pid {
+        return Ok(try_open_client_pid(pid, expected_root));
+    }
+    if let Some(host) = try_open_client_pid(ux_parent_pid, expected_root) {
+        return Ok(Some(host));
+    }
+    let Ok(rows) = crate::process_watch::observations(false) else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for row in rows
+        .into_iter()
+        .filter(|r| r.kind == crate::directory_auth::Kind::Client)
+    {
+        if let Some(host) = try_open_client_pid(row.pid, expected_root) {
+            if found.is_some() {
+                return Err(Error::AmbiguousClient);
+            }
+            found = Some(host);
+        }
+    }
+    Ok(found)
+}
+
 fn discover_command() -> Result<Option<Candidate>> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -198,15 +280,7 @@ fn discover_command() -> Result<Option<Candidate>> {
             if String::from_utf16_lossy(&row.szExeFile[..end])
                 .eq_ignore_ascii_case("LeagueClientUx.exe")
             {
-                let p = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    0,
-                    row.th32ProcessID,
-                );
-                if p.is_null() {
-                    denied = true;
-                } else {
-                    let process = Handle(p);
+                if let Some((watch, p)) = Watch::open_for_query(row.th32ProcessID) {
                     let image = process_image_path(p);
                     if image.is_none() {
                         denied = true;
@@ -224,19 +298,29 @@ fn discover_command() -> Result<Option<Candidate>> {
                         }
                         // Tencent may hide WMI command arguments and omit lockfile.
                         // Read only this live UX process's startup log as the last fallback.
-                        let credentials = crate::command_line::credentials(row.th32ProcessID)
-                            .or_else(|_| {
-                                crate::client_log::credentials(
-                                    &root,
-                                    row.th32ProcessID,
-                                    crate::process_watch::started(p),
-                                )
-                            });
+                        let credentials =
+                            crate::command_line::credentials_with_app_pid(row.th32ProcessID)
+                                .or_else(|_| {
+                                    crate::client_log::credentials_with_app_pid(
+                                        &root,
+                                        row.th32ProcessID,
+                                        crate::process_watch::started(p),
+                                    )
+                                });
                         match credentials {
-                            Ok(credentials) => {
+                            Ok((credentials, app_pid)) => {
+                                let (watch_process, watch_pid, credentials) =
+                                    match open_client_host(&root, app_pid, row.th32ParentProcessID)?
+                                    {
+                                        Some((host, host_pid)) => {
+                                            (host, host_pid, credentials.rebind_pid(host_pid)?)
+                                        }
+                                        None => (watch, row.th32ProcessID, credentials),
+                                    };
                                 let candidate = Candidate {
-                                    process: Watch::Retained(process),
-                                    pid: row.th32ProcessID,
+                                    process: watch_process,
+                                    pid: watch_pid,
+                                    ux_pid: Some(row.th32ProcessID),
                                     credentials,
                                     root,
                                 };
@@ -250,6 +334,82 @@ fn discover_command() -> Result<Option<Candidate>> {
                             Err(_) => denied = true,
                         }
                     }
+                } else {
+                    denied = true;
+                }
+            }
+            if Process32NextW(snapshot.0, &mut row) == 0 {
+                if GetLastError() != ERROR_NO_MORE_FILES {
+                    return Err(Error::Discovery);
+                }
+                break;
+            }
+        }
+        if denied {
+            return Err(Error::Discovery);
+        }
+        Ok(found)
+    }
+}
+fn discover_client_log() -> Result<Option<Candidate>> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(Error::Discovery);
+        }
+        let snapshot = Handle(snapshot);
+        let mut row: PROCESSENTRY32W = zeroed();
+        row.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot.0, &mut row) == 0 {
+            return Err(Error::Discovery);
+        }
+        let mut found = None;
+        let mut denied = false;
+        loop {
+            let end = row
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(row.szExeFile.len());
+            if String::from_utf16_lossy(&row.szExeFile[..end])
+                .eq_ignore_ascii_case("LeagueClient.exe")
+            {
+                if let Some((watch, handle)) = Watch::open_for_query(row.th32ProcessID) {
+                    let image = process_image_path(handle);
+                    if image.is_none() {
+                        denied = true;
+                    }
+                    if let Some(image) = image {
+                        if image.file_name().is_some_and(|n| {
+                            n.to_string_lossy().eq_ignore_ascii_case("LeagueClient.exe")
+                        }) {
+                            let root = image.parent().ok_or(Error::Discovery)?.to_path_buf();
+                            match crate::client_log::credentials_for_client(
+                                &root,
+                                row.th32ProcessID,
+                                crate::process_watch::started(handle),
+                            ) {
+                                Ok(credentials) => {
+                                    let candidate = Candidate {
+                                        process: watch,
+                                        pid: row.th32ProcessID,
+                                        ux_pid: None,
+                                        credentials,
+                                        root,
+                                    };
+                                    if candidate.alive() {
+                                        if found.is_some() {
+                                            return Err(Error::AmbiguousClient);
+                                        }
+                                        found = Some(candidate);
+                                    }
+                                }
+                                Err(_) => denied = true,
+                            }
+                        }
+                    }
+                } else {
+                    denied = true;
                 }
             }
             if Process32NextW(snapshot.0, &mut row) == 0 {
@@ -288,16 +448,8 @@ fn discover_lockfile() -> Result<Option<Candidate>> {
             if String::from_utf16_lossy(&row.szExeFile[..end])
                 .eq_ignore_ascii_case("LeagueClient.exe")
             {
-                let process = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                    0,
-                    row.th32ProcessID,
-                );
-                if process.is_null() {
-                    denied = true;
-                } else {
-                    let process = Handle(process);
-                    let image = process_image_path(process.0);
+                if let Some((watch, handle)) = Watch::open_for_query(row.th32ProcessID) {
+                    let image = process_image_path(handle);
                     if image.is_none() {
                         denied = true;
                     }
@@ -305,27 +457,30 @@ fn discover_lockfile() -> Result<Option<Candidate>> {
                         if image.file_name().is_some_and(|n| {
                             n.to_string_lossy().eq_ignore_ascii_case("LeagueClient.exe")
                         }) {
-                            let lock = image.with_file_name("lockfile");
-                            let credentials = (|| {
-                                // Reserve the complete bounded read up front: reallocating a
-                                // partially read secret would leave an unwiped old allocation.
-                                let mut secret = Secret(Vec::with_capacity(1025));
-                                File::open(lock)
-                                    .map_err(|_| Error::Discovery)?
-                                    .take(1025)
-                                    .read_to_end(&mut secret.0)
-                                    .map_err(|_| Error::Discovery)?;
-                                let text =
-                                    std::str::from_utf8(&secret.0).map_err(|_| Error::AuthInput)?;
-                                Credentials::from_lockfile(text, row.th32ProcessID)
-                            })();
+                            let root = image.parent().ok_or(Error::Discovery)?.to_path_buf();
+                            let credentials = lockfile_paths(&root)
+                                .into_iter()
+                                .find_map(|lock| {
+                                    // Reserve the complete bounded read up front: reallocating a
+                                    // partially read secret would leave an unwiped old allocation.
+                                    let mut secret = Secret(Vec::with_capacity(1025));
+                                    File::open(lock)
+                                        .ok()?
+                                        .take(1025)
+                                        .read_to_end(&mut secret.0)
+                                        .ok()?;
+                                    let text = std::str::from_utf8(&secret.0).ok()?;
+                                    Credentials::from_lockfile(text, row.th32ProcessID).ok()
+                                })
+                                .ok_or(Error::Discovery);
                             match credentials {
                                 Ok(credentials) => {
                                     let candidate = Candidate {
-                                        process: Watch::Retained(process),
+                                        process: watch,
                                         pid: row.th32ProcessID,
+                                        ux_pid: None,
                                         credentials,
-                                        root: image.parent().ok_or(Error::Discovery)?.to_path_buf(),
+                                        root,
                                     };
                                     if candidate.alive() {
                                         if found.is_some() {
@@ -338,6 +493,8 @@ fn discover_lockfile() -> Result<Option<Candidate>> {
                             }
                         }
                     }
+                } else {
+                    denied = true;
                 }
             }
             if Process32NextW(snapshot.0, &mut row) == 0 {
@@ -595,7 +752,7 @@ impl AutoClient {
                     return Ok(None);
                 };
                 self.connection = Some(Connected {
-                    ux_pid: None,
+                    ux_pid: c.ux_pid,
                     socket: None,
                     socket_retry: 0,
                     process: c.process,
@@ -652,6 +809,21 @@ impl AutoClient {
                             });
                             let pid = matches.next()?.pid;
                             matches.next().is_none().then_some(pid)
+                        })
+                        .or_else(|| {
+                            crate::process_watch::observations(true)
+                                .ok()
+                                .and_then(|rows| {
+                                    let mut matches = rows.iter().filter(|row| {
+                                        row.kind == crate::directory_auth::Kind::Ux
+                                            && row
+                                                .root
+                                                .as_deref()
+                                                .is_some_and(|r| same_directory(r, &c.root))
+                                    });
+                                    let pid = matches.next()?.pid;
+                                    matches.next().is_none().then_some(pid)
+                                })
                         });
                 }
             }
@@ -678,9 +850,12 @@ impl AutoClient {
             self.verified_at = Some(Instant::now());
             Ok(Some(context.phase))
         })();
-        if result.is_err() {
-            self.connection = None;
-        } // Drops credentials; rediscover on next backoff.
+        if let Err(error) = result {
+            let alive = self.connection.as_ref().is_some_and(|c| c.process.alive());
+            if should_drop_connection(error, alive) {
+                self.connection = None;
+            }
+        }
         self.retry.finish(result, self.now_ms());
         self.last_read = self.now_ms();
         if self.event_observed() && matches!(self.retry.state(), State::Connected(_)) {
@@ -698,10 +873,62 @@ impl AutoClient {
     }
 }
 
+fn should_drop_connection(error: Error, process_alive: bool) -> bool {
+    !process_alive
+        || matches!(
+            error,
+            Error::Discovery
+                | Error::AuthInput
+                | Error::AmbiguousClient
+                | Error::Unauthorized
+                | Error::Transport
+        )
+}
+
 #[cfg(test)]
 mod locale_cache_tests {
     use super::*;
     use crate::locale::Locale;
+
+    #[test]
+    fn connection_retention_keeps_live_host_on_transient_phase_errors_and_drops_fatal_ones() {
+        for retained in [
+            Error::InvalidPhase,
+            Error::NotFound,
+            Error::HttpStatus,
+            Error::ResponseLimit,
+        ] {
+            assert!(!should_drop_connection(retained, true), "{retained:?}");
+            assert!(should_drop_connection(retained, false), "{retained:?}");
+        }
+        for fatal in [
+            Error::Discovery,
+            Error::AuthInput,
+            Error::AmbiguousClient,
+            Error::Unauthorized,
+            Error::Transport,
+        ] {
+            assert!(should_drop_connection(fatal, true), "{fatal:?}");
+            assert!(should_drop_connection(fatal, false), "{fatal:?}");
+        }
+    }
+
+    #[test]
+    fn lockfile_paths_include_parent_for_nested_leagueclient_directory() {
+        let nested = PathBuf::from(r"C:\Games\LOL\LeagueClient");
+        assert_eq!(
+            lockfile_paths(&nested),
+            vec![
+                PathBuf::from(r"C:\Games\LOL\LeagueClient\lockfile"),
+                PathBuf::from(r"C:\Games\LOL\lockfile"),
+            ]
+        );
+        let flat = PathBuf::from(r"C:\Games\LOL");
+        assert_eq!(
+            lockfile_paths(&flat),
+            vec![PathBuf::from(r"C:\Games\LOL\lockfile")]
+        );
+    }
 
     #[test]
     fn polling_refreshes_infrequently_and_socket_transitions_invalidate_immediately() {
