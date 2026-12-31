@@ -23,16 +23,38 @@ impl Drop for Handle {
 }
 pub(crate) enum Watch {
     Retained(Handle),
+    Limited(Handle),
     Snapshot(Observation),
 }
 impl Watch {
+    pub fn open_for_query(pid: u32) -> Option<(Self, HANDLE)> {
+        unsafe {
+            let full = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if !full.is_null() {
+                return Some((Self::Retained(Handle(full)), full));
+            }
+            let limited = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !limited.is_null() {
+                return Some((Self::Limited(Handle(limited)), limited));
+            }
+            None
+        }
+    }
     pub fn from_observation(p: Observation) -> Self {
         // Synchronize alone often remains available when metadata access is restricted.
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, p.pid) };
-        if handle.is_null() {
-            Self::Snapshot(p)
+        if !handle.is_null() {
+            return Self::Retained(Handle(handle));
+        }
+        let limited = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid) };
+        if !limited.is_null() {
+            Self::Limited(Handle(limited))
         } else {
-            Self::Retained(Handle(handle))
+            Self::Snapshot(p)
         }
     }
     pub fn refresh_required(&self) -> bool {
@@ -41,6 +63,10 @@ impl Watch {
     pub fn alive(&self) -> bool {
         match self {
             Self::Retained(h) => unsafe { WaitForSingleObject(h.0, 0) == WAIT_TIMEOUT },
+            Self::Limited(h) => unsafe {
+                let mut code = 0u32;
+                GetExitCodeProcess(h.0, &mut code) != 0 && code == STILL_ACTIVE as u32
+            },
             Self::Snapshot(p) => observations(false).is_ok_and(|rows| {
                 rows.iter()
                     .any(|r| r.pid == p.pid && r.parent == p.parent && r.kind == p.kind)
